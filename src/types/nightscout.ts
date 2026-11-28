@@ -19,7 +19,22 @@ export interface NightscoutLastAlarmAnnotation {
   // Original wire form if it was a string (NGP "N24" etc.). Absent for the
   // numeric path so existing consumers see no schema change.
   wireCode?: string;
+  /**
+   * The moment the alarm FIRED, not the moment it cleared.
+   *
+   * Before 2026-11-28 this field carried the clear time, because
+   * `lastAlarm.datetime` is the clear moment and the trigger time was not being
+   * read. Recovered now from `notificationHistory` by `referenceGUID`.
+   */
   datetime: string;
+  /**
+   * The moment the alarm was CLEARED, when that differs from `datetime`.
+   *
+   * Only present when the true trigger time was successfully recovered, so its
+   * presence marks a row written after the fix and its absence a row written
+   * before. Rows with no `clearedAt` predate the change.
+   */
+  clearedAt?: string;
   // Human-readable description from the in-repo code->text table. Always
   // present; for unknown codes, this is "Unknown alarm code <n>" so a
   // reading tool never silently drops an alarm.

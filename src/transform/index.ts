@@ -620,7 +620,7 @@ function deviceStatusEntry(
   // Compute lastAlarm annotation + side-effect log once per transform call.
   // Both branches (GUARDIAN, pump) attach the same annotation. NEVER
   // publishes to /api/v1/treatments.json — see src/last-alarm.ts.
-  const lastAlarmEval = evaluateLastAlarm(data.lastAlarm);
+  const lastAlarmEval = evaluateLastAlarm(data.lastAlarm, data);
   if (lastAlarmEval) {
     logLastAlarm(lastAlarmEval); // priority-1 codes always warn
   }
