@@ -38,6 +38,38 @@ describe('transform()', () => {
     ).toHaveLength(0);
   });
 
+  it('measures staleness against the conduit clock, not the CDN-cached one', () => {
+    // `currentServerTime` is CDN-cached and lags true now by the cache age, so
+    // (currentServerTime - lastMedicalDeviceDataUpdateServerTime) understates
+    // how old the payload is. Measured +28..+205 s on 5 live payloads.
+    //
+    // 25 minutes old by the conduit clock is genuinely stale, even though the
+    // cached clock — lagging 3 minutes — would report 22 and pass a 20-min gate.
+    const pumpTimeString = 'Oct 17, 2015 09:06:33';
+    const now = Date.parse('Oct 17, 2015 09:30:00');
+    const deviceUpdate = now - 25 * 60 * 1000;
+
+    expect(
+      transform(data({
+        sMedicalDeviceTime: pumpTimeString,
+        currentServerTime: now,
+        lastConduitUpdateServerTime: now,
+        lastMedicalDeviceDataUpdateServerTime: deviceUpdate,
+      })).entries,
+    ).toHaveLength(0);
+
+    // And the conduit pair must not fire on a fresh payload just because the
+    // cached clock happens to be far ahead of the device update.
+    expect(
+      transform(data({
+        sMedicalDeviceTime: pumpTimeString,
+        currentServerTime: now + 10 * 60 * 1000,
+        lastConduitUpdateServerTime: now,
+        lastMedicalDeviceDataUpdateServerTime: now - 1000,
+      })).entries.length,
+    ).toBeGreaterThan(0);
+  });
+
   describe('active insulin', () => {
     it('should include active insulin', () => {
       const pumpStatus = transform(
