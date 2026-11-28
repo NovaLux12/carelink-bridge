@@ -14,6 +14,27 @@ record, not reconstructed.
 
 ### Fixed
 
+- **`clock_drift_minutes` was reporting upload latency as pump clock error.**
+  Two faults compounded, neither visible as an error:
+  - **The preferred clock pair read a field the pump does not send.**
+    `lastConduitUpdateServerDateTime` is a name from xDrip's Java model and is
+    absent from **8 of 8** live payloads, so the conduit pair always fell through
+    to the device pair. The field the wire actually carries is
+    `lastConduitUpdateServerTime` (epoch ms). `lastMedicalDeviceDataUpdateServerTime`
+    is its alias — identical on every capture — and is accepted as a fallback.
+  - **The device pair's server half is CDN-cached.** `currentServerTime` led the
+    request instant by **28–205 s** across five captures, while device→server
+    transit is **1.3–1.6 s**. The residual published as drift was therefore
+    mostly cache age.
+
+  Measured on the same payload: the device pair gave `-206313 ms → -3.4 min`; the
+  conduit pair gives `-502 ms → 0.0 min`. On the live database this had put
+  `clock_drift_minutes` between **0.1 and 4.7** on **226 of 227** devicestatus
+  rows, on a pump whose clock is clean to about a second.
+- **Negative sub-minute drift rendered as `-0`.** A small negative residual — the
+  normal case, since the device clock sits a second behind the server — computed
+  to `-0`, which prints as `-0.0` and fails `Object.is(-0, 0)`. Normalised.
+
 - **Alarm timestamps were the CLEAR time, up to half an hour late.**
   `lastAlarm.datetime` is the moment an alarm was acknowledged, not the moment it
   fired — verified live 2026-11-28: it is byte-identical to

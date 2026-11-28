@@ -183,11 +183,10 @@ export interface CareLinkData {
   /** Pump suspension flag (RecentData.java:120). Not surfaced downstream. */
   medicalDeviceSuspended?: boolean;
   /**
-   * The conduit clock pair (RecentData.java:80 `lastConduitUpdateServerDateTime`
-   * and :143 `lastConduitDateTime`).
+   * The conduit clock pair.
    *
-   * xDrip's v13 path (`correctTimeInDisplayMessage`) derives its correction
-   * from THESE, not from `sMedicalDeviceTime`/`currentServerTime`:
+   * xDrip's v13 path (`correctTimeInDisplayMessage`) derives its correction from
+   * `lastConduitUpdateServerDateTime` / `lastConduitDateTime`:
    *
    *   diffInHour = round((lastConduitUpdateServerDateTime - lastConduitDateTime) / 3600000)
    *
@@ -196,7 +195,24 @@ export interface CareLinkData {
    * fields in the whole contract — so its wire form is not a plain ISO string.
    */
   lastConduitDateTime?: string | number;
+  /**
+   * ⚠ `lastConduitUpdateServerDateTime` is a name from xDrip's Java model, and
+   * it is **NOT SENT** by a 780G — absent from 8 of 8 live payloads (2026-11-28).
+   * It is kept optional so a pump that does send it still resolves, but nothing
+   * should rely on it. The field that IS sent is
+   * `lastConduitUpdateServerTime` below.
+   */
   lastConduitUpdateServerDateTime?: number;
+  /**
+   * The conduit update instant, epoch ms — the real head of the conduit clock
+   * pair on this pump.
+   *
+   * `lastConduitDateTime` minus this is sub-second on every live capture
+   * (−0.5 to −1.2 s), which is device→server transit plus rounding. That makes
+   * the pair a genuine clock measurement, unlike the device pair, whose server
+   * half (`currentServerTime`) is CDN-cached and 28–205 s stale.
+   */
+  lastConduitUpdateServerTime?: number;
   medicalDeviceBatteryLevelPercent: number;
   // Newer NGP-tier pumps report this instead of (or alongside)
   // medicalDeviceBatteryLevelPercent (#82). The reference client prefers it
