@@ -48,14 +48,87 @@ export interface CareLinkAlarm {
   type: string;
   version: number;
   flash: boolean;
+  /**
+   * ⚠ The moment the alarm was CLEARED, not the moment it was raised.
+   *
+   * Verified against `notificationHistory` on a live 780G + Instinct: this field
+   * is byte-identical to `clearedNotifications[].dateTime`, and the alarm itself
+   * is a separate `triggeredDateTime` that `lastAlarm` does not carry at all.
+   * Observed lag between the two: 3 s to 36 m 27 s (median 133.5 s, n=10), plus
+   * one 12-day outlier. Publishing this as the alarm time reports a hypo suspend
+   * as up to half an hour later than it began.
+   *
+   * The true alarm time is only recoverable from `notificationHistory`, matched
+   * by `referenceGUID`. See carelink-api-research
+   * findings-log/2026-11-28-alarm-semantics.
+   */
   datetime: string;
   kind: 'Alarm';
-  // Wire form. Paradigm-era pumps send a number (4, 5, 6, 16, 43, 61…);
-  // NGP-era pumps (780G, 770G) send either the same numeric form or an
-  // "N"-prefixed string ("N24", "N131"…) depending on the deployment.
-  // The exact wire form is unverified (issue #84), so the type is widened
-  // to accept either and last-alarm.ts normalises both before lookup.
+  // Wire form. Paradigm-era pumps send a number (4, 5, 6, 16, 43, 61…); NGP-era
+  // pumps (780G, 770G) send the same numeric form. OBSERVED live 2026-11-28 on a
+  // 780G: a plain number (802, 803, 808, 810, 827), not an "N"-prefixed string.
   code: number | string;
+  /**
+   * The vendor's own symbolic name for the same alarm, e.g.
+   * `BC_MESSAGE_DELIVERY_STOPPED_SG_APPROACHILG_LOW_LIMIT_CHECK_BG`.
+   *
+   * OBSERVED on a live 780G: present on `lastAlarm` alongside the numeric `code`,
+   * which makes the code↔name mapping direct rather than inferred. The
+   * `"N"`-prefix story in the comment above is superseded for this pump family.
+   */
+  messageId?: string;
+  /** GUID that ties this alarm to its `notificationHistory` entry. */
+  referenceGUID?: string;
+  /** Pump-side sequence number; monotonic per alarm instance. */
+  instanceId?: number;
+  /**
+   * Glucose at the moment the alarm fired, in the payload's unit.
+   *
+   * OBSERVED present on low-glucose alarms only (e.g. `sg: 52` on an urgent-low
+   * alarm, `sg: 66` on a low-sensor alarm) and ABSENT on delivery-suspend and
+   * bolus-timeout alarms. Discarding it loses the reading that explains the
+   * alarm — "Urgent Low" alone does not say how low.
+   */
+  sg?: number;
+  /**
+   * ⚠ DEAD on the 780G generation — do not build on it.
+   *
+   * Observed `false` on every alarm in every one of eight payloads, including
+   * alarms whose `messageId` literally reads `INSULIN_DELIVERY_SUSPENDED`. Both
+   * plausible readings are refuted: six events fall inside suspend windows the
+   * same payload's `markers[] LOW_GLUCOSE_SUSPENDED` records as
+   * `deliverySuspended: true`, and one response reports
+   * `medicalDeviceSuspended: true` with `false` on every alarm in it.
+   *
+   * Read `medicalDeviceSuspended` / `pumpBannerState` for suspend state instead.
+   */
+  pumpDeliverySuspendState?: boolean;
+  alertSilenced?: boolean;
+}
+
+/**
+ * One entry in `notificationHistory.clearedNotifications[]`.
+ *
+ * This is the only place the true alarm time survives — `lastAlarm` carries the
+ * clear time instead. Roughly 24 hours of events are retained.
+ */
+export interface CareLinkNotification {
+  referenceGUID: string;
+  /** The CLEAR moment. Same value as `lastAlarm.datetime` for the same event. */
+  dateTime: string;
+  /** The moment the alarm actually fired. This is what an operator means. */
+  triggeredDateTime?: string;
+  type: string;
+  faultId: number;
+  instanceId: number;
+  messageId: string;
+  /** Glucose at trigger, where the alarm type carries one. */
+  sg?: number;
+  alertSilenced?: boolean;
+  pumpDeliverySuspendState?: boolean;
+  relativeOffset?: number;
+  /** Present on "…SUSPENDED SINCE X…" events; a bare `HH:MM`. */
+  secondaryTime?: string;
 }
 
 export interface CareLinkData {
@@ -174,6 +247,21 @@ export interface CareLinkData {
   systemStatusMessage?: string;
 
   lastAlarm?: CareLinkAlarm;
+  /**
+   * Retained pump notifications, roughly the last 24 hours.
+   *
+   * ⚠ This is the ONLY place the true alarm time survives. `lastAlarm.datetime`
+   * is the clear moment; the moment the alarm fired is
+   * `clearedNotifications[].triggeredDateTime` here, matched by `referenceGUID`.
+   *
+   * It also holds alarms that `lastAlarm` has already been overwritten past, and
+   * the glucose reading (`sg`) captured at each one — neither of which is
+   * available anywhere else in the payload.
+   */
+  notificationHistory?: {
+    activeNotifications?: CareLinkNotification[];
+    clearedNotifications?: CareLinkNotification[];
+  };
   /**
    * The pump's own event stream: meals, boluses, fingersticks, calibration,
    * and SmartGuard's own activity. Present on the periodic connect-data

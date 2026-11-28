@@ -14,6 +14,32 @@ record, not reconstructed.
 
 ### Fixed
 
+- **Alarm timestamps were the CLEAR time, up to half an hour late.**
+  `lastAlarm.datetime` is the moment an alarm was acknowledged, not the moment it
+  fired — verified live 2026-11-28: it is byte-identical to
+  `notificationHistory.clearedNotifications[].dateTime`, and `lastAlarm` carries
+  no trigger time at all. The real moment exists only in `notificationHistory` as
+  `triggeredDateTime`. Observed lag 3 s to 36 m 27 s (median 133.5 s, n=10), plus
+  a 12-day outlier. A hypo suspend cleared after a long recovery was therefore
+  published as having begun when it ended. `evaluateLastAlarm()` now takes the
+  payload, resolves the trigger by `referenceGUID` (falling back to `instanceId`),
+  publishes that as `datetime`, and preserves the clear time as a new optional
+  `clearedAt` so the lag stays visible. When the alarm has aged out of the ~24 h
+  retention, the clear time is kept rather than invented.
+- **Code 808 rendered as "Unknown alarm code 808".** Observed on a live 780G
+  alongside messageId `BC_SID_MAXIMUM_2_HOUR_SUSPEND_TIME_REACHED_CHECK_BG`, arriving
+  immediately after two low-glucose suspends. ⚠ The vendor alias table maps
+  `808 -> 807` *"Basal Delivery Resumed. Check BG"* — adopting it would describe a
+  two-hour insulin suspension as a reassuring recovery, so the payload is taken as
+  authoritative and the conflict is recorded in situ. Tiered `attention`: visible,
+  without asserting a delivery state the payload cannot confirm.
+- **`lastAlarm` now types the fields the wire actually sends.** `messageId`,
+  `referenceGUID`, `instanceId`, `sg` and `alertSilenced` were being discarded, so
+  "Urgent Low Sensor Glucose" lost the reading that explains it (`sg: 52`).
+  `pumpDeliverySuspendState` is typed but documented as **dead on this generation**
+  — false on every alarm in all eight payloads, including events named
+  `INSULIN_DELIVERY_SUSPENDED`.
+
 - **Readings CareLink backfills were dropped permanently; the recency filter now
   forwards by a bounded window instead of a high-water mark.** `display/message`
   returns a fixed 288-slot (~24 h) ring buffer and fills empty slots
