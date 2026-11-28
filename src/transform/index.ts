@@ -826,9 +826,15 @@ function deviceStatusEntry(
         const level = data.reservoirLevelPercent;
         if (typeof level === 'number') rows['Reservoir level'] = `${level}%`;
 
-        // Sensor age and calibration, in the units clinicians read.
+        // Sensor time REMAINING and calibration, in the units clinicians read.
+        //
+        // `sensorDurationHours`/`Minutes` are time LEFT, not elapsed — verified
+        // live on 2026-11-27: 21,163 min (352.7 h) reported ~7.5 h after
+        // insertion on a 15-day Instinct, i.e. 360 h wear minus 7.3 h elapsed.
+        // Labelling it "Sensor age" printed a nearly-new sensor as nearly
+        // expired on the pump pill. See sensorHours() and types/carelink.ts.
         const sensorH = sensorHours(data.sensorDurationHours, data.sensorDurationMinutes);
-        if (sensorH !== undefined) rows['Sensor age'] = `${Math.round(sensorH)} h`;
+        if (sensorH !== undefined) rows['Sensor remaining'] = `${Math.round(sensorH)} h`;
         const calibH = sensorHours(data.timeToNextCalibHours, data.timeToNextCalibrationMinutes);
         if (calibH !== undefined) rows['Next calibration'] = `${Math.round(calibH)} h`;
 
@@ -1048,18 +1054,27 @@ function sgvEntries(
 }
 
 export function transform(data: CareLinkData, sgvLimit?: number): TransformResult {
-  // The staleness gate needs BOTH device timestamps. v13 display/message sends
-  // neither, so the check is skipped rather than computed from `undefined`
-  // (which yields `NaN > threshold` === false and would silently pass anyway).
-  // Skipping is the honest behaviour: without a device clock there is nothing
-  // to measure staleness against, and refusing the payload outright would
-  // discard good glucose data.
+  // The staleness gate measures the age of the DEVICE reading, so it must use a
+  // server clock that is actually current. It cannot be `currentServerTime`:
+  // that field is CDN-cached and lags true now by the cache age, so
+  // `currentServerTime - lastMedicalDeviceDataUpdateServerTime` reports
+  // `true_age - cache_age` and UNDERSTATES how old the payload is. Measured on
+  // 5 live 780G payloads on 2026-11-28 that gap was +28 to +205 s, which let a
+  // payload up to ~23 min old pass a 20-min refusal — this is the one condition
+  // the stale watchdog exists to catch, so a permissive error is the bad
+  // direction. `lastConduitUpdateServerTime` is the conduit update instant,
+  // 1.3-1.6 s from the device clock, and is the honest basis.
+  //
+  // Preferred pair: conduit update vs last device data update. Fall back to
+  // `currentServerTime` only when the conduit field is absent (v13 omits it),
+  // and note that the fallback is the less trustworthy one.
+  const serverNow = data.lastConduitUpdateServerTime ?? data.currentServerTime;
   if (
-    typeof data.currentServerTime === 'number' &&
+    typeof serverNow === 'number' &&
     typeof data.lastMedicalDeviceDataUpdateServerTime === 'number'
   ) {
     const recency =
-      (data.currentServerTime - data.lastMedicalDeviceDataUpdateServerTime) / (60 * 1000);
+      (serverNow - data.lastMedicalDeviceDataUpdateServerTime) / (60 * 1000);
 
     if (recency > STALE_DATA_THRESHOLD_MINUTES) {
       // WARN, not log. At the default CARELINK_QUIET=true, logger.log emits
