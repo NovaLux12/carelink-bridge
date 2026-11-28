@@ -29,7 +29,7 @@ function dataWithOffset(offsetMs: number, driftMs = 0): CareLinkData {
 function conduitData(deltaMs: number): CareLinkData {
   const server = 1_760_000_000_000;
   return {
-    lastConduitUpdateServerDateTime: server,
+    lastConduitUpdateServerTime: server,
     lastConduitDateTime: server + deltaMs,
   } as CareLinkData;
 }
@@ -236,7 +236,7 @@ describe('relativeOffset is not an offset input (issue #147)', () => {
   it('ignores a relativeOffset planted on each reading', () => {
     const server = 1_760_000_000_000;
     const base = {
-      lastConduitUpdateServerDateTime: server,
+      lastConduitUpdateServerTime: server,
       lastConduitDateTime: server + 2 * HOUR,
     };
 
@@ -257,11 +257,115 @@ describe('relativeOffset is not an offset input (issue #147)', () => {
   it('still derives the offset from the clock pair when readings are present', () => {
     const server = 1_760_000_000_000;
     const reading = pumpClockReading({
-      lastConduitUpdateServerDateTime: server,
+      lastConduitUpdateServerTime: server,
       lastConduitDateTime: server + 90 * MINUTE,
       sgs: [{ sg: 120, version: 1, timeChange: false, kind: 'SG', relativeOffset: 0 }],
     } as unknown as CareLinkData);
     expect(reading?.offsetMs).toBe(90 * MINUTE);
     expect(reading?.label).toBe('conduit');
+  });
+});
+
+/**
+ * Regression for the clock-drift defect found on a live 780G, 2026-11-28.
+ *
+ * TWO faults compounded, and neither was visible as an error:
+ *
+ * 1. `lastConduitUpdateServerDateTime` — the field the preferred conduit pair
+ *    reads — is a name from xDrip's Java model and is NOT SENT by this pump
+ *    (absent from 8 of 8 live payloads). The pair therefore always fell through.
+ *
+ * 2. The fallback pair's server half, `currentServerTime`, is CDN-CACHED. It led
+ *    the request instant by 28–205 s across five captures, while device→server
+ *    transit is 1.3–1.6 s. So the "drift" reaching Nightscout was mostly upload
+ *    latency wearing a clock-error label — measured 0.1–4.7 min on 226 of 227
+ *    live devicestatus rows, on a pump whose clock was clean.
+ *
+ * The values below are the real per-capture deltas, not invented ones.
+ */
+describe('clock drift: the conduit pair must be used, and it must be the real field', () => {
+  const QH = 15 * 60 * 1000;
+
+  /** A payload shaped like the live one: conduit server field ABSENT, epoch-ms sibling present. */
+  function liveShaped(opts: {
+    conduitDeltaMs: number;
+    cacheAgeMs: number;
+    dropAlias?: boolean;
+  }): any {
+    const deviceNow = 1_795_880_000_000;
+    const p: any = {
+      bgUnits: 'MGDL', deviceFamily: 'BLE_X',
+      medicalDeviceBatteryLevelPercent: 100, conduitBatteryLevel: 64,
+      sensorState: 'NO_ERROR_MESSAGE', lastSGTrend: 'FLAT',
+      conduitInRange: true, conduitMedicalDeviceInRange: true, conduitSensorInRange: true,
+      sgs: [{ sg: 108, datetime: '2026-11-28T15:32:01.000Z', version: 1,
+              timeChange: false, kind: 'SG', sensorState: 'NO_ERROR_MESSAGE' }],
+      // The device pair. `currentServerTime` is stale by cacheAgeMs.
+      sMedicalDeviceTime: new Date(deviceNow).toISOString(),
+      currentServerTime: deviceNow - opts.cacheAgeMs,
+      // The conduit pair, as the wire actually delivers it.
+      lastConduitDateTime: new Date(deviceNow + opts.conduitDeltaMs).toISOString(),
+      lastConduitUpdateServerTime: deviceNow,
+    };
+    if (!opts.dropAlias) p.lastMedicalDeviceDataUpdateServerTime = deviceNow;
+    return p;
+  }
+
+  it('reads the field the pump actually sends, not the one xDrip names', () => {
+    const reading = pumpClockReading(liveShaped({ conduitDeltaMs: -502, cacheAgeMs: 141_992 }));
+    expect(reading).toBeDefined();
+    // 'conduit', not 'device' — the device pair must not be the one measured.
+    expect(reading!.label).toBe('conduit');
+  });
+
+  it('reports the conduit residual (~1.2 s), not the CDN cache age (~142 s)', () => {
+    const reading = pumpClockReading(liveShaped({ conduitDeltaMs: -1_220, cacheAgeMs: 141_992 }));
+    // Real observation: conduit residual -1220 ms on the 15:32 capture.
+    expect(reading!.rawMs).toBe(-1_220);
+    // Sub-second-scale residual rounds to zero drift. Before the fix this same
+    // payload produced -2.4 min, which is the cache age divided down.
+    expect(reading!.driftMinutes).toBe(0);
+  });
+
+  it('would have published the cache age if it had used the device pair', () => {
+    // Guards the fix itself: assert the OLD behaviour was wrong on this payload,
+    // so the test fails if anyone reverts to preferring the device pair.
+    //
+    // Note the sign. The live captures measured drift NEGATIVE (-3.4, -2.4, ...)
+    // because there `currentServerTime` was AHEAD — a cached response served
+    // late carries an older server stamp than the device clock implies... the
+    // observable is simply that the two disagree by the cache age, and which
+    // side it lands on depends on which stale value the CDN returned. Both signs
+    // occur; what must not occur is the magnitude.
+    const p = liveShaped({ conduitDeltaMs: -1_220, cacheAgeMs: 141_992 });
+    const deviceDelta = Date.parse(p.sMedicalDeviceTime) - p.currentServerTime;
+    expect(deviceDelta).toBe(141_992);
+    const deviceDrift = Math.round(((deviceDelta - Math.round(deviceDelta / QH) * QH) / 60_000) * 10) / 10;
+    // 2.4 min of pure cache artefact on a clock that is clean to 1.2 s.
+    expect(Math.abs(deviceDrift)).toBe(2.4);
+    // The published value, now that the conduit pair is used: zero.
+    expect(pumpClockReading(p)!.driftMinutes).toBe(0);
+  });
+
+  it('accepts lastMedicalDeviceDataUpdateServerTime as an alias', () => {
+    // Identical to lastConduitUpdateServerTime on every live capture, so a
+    // payload carrying only this name must still resolve the conduit pair.
+    const p = liveShaped({ conduitDeltaMs: -1_100, cacheAgeMs: 90_000 });
+    delete p.lastConduitUpdateServerTime;
+    expect(p.lastMedicalDeviceDataUpdateServerTime).toBeTypeOf('number'); // alias present
+    const reading = pumpClockReading(p);
+    expect(reading).toBeDefined();
+    expect(reading!.label).toBe('conduit');
+  });
+
+  it('falls through to the device pair only when the conduit pair is unusable', () => {
+    const p = liveShaped({ conduitDeltaMs: -1_100, cacheAgeMs: 60_000 });
+    delete p.lastConduitUpdateServerTime;
+    delete p.lastMedicalDeviceDataUpdateServerTime;
+    const reading = pumpClockReading(p);
+    // Nothing else can serve it, so the stale pair is better than no reading —
+    // but it must be labelled so an operator can see what was measured.
+    expect(reading).toBeDefined();
+    expect(reading!.label).toBe('device');
   });
 });

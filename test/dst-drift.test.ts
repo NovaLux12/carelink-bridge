@@ -69,7 +69,7 @@ function clockPayload(deltaMs: number, extra: Record<string, unknown> = {}): any
     sgs: [{
       sg: 120, timestamp: 'Mar 29, 2026 02:30:00', version: 1, timeChange: false, kind: 'SG',
     }],
-    lastConduitUpdateServerDateTime: server,
+    lastConduitUpdateServerTime: server,
     lastConduitDateTime: server + deltaMs,
     ...extra,
   };
@@ -183,7 +183,7 @@ describe('DST at reading level: the whole payload moves, and only in whole hours
       sgs: opts.readings.map((t) => ({
         sg: 120, timestamp: wallClock(t, 0), version: 1, timeChange: false, kind: 'SG',
       })),
-      lastConduitUpdateServerDateTime: opts.fetchAt,
+      lastConduitUpdateServerTime: opts.fetchAt,
       lastConduitDateTime: opts.fetchAt + opts.deltaMs,
     };
   }
@@ -236,7 +236,7 @@ describe('DST at reading level: the whole payload moves, and only in whole hours
     const fetchAt = Date.parse('2026-03-29T02:30:00Z');
     const p = payload({ readings: [fetchAt], fetchAt, deltaMs: 0 });
     delete p.lastConduitDateTime;
-    delete p.lastConduitUpdateServerDateTime;
+    delete p.lastConduitUpdateServerTime;
 
     expect(guessPumpOffset(p)).toBe('');
     expect(Number.isNaN(guessPumpOffsetMilliseconds(p))).toBe(true);
