@@ -459,3 +459,149 @@ describe('safety contract: no ALARM reaches /api/v1/treatments in src/', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+/**
+ * Alarm trigger-time recovery, added 2026-11-28.
+ *
+ * Regression for a defect found on a live 780G: `lastAlarm.datetime` is the
+ * moment the alarm CLEARED, not the moment it fired. It is byte-identical to
+ * `notificationHistory.clearedNotifications[].dateTime`, and the real moment is
+ * a separate `triggeredDateTime` that `lastAlarm` does not carry at all.
+ *
+ * The figures below are real, taken from the payload that exposed the bug:
+ * code 802 cleared at 09:35:12 having fired at 09:26:01 — 551 seconds late.
+ * Evidence: carelink-api-research findings-log/2026-11-28-alarm-semantics.
+ */
+describe('alarm trigger time is recovered from notificationHistory', () => {
+  const clearedAt = '2026-11-28T09:35:12.000-00:00';
+  const triggeredAt = '2026-11-28T09:26:01.000-00:00';
+
+  function notification(overrides?: Record<string, unknown>) {
+    return {
+      referenceGUID: '1E000000-6400-0000-95AD-B93000000000',
+      dateTime: clearedAt,
+      triggeredDateTime: triggeredAt,
+      type: 'ALARM',
+      faultId: 802,
+      instanceId: 28,
+      messageId: 'BC_SID_LOW_SD_CHECK_BG',
+      sg: 66,
+      ...overrides,
+    };
+  }
+
+  function alarm(overrides?: Record<string, unknown>) {
+    return {
+      type: 'ALARM',
+      version: 1,
+      flash: false,
+      datetime: clearedAt,
+      kind: 'Alarm' as const,
+      code: 802,
+      referenceGUID: '1E000000-6400-0000-95AD-B93000000000',
+      instanceId: 28,
+      messageId: 'BC_SID_LOW_SD_CHECK_BG',
+      ...overrides,
+    };
+  }
+
+  it('publishes the trigger time, not the clear time', () => {
+    const result = evaluateLastAlarm(alarm(), {
+      notificationHistory: { clearedNotifications: [notification()] },
+    });
+    expect(result).not.toBeNull();
+    // The whole point: 551 s earlier than what was published before this fix.
+    expect(result!.annotation.datetime).toBe(triggeredAt);
+    expect(result!.annotation.datetime).not.toBe(clearedAt);
+  });
+
+  it('records the clear time separately so the lag is still visible', () => {
+    const result = evaluateLastAlarm(alarm(), {
+      notificationHistory: { clearedNotifications: [notification()] },
+    });
+    expect(result!.annotation.clearedAt).toBe(clearedAt);
+  });
+
+  it('falls back to instanceId when the GUID is missing', () => {
+    const result = evaluateLastAlarm(
+      alarm({ referenceGUID: undefined }),
+      { notificationHistory: { clearedNotifications: [notification()] } },
+    );
+    expect(result!.annotation.datetime).toBe(triggeredAt);
+  });
+
+  it('searches activeNotifications too, not just cleared', () => {
+    const result = evaluateLastAlarm(alarm(), {
+      notificationHistory: { activeNotifications: [notification()] },
+    });
+    expect(result!.annotation.datetime).toBe(triggeredAt);
+  });
+
+  it('keeps the clear time when the alarm has aged out of the history', () => {
+    // ~24 h retention means an old alarm's trigger time is unrecoverable. The
+    // clear time is the best available and inventing one would be worse.
+    const result = evaluateLastAlarm(alarm(), {
+      notificationHistory: { clearedNotifications: [] },
+    });
+    expect(result!.annotation.datetime).toBe(clearedAt);
+    expect(result!.annotation.clearedAt).toBeUndefined();
+  });
+
+  it('keeps the clear time when the payload has no notificationHistory at all', () => {
+    const result = evaluateLastAlarm(alarm());
+    expect(result!.annotation.datetime).toBe(clearedAt);
+    expect(result!.annotation.clearedAt).toBeUndefined();
+  });
+
+  it('does not invent a clearedAt when trigger and clear coincide', () => {
+    const result = evaluateLastAlarm(alarm({ datetime: triggeredAt }), {
+      notificationHistory: { clearedNotifications: [notification()] },
+    });
+    expect(result!.annotation.datetime).toBe(triggeredAt);
+    expect(result!.annotation.clearedAt).toBeUndefined();
+  });
+});
+
+/**
+ * Code 808, added 2026-11-28 from a live 780G.
+ *
+ * The vendor alias table canonicalises `808 -> 807` "Basal Delivery Resumed.
+ * Check BG". The live payload contradicts it: 808 arrives with messageId
+ * BC_SID_MAXIMUM_2_HOUR_SUSPEND_TIME_REACHED_CHECK_BG, right after two
+ * low-glucose suspends. Following the vendor would describe a two-hour insulin
+ * suspension as a reassuring recovery.
+ */
+describe('code 808 — maximum 2-hour suspend', () => {
+  function fixture(overrides?: Record<string, unknown>) {
+    return {
+      type: 'ALERT',
+      version: 1,
+      flash: false,
+      datetime: '2026-11-28T02:35:21.000-00:00',
+      kind: 'Alarm' as const,
+      code: 808,
+      messageId: 'BC_SID_MAXIMUM_2_HOUR_SUSPEND_TIME_REACHED_CHECK_BG',
+      ...overrides,
+    };
+  }
+
+  it('has text, rather than rendering "Unknown alarm code 808"', () => {
+    const result = evaluateLastAlarm(fixture());
+    expect(result).not.toBeNull();
+    expect(result!.annotation.text).not.toMatch(/Unknown alarm code/);
+    expect(result!.annotation.text).toBe('Maximum 2 Hour Suspend Time Reached. Check BG');
+  });
+
+  it('does NOT adopt the vendor "Basal Delivery Resumed" alias', () => {
+    // 807 is the vendor's canonical target for 808. If this ever passes with
+    // 807's text, the vendor table has been trusted over the live pump.
+    const result = evaluateLastAlarm(fixture());
+    expect(result!.annotation.text).not.toBe('Basal Delivery Resumed. Check BG');
+    expect(result!.annotation.text).not.toMatch(/Resumed/);
+  });
+
+  it('tiers as attention — visible, without asserting delivery stopped', () => {
+    const result = evaluateLastAlarm(fixture());
+    expect(result!.annotation.severity).toBe('attention');
+  });
+});
