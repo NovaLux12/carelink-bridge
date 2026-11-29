@@ -194,12 +194,34 @@ export function markerTimeOrOffset(
  *
  * The id is derived from the fields that define the event, not from its
  * arrival time, so the same meal always hashes the same.
+ *
+ * ⚠ THE AMOUNT IS DELIBERATELY NOT HASHED (issue #202).
+ *
+ * It used to be, and that broke the one case the `programmed` fallback exists
+ * to serve. A bolus observed mid-delivery reports `programmedFastAmount: 4.4`
+ * with no `delivered*` fields; the next poll reports `deliveredFastAmount:
+ * 1.85`. Hashing the amount gave those two polls two different `_id`s —
+ * measured: `carelink-marker-421e877…` at 4.4 U and
+ * `carelink-marker-024b14a…` at 1.85 U, same timestamp — so Nightscout kept
+ * BOTH and IOB counted one physical bolus twice, at two different totals.
+ *
+ * The comment in `bolusDelivered()` asserted this invariant ("the next poll
+ * carries the delivered total and overwrites it, because the treatment `_id`
+ * is derived from time and not from the amount") while the code did the
+ * opposite. Removing the amount from the hash makes the comment true.
+ *
+ * Collision safety is unaffected: two boluses at the same marker slot hash the
+ * same WITHOUT `occurrence`, and `occurrence` is still hashed — so the second
+ * gets a different id. That count is stable across polls because the marker set
+ * at a given slot does not change between re-sends.
  */
 export function treatmentId(
   createdMs: number,
   eventType: string,
   carbs: number | undefined,
-  insulin: number | undefined,
+  /** Kept in the signature: callers and tests pass it, and it documents that a
+   * dose is part of the event's identity even though it is not part of the id. */
+  _insulin: number | undefined,
   /**
    * Position among same-keyed siblings, 0 for the first. Two IDENTICAL boluses
    * at the same marker index share every field the hash reads — timestamp,
@@ -210,7 +232,7 @@ export function treatmentId(
   occurrence = 0
 ): string {
   const digest = createHash('sha1')
-    .update(`${createdMs}|${eventType}|${carbs ?? ''}|${insulin ?? ''}|${occurrence}`)
+    .update(`${createdMs}|${eventType}|${carbs ?? ''}|${occurrence}`)
     .digest('hex');
   return `carelink-marker-${digest.slice(0, 24)}`;
 }
@@ -289,9 +311,12 @@ function bolusDelivered(m: CareLinkMarker): number | undefined {
 
   // Mid-bolus on the BLE route: the delivered fields are absent because nothing
   // has been delivered yet, but the pump HAS been told an amount. Report the
-  // programmed figure rather than dropping a bolus the user actually gave —
-  // the next poll carries the delivered total and overwrites it, because the
-  // treatment `_id` is derived from time and not from the amount.
+  // programmed figure rather than dropping a bolus the user actually gave.
+  //
+  // This ONLY works because `treatmentId()` no longer hashes the amount (#202):
+  // the next poll carries the delivered total and updates the same row. While
+  // the amount WAS hashed, these two polls minted two ids and Nightscout kept
+  // both, double-counting one physical bolus at two different totals.
   const programmedFast = num(m.programmedFastAmount);
   const programmedExtended = num(m.programmedExtendedAmount);
   if (programmedFast !== undefined || programmedExtended !== undefined) {
@@ -307,12 +332,67 @@ function bolusDelivered(m: CareLinkMarker): number | undefined {
 }
 
 /**
+ * The delivered split of one INSULIN marker, in the shape Nightscout's treatment
+ * schema defines for a dual-wave bolus.
+ *
+ * WHY THIS EXISTS (issue #203). `programmedDuration` was read, understood, and
+ * written into `notes` — a human-readable string — while the emitted document
+ * said `insulin: 5` at one instant with no duration. Anyone computing IOB saw
+ * the whole dose on board immediately and decaying from the wrong start: too
+ * high for the first hours, then wrong by the entire extended tail, which is
+ * exactly the window a correction decision gets made in.
+ *
+ * Nightscout has carried `duration`, `splitNow` and `splitExt` for extended
+ * boluses for years, and its own Care Portal writes them (`eventType: 'Combo
+ * Bolus'`, `duration` in minutes, splits as PERCENT). This returns them.
+ *
+ * `splitNow`/`splitExt` are fractions here (0..1) and converted to percent at
+ * the emit site, because the wire carries absolute units and a percentage is a
+ * display convention.
+ */
+function bolusSplit(m: CareLinkMarker): {
+  fast?: number;
+  extended?: number;
+  /** Minutes. Zero and absent are treated the same: not an extended bolus. */
+  durationMinutes?: number;
+} {
+  const fast = m.deliveredFastAmount !== undefined
+    ? num(m.deliveredFastAmount)
+    : num(m.programmedFastAmount);
+  const extended = m.deliveredExtendedAmount !== undefined
+    ? num(m.deliveredExtendedAmount)
+    : num(m.programmedExtendedAmount);
+  const duration = num(m.programmedDuration);
+  return {
+    fast,
+    extended,
+    durationMinutes: duration !== undefined && duration > 0 ? duration : undefined,
+  };
+}
+
+/**
+ * Whether this bolus was extended at all — a COMBO (dual-wave) or a pure
+ * square-wave delivery.
+ *
+ * `bolusType` is present on every INSULIN marker on the BLE route (measured:
+ * `FAST` on all 7 in one live payload), but it is not trusted alone: a marker
+ * that carries a positive extended amount or a duration IS extended whatever
+ * the type says. The type is a hint; the fields are the evidence.
+ */
+function isExtendedBolus(m: CareLinkMarker): boolean {
+  const split = bolusSplit(m);
+  if (split.durationMinutes !== undefined) return true;
+  if ((split.extended ?? 0) > 0) return true;
+  return m.bolusType === 'COMBO' || m.bolusType === 'EXTENDED';
+}
+
+/**
  * How the event should be labelled from the pump's own bolus metadata.
  *
- * Kept in `notes` only — Nightscout's `eventType` vocabulary is closed and
- * inventing a type would break downstream filters. A stopped or incomplete
- * bolus is worth being able to find later, because it is the difference
- * between "I gave 4.4" and "the pump gave me 1.85".
+ * The COMPUTABLE fields (duration, splits) are set by `applyBolusShape()`; this
+ * is the human-readable half. A stopped or incomplete bolus is worth being able
+ * to find later, because it is the difference between "I gave 4.4" and "the
+ * pump gave me 1.85".
  */
 function bolusNote(m: CareLinkMarker): string | undefined {
   const parts: string[] = ['carelink-marker'];
@@ -592,7 +672,16 @@ export function mapMarkers(
   ): Record<string, unknown> | null => {
     const created = resolveTime(m);
     if (created === null) { out.undatable++; return null; }
-    const key = `${created}|${eventType}|${carbs ?? ''}|${insulin ?? ''}`;
+    // The sibling key MUST match what `treatmentId()` hashes, field for field.
+    //
+    // It used to include `insulin` while the id does not (since #202), which is
+    // now actively wrong: two different boluses at the same slot would compute
+    // different KEYS but the same OCCURRENCE (both 0), and therefore the same
+    // `_id` — so the second would silently overwrite the first in Nightscout.
+    // That is the lost-insulin defect this counter exists to prevent,
+    // reintroduced by a mismatch between two hash inputs that are supposed to
+    // describe the same tuple.
+    const key = `${created}|${eventType}|${carbs ?? ''}`;
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
     const t: Record<string, unknown> = {
@@ -638,6 +727,42 @@ export function mapMarkers(
     return i < 0 ? undefined : bucket.splice(i, 1)[0];
   };
 
+  /**
+   * Put the extended-bolus shape into the fields a consumer can COMPUTE from.
+   *
+   * Issue #203: `programmedDuration` was preserved only in `notes`, so a 2 U
+   * now + 3 U over 2 h COMBO was published as `insulin: 5` at one instant.
+   * Anyone computing IOB from that sees all 5 U on board immediately and
+   * decaying from the wrong start — too high for the first hours, then wrong by
+   * the whole extended tail, which is the window a correction is decided in.
+   *
+   * A dual-wave bolus is Nightscout's `Combo Bolus` eventType, which its Care
+   * Portal writes with `duration` in minutes and `splitNow`/`splitExt` as
+   * percentages. Those are the fields Loop and AAPS read.
+   *
+   * The NOTE is kept as well as the fields, not instead of them: it carries
+   * provenance (which marker type, activation, incompleteness) that has no
+   * schema field, and dropping it would lose information the issues do not ask
+   * to lose.
+   */
+  const applyBolusShape = (t: Record<string, unknown>, bolus: CareLinkMarker): void => {
+    if (!isExtendedBolus(bolus)) return;
+    const split = bolusSplit(bolus);
+    t.eventType = 'Combo Bolus';
+    if (split.durationMinutes !== undefined) t.duration = split.durationMinutes;
+    const fast = split.fast ?? 0;
+    const ext = split.extended ?? 0;
+    const total = fast + ext;
+    // Percentages, as Nightscout's own writer emits them ("Immediate part of
+    // combo bolus (in percent)"). Omitted rather than written as 0/0 when the
+    // split is unknown: 0/0 would assert that nothing was immediate AND nothing
+    // was extended, which contradicts the dose sitting in the same document.
+    if (total > 0) {
+      t.splitNow = Math.round((fast / total) * 1000) / 10;
+      t.splitExt = Math.round((ext / total) * 1000) / 10;
+    }
+  };
+
   for (const meal of meals) {
     const datable = resolveTime(meal) !== null;
     // Only consume a bolus for a meal that actually reaches the output.
@@ -662,6 +787,7 @@ export function mapMarkers(
       const t = emit(meal, 'Meal Bolus', carbs === undefined || carbs === 0 ? undefined : round(carbs),
            insulin === undefined ? undefined : round(insulin));
       if (t && bolus) {
+        applyBolusShape(t, bolus);
         const note = bolusNote(bolus);
         if (note && note !== 'carelink-marker') t.notes = note;
       }
@@ -701,6 +827,7 @@ export function mapMarkers(
       }
       const t = emit(bolus, 'Correction Bolus', undefined, round(insulin));
       if (t) {
+        applyBolusShape(t, bolus);
         const note = bolusNote(bolus);
         if (note && note !== 'carelink-marker') t.notes = note;
       }

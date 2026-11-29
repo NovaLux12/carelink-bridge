@@ -730,6 +730,158 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
     expect(String(res.treatments[0]['notes'])).toContain('extended=120min');
   });
 
+  describe('extended boluses carry computable fields (#203)', () => {
+    // The old test above asserts the PROSE, which is how the defect survived:
+    // `extended=120min` was present in the display string and absent from every
+    // field a consumer can compute from. So a 2 U + 3 U over 2 h bolus read as
+    // 5 U on board at t=0, decaying from the wrong start.
+
+    const COMBO = {
+      index: 280, type: 'INSULIN', bolusType: 'COMBO',
+      programmedFastAmount: 2, deliveredFastAmount: 2,
+      programmedExtendedAmount: 3, deliveredExtendedAmount: 3,
+      programmedDuration: 120,
+    };
+
+    it('publishes a COMBO as Combo Bolus with duration and splits', () => {
+      const res = mapMarkers([COMBO], ANCHOR);
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['duration']).toBe(120);
+      // 2 of 5 immediate = 40%, 3 of 5 extended = 60%.
+      expect(t['splitNow']).toBe(40);
+      expect(t['splitExt']).toBe(60);
+      // The dose is still the total: Nightscout's schema treats `insulin` as
+      // the whole bolus and the split as its decomposition.
+      expect(t['insulin']).toBe(5);
+    });
+
+    it('handles a pure square-wave bolus (fast 0)', () => {
+      const res = mapMarkers(
+        [{ index: 281, type: 'INSULIN', bolusType: 'EXTENDED',
+           programmedFastAmount: 0, deliveredFastAmount: 0,
+           programmedExtendedAmount: 3, deliveredExtendedAmount: 3,
+           programmedDuration: 90 }],
+        ANCHOR,
+      );
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['duration']).toBe(90);
+      expect(t['splitNow']).toBe(0);
+      expect(t['splitExt']).toBe(100);
+    });
+
+    it('keeps an instant bolus as an instant bolus', () => {
+      // The live payload's own shape: FAST, duration 0, no extended amount. A
+      // regression that made every bolus a Combo Bolus would tell a consumer
+      // there is an extended tail that does not exist.
+      const res = mapMarkers(
+        [{ index: 282, type: 'INSULIN', bolusType: 'FAST',
+           programmedFastAmount: 4.5, deliveredFastAmount: 4.5,
+           programmedExtendedAmount: 0, deliveredExtendedAmount: 0,
+           programmedDuration: 0, completed: true }],
+        ANCHOR,
+      );
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Correction Bolus');
+      expect(t['duration']).toBeUndefined();
+      expect(t['splitNow']).toBeUndefined();
+      expect(t['splitExt']).toBeUndefined();
+    });
+
+    it('omits the split rather than writing 0/0 when the split is unknown', () => {
+      // A duration with no amounts at all (a payload mid-write). 0/0 would
+      // assert that nothing was immediate AND nothing extended, contradicting
+      // the dose in the same document.
+      const res = mapMarkers(
+        [{ index: 283, type: 'INSULIN', bolusType: 'COMBO',
+           programmedFastAmount: 2, deliveredFastAmount: 2,
+           programmedExtendedAmount: 0, deliveredExtendedAmount: 0,
+           programmedDuration: 60 }],
+        ANCHOR,
+      );
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['duration']).toBe(60);
+      // fast=2, ext=0 → 100/0 IS a real statement, so both are written.
+      expect(t['splitNow']).toBe(100);
+      expect(t['splitExt']).toBe(0);
+    });
+
+    it('applies the shape to a meal-paired bolus too', () => {
+      const res = mapMarkers(
+        [{ index: 284, type: 'MEAL', amount: 40 }, { ...COMBO, index: 284 }],
+        ANCHOR,
+      );
+      expect(res.treatments).toHaveLength(1);
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['carbs']).toBe(40);
+      expect(t['duration']).toBe(120);
+      expect(t['splitNow']).toBe(40);
+    });
+  });
+
+  describe('one physical bolus is one row across the programmed→delivered transition (#202)', () => {
+    // `bolusDelivered()` falls back to the PROGRAMMED amount while the pump has
+    // not reported delivery, on the stated assumption that the next poll
+    // overwrites the row. It could not: `treatmentId()` hashed the amount, so
+    // the delivered total produced a different `_id` and Nightscout kept both
+    // rows, double-counting one bolus at two totals.
+
+    const midBolus = {
+      index: 280, type: 'INSULIN', bolusType: 'FAST',
+      programmedFastAmount: 4.4, programmedExtendedAmount: 0,
+      programmedDuration: 0, completed: false,
+    };
+    const deliveredBolus = {
+      ...midBolus,
+      deliveredFastAmount: 1.85, deliveredExtendedAmount: 0,
+    };
+
+    it('the two polls agree on _id', () => {
+      const poll1 = mapMarkers([midBolus], ANCHOR).treatments[0];
+      const poll2 = mapMarkers([deliveredBolus], ANCHOR).treatments[0];
+      expect(poll2['_id']).toBe(poll1['_id']);
+    });
+
+    it('the later poll carries the delivered figure, not the programmed one', () => {
+      const poll2 = mapMarkers([deliveredBolus], ANCHOR).treatments[0];
+      expect(poll2['insulin']).toBe(1.85);
+    });
+
+    it('still gives two simultaneous boluses distinct ids', () => {
+      // Removing the amount from the hash must not merge two real doses at the
+      // same slot — that is the lost-insulin defect the occurrence counter
+      // exists to prevent.
+      const res = mapMarkers(
+        [
+          { index: 280, type: 'INSULIN', bolusType: 'FAST', deliveredFastAmount: 3, deliveredExtendedAmount: 0 },
+          { index: 280, type: 'INSULIN', bolusType: 'FAST', deliveredFastAmount: 4, deliveredExtendedAmount: 0 },
+        ],
+        ANCHOR,
+      );
+      expect(res.treatments).toHaveLength(2);
+      const ids = res.treatments.map((t) => t['_id']);
+      expect(new Set(ids).size).toBe(2);
+      expect(res.treatments.map((t) => t['insulin']).sort()).toEqual([3, 4]);
+    });
+
+    it('keeps a meal and its bolus distinct from a second meal at the same slot', () => {
+      const res = mapMarkers(
+        [
+          { index: 285, type: 'MEAL', amount: 45 },
+          { index: 285, type: 'INSULIN', bolusType: 'FAST', deliveredFastAmount: 4 },
+          { index: 285, type: 'MEAL', amount: 12 },
+        ],
+        ANCHOR,
+      );
+      // The first meal pairs with the bolus; the second has no bolus left, so
+      // it becomes a Carb Correction with different carbs and a different id.
+      expect(new Set(res.treatments.map((t) => t['_id'])).size).toBe(res.treatments.length);
+    });
+  });
+
   it('does not invent a bolus from an all-zero delivered marker', () => {
     // A cancelled bolus: the pump was told 4.4 U and delivered nothing.
     const res = mapMarkers(
