@@ -86,9 +86,37 @@ export function pumpClockReading(data: CareLinkData): PumpClockReading | undefin
    * `lastConduitUpdateServerDateTime` is what `correctTimeInDisplayMessage()`
    * actually reads, so it is the right evidence for a display/message payload
    * and is tried first when present.
+   *
+   * ⚠ TWO MEASURED DEFECTS, both fixed here (2026-11-28, live 780G).
+   *
+   * 1. **`lastConduitUpdateServerDateTime` DOES NOT EXIST on the wire.** It is
+   *    the field xDrip names, and it is absent from 8 of 8 live payloads. So the
+   *    preferred pair always silently fell through, and the fallback did all the
+   *    work. The field that IS sent is `lastConduitUpdateServerTime` — same
+   *    quantity, no `Date` suffix, epoch ms.
+   *
+   * 2. **`currentServerTime` is CDN-cached, so the fallback measured the cache
+   *    age, not the clock.** Measured across five captures: `currentServerTime`
+   *    led the request instant by 28-205 s while device→server transit is
+   *    1.3-1.6 s. The "drift" that reached Nightscout was therefore
+   *    substantially upload latency wearing a clock-error label — 0.1-4.7 min
+   *    on 226 of 227 devicestatus rows, on a pump whose clock is clean.
+   *
+   * Substituting (1) makes the residual sub-second on every capture and the
+   * drift exactly 0.0:
+   *
+   *     device pair (current):  raw -206313 ms -> drift -3.4 min
+   *     conduit pair (fixed):   raw   -502 ms -> drift  0.0 min
+   *
+   * `lastMedicalDeviceDataUpdateServerTime` is documented as an alias of
+   * `lastConduitUpdateServerTime` — they were identical on every capture — and
+   * is accepted as a last resort so a payload carrying only that name still
+   * resolves.
    */
+  const conduitServerTime =
+    data.lastConduitUpdateServerTime ?? data.lastMedicalDeviceDataUpdateServerTime;
   const pairs: Array<[string | number | undefined, number | undefined, string]> = [
-    [data.lastConduitDateTime, data.lastConduitUpdateServerDateTime, 'conduit'],
+    [data.lastConduitDateTime, conduitServerTime, 'conduit'],
     [data.sMedicalDeviceTime, data.currentServerTime, 'device'],
   ];
 
@@ -115,7 +143,12 @@ export function pumpClockReading(data: CareLinkData): PumpClockReading | undefin
 
     const offsetMs = Math.round(rawMs / QUARTER_HOUR_MS) * QUARTER_HOUR_MS;
     // One decimal: sub-minute drift is noise, but 6.4 vs 7.4 is not.
-    const driftMinutes = Math.round(((rawMs - offsetMs) / 60_000) * 10) / 10;
+    //
+    // `+ 0` normalises -0 to 0. A small NEGATIVE residual — the normal case, since
+    // transit is device-behind-server by a second — computes to -0, and -0
+    // renders as "-0.0" in a log and fails `Object.is(-0, 0)`. Found by a test
+    // that asserted drift is exactly 0 on a clean pump.
+    const driftMinutes = Math.round(((rawMs - offsetMs) / 60_000) * 10) / 10 + 0;
 
     return { rawMs, offsetMs, driftMinutes, label };
   }
