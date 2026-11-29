@@ -14,6 +14,47 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.1] — 2026-11-29
+
+### Fixed
+
+- **`node_modules` was tracked as a symlink to an absolute path in the
+  maintainer's home directory, and it shipped in v0.5.0.** Every clone created
+  `node_modules -> /home/<user>/projects/carelink-bridge/node_modules`: dangling
+  on any other machine until `npm ci` replaced it, and publishing a username and
+  directory layout in a public repo.
+
+  Two failures lined up. `.gitignore` carried `node_modules/` — with a trailing
+  slash, which matches a **directory** and not a symlink of the same name, so
+  the rule read as covering the path while missing it. And a worktree had
+  `ln -s <abs path> node_modules`, which `git add -A` staged. Nothing in CI
+  looked at what was **tracked**; the pipeline only ever asked whether the tree
+  compiled.
+
+  The symlink is untracked, `.gitignore` now has a bare `node_modules` line as
+  well as the directory form, and `test/repo-hygiene.test.ts` asks git what is
+  tracked so this cannot recur.
+
+- **`.env` backups were stageable.** `*.env` covers `.env`, but a backup named
+  `.env.bak-<date>` does not end in `.env`, so `git add -A` would have staged
+  the CareLink username, password and Nightscout API secret. Added `.env.*` and
+  `*.env.*`, with the same hygiene test asserting a backup is ignored.
+
+- **The macOS CI leg did not cover the second atomic write.** The job exists
+  because of `open()` flag portability, and it runs exactly one test file —
+  `test/atomic-write.test.ts` — which exercised `writeLoginDataAtomic` only.
+  `savePersistentState` had the same defect, and on macOS it is worse: it holds
+  consecutive-failure count, circuit-open time and last-success timestamp, so
+  the failure resets the circuit breaker on every restart, silently. Two tests
+  added to the file the macOS leg actually runs.
+
+### Changed
+
+- **Distribution moved to v0.6.0.** It was drafted as v0.5.0, but v0.5.0 was
+  spent on the correctness release and v0.5.1 on this patch. Nothing about that
+  work has regressed; it simply has no number until it ships. Advanced features
+  shift to v0.7.0+.
+
 ## [0.5.0] — 2026-11-29
 
 ### Added
@@ -1439,7 +1480,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.0...v0.4.1

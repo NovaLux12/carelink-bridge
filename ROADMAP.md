@@ -53,12 +53,13 @@ duplicates of these two), bolus identity and extended-bolus shape (#202/#203), a
 staleness gate that compared the payload to itself (#194). Plus the pump BG target range
 on `devicestatus.carelink.bgTargets` (#148), `relativeOffset` consumed (#147), and
 `doctor --deep` (#145). 894-test suite |
-| v0.5.1 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
+| v0.5.1 | ✅ | **v0.5.1** (2026-11-29) | Patch: untracked a `node_modules` symlink that leaked an absolute home path into every clone, closed the `.env`-backup gap, and extended the macOS leg's coverage to the second atomic write. |
+| v0.6.0 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
 `Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle
 (#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining:
 the SEA version-floor decision (collides with ADR 0007), and the HA add-on — which only runs
 on HA OS/Supervised, not plain-container installs |
-| v0.6.0+ | ❌ | — | Proposed, low priority |
+| v0.7.0+ | ❌ | — | Proposed, low priority |
 
 ---
 
@@ -350,13 +351,13 @@ unit change was needed.
 
 **Tracking:** [GitHub issue #10](https://github.com/NovaLux12/carelink-bridge/issues/10) (closed 2026-11-08, `COMPLETED`)
 
-## v0.5.1 — distribution (not yet started as a release)
+## v0.6.0 — distribution (not yet started as a release)
 
 **Goal:** make the bridge easy to install on a wider variety
 of hosts, beyond the current `git clone` + systemd path.
 
 **Renumbered 2026-11-29.** This scope was drafted as v0.5.0, but v0.5.0 was
-released as a correctness release — the marker, bolus and staleness defects a
+released as a correctness release and v0.5.1 as its patch — the marker, bolus and staleness defects a
 live 780G exposed. Distribution has not regressed; it simply has not shipped as
 a number yet, so the work below is unchanged and carries the next patch.
 

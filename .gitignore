@@ -1,3 +1,4 @@
+node_modules
 node_modules/
 dist/
 dist-bundle/
@@ -5,6 +6,10 @@ dist-sea/
 logindata.json
 state.json
 *.env
+# Backups of .env carry the same secrets and do NOT end in `.env`, so `*.env`
+# misses them. `git add -A` would stage a credential file.
+.env.*
+*.env.*
 .idea/
 # research/ holds the Medtronic CareLink investigation notes that inform
 # this fork's behaviour. The synthesised, scrubbed, published version of
