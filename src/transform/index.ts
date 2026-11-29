@@ -1053,7 +1053,32 @@ function sgvEntries(
   return sgvs;
 }
 
-export function transform(data: CareLinkData, sgvLimit?: number): TransformResult {
+export interface TransformOptions {
+  /**
+   * The pump's low-glucose-suspend level as observed on the PREVIOUS payload.
+   *
+   * `LOW_GLUCOSE_SUSPENDED` markers are a level re-asserted on every fetch, so
+   * one payload cannot tell an onset from a continuation. Carrying it here is
+   * what turns ~74 notes into the 5 real episodes they describe (measured
+   * 2026-11-29). Null/absent means "no previous observation".
+   */
+  suspendedPreviously?: boolean | null;
+}
+
+export interface TransformResultWithSuspend extends TransformResult {
+  /**
+   * The suspend level after this payload, for the caller to feed back in next
+   * time. Null when the payload carried no LGS marker — the caller must keep
+   * its previous value rather than reading null as "not suspended".
+   */
+  suspendLevel?: boolean | null;
+}
+
+export function transform(
+  data: CareLinkData,
+  sgvLimit?: number,
+  opts?: TransformOptions,
+): TransformResultWithSuspend {
   // The staleness gate measures the age of the DEVICE reading, so it must use a
   // server clock that is actually current. It cannot be `currentServerTime`:
   // that field is CDN-cached and lags true now by the cache age, so
@@ -1166,6 +1191,9 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
     // every `sgs[].sg` in it was mg/dL. Passing the declaration alone would
     // repeat that 18× error on the marker path (#201).
     mmolL: isMmolL(data),
+    // Level, not edge: seeded from the previous payload so a still-suspended
+    // pump does not write a note per poll (#204).
+    suspendedPreviously: opts?.suspendedPreviously ?? null,
   });
   if (markers.undatable > 0) {
     // Loud, because the alternative reading is "this fetch had no meals" when
@@ -1187,5 +1215,9 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
     devicestatus: [deviceStatusEntry(data, offset, offsetMilliseconds)],
     entries: sgvEntries(data, offset, offsetMilliseconds).slice(-limit),
     treatments: markers.treatments,
+    // Carried out so main.ts can feed it back on the next poll. Passed through
+    // even when null, because the caller's rule is "null means I learned
+    // nothing", not "null means not suspended".
+    suspendLevel: markers.suspendLevel,
   };
 }

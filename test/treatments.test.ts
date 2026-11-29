@@ -256,14 +256,21 @@ describe('mapMarkers', () => {
     });
   });
 
-  it('records AUTO_MODE_STATUS as a Note rather than discarding it', () => {
+  it('does not publish AUTO_MODE_STATUS as a treatment at all (#204)', () => {
+    // `autoModeOn` is a LEVEL re-asserted on every poll; publishing it as an
+    // edge wrote 647 identical notes in 48 h on the live account (median gap
+    // 299 s — one per CGM slot). The fact is already published correctly in
+    // `devicestatus.pump.autoMode.shieldState`, so a note is a duplicate of
+    // something a consumer can read from the devicestatus row without a
+    // stateful comparison over treatment history.
     const res = mapMarkers(
       [{ index: 273, type: 'AUTO_MODE_STATUS', autoModeOn: true }],
       ANCHOR,
     );
-    expect(res.treatments).toHaveLength(1);
-    expect(res.treatments[0]['eventType']).toBe('Note');
-    expect(String(res.treatments[0]['notes'])).toContain('SmartGuard auto-mode ON');
+    expect(res.treatments).toHaveLength(0);
+    // Counted, not silent — the operator should be able to see the markers are
+    // arriving and are deliberately not treatments.
+    expect(res.unmapped['AUTO_MODE_STATUS(level, in devicestatus)']).toBe(1);
   });
 
   it('counts a marker it cannot date rather than dropping it silently', () => {
@@ -735,18 +742,22 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
     expect(res.unmapped['INSULIN(zero amount)']).toBe(1);
   });
 
-  it('dates an index:-1 state marker from its relativeOffset instead of dropping it', () => {
+  it('does not date a state marker into a treatment, but still reports it (#204)', () => {
+    // The `index: -1` shape used to produce a Note. It no longer produces a
+    // treatment, so the relativeOffset dating is now only observable through
+    // the census — which is the point: the level is not an event.
     const res = mapMarkers(
       [{ index: -1, type: 'AUTO_MODE_STATUS', kind: 'Marker',
          autoModeOn: false, relativeOffset: -86400,
          dateTime: '2026-11-26T15:23:03.000-00:00' }],
       ANCHOR,
     );
-    expect(res.treatments).toHaveLength(1);
-    expect(res.treatments[0]['eventType']).toBe('Note');
-    expect(String(res.treatments[0]['notes'])).toContain('SmartGuard auto-mode OFF');
-    expect(new Date(String(res.treatments[0]['created_at'])).getTime())
-      .toBe(ANCHOR - 86_400_000);
+    expect(res.treatments).toHaveLength(0);
+    expect(res.unmapped['AUTO_MODE_STATUS(level, in devicestatus)']).toBe(1);
+    // An `index: -1` marker is datable from `relativeOffset`, so it must NOT be
+    // counted as undatable — that counter means "could not be dated", and the
+    // census would then point an operator at the wrong problem.
+    expect(res.undatable).toBe(0);
   });
 
   it('records a pump TIME_CHANGE rather than swallowing it', () => {
@@ -772,6 +783,102 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
       ANCHOR,
     );
     expect(resumed.treatments).toHaveLength(0);
+  });
+
+  describe('low-glucose suspend is a LEVEL, published as an edge (#204)', () => {
+    // Measured on the live account 2026-11-29 over 48 h: **74 `basal suspended`
+    // notes for 5 real suspend episodes**. The first episode alone wrote 30+
+    // consecutive notes at ~5-minute intervals, because `deliverySuspended:
+    // true` stays true for the whole episode and every re-assertion got a fresh
+    // `_id` from the advancing anchor.
+    //
+    // These assertions exist because the single-marker test above cannot see a
+    // sequence bug — which is exactly why the original defect shipped.
+
+    const LGS = (index: number, suspended: boolean) =>
+      ({ index, type: 'LOW_GLUCOSE_SUSPENDED', deliverySuspended: suspended });
+
+    it('emits ONE note for an episode re-sent across ten polls', () => {
+      // The same episode, re-asserted every poll with an advancing anchor —
+      // exactly what CareLink's rolling window produces.
+      let level: boolean | null = null;
+      const emitted: Record<string, unknown>[] = [];
+      for (let poll = 0; poll < 10; poll++) {
+        const res = mapMarkers(
+          [LGS(280 - poll, true)],
+          ANCHOR + poll * MARKER_SLOT_MS,
+          undefined,
+          { suspendedPreviously: level },
+        );
+        emitted.push(...res.treatments);
+        level = res.suspendLevel;
+      }
+      expect(emitted).toHaveLength(1);
+      expect(String(emitted[0]['notes'])).toContain('low glucose suspend');
+    });
+
+    it('emits exactly one more note when a second episode starts', () => {
+      let level: boolean | null = null;
+      const emitted: Record<string, unknown>[] = [];
+      // Episode 1 (3 polls), resume (1 poll), episode 2 (3 polls).
+      for (const suspended of [true, true, true, false, true, true, true]) {
+        const res = mapMarkers(
+          [LGS(280, suspended)],
+          ANCHOR,
+          undefined,
+          { suspendedPreviously: level },
+        );
+        emitted.push(...res.treatments);
+        level = res.suspendLevel;
+      }
+      expect(emitted).toHaveLength(2);
+    });
+
+    it('publishes both onsets when one payload carries two episodes', () => {
+      // The live array genuinely holds several LGS markers alternating
+      // false/true. Each `false` is a real end of episode, so a later `true` in
+      // the same array is a NEW onset and must be published. Deriving the level
+      // from "was the previous payload suspended" alone would swallow it.
+      const res = mapMarkers(
+        [
+          LGS(181, true),
+          LGS(187, false),
+          LGS(202, true),
+          LGS(214, false),
+        ],
+        ANCHOR,
+      );
+      expect(res.treatments).toHaveLength(2);
+      for (const t of res.treatments) {
+        expect(String(t['notes'])).toContain('low glucose suspend');
+      }
+      // The level after this payload is "not suspended".
+      expect(res.suspendLevel).toBe(false);
+    });
+
+    it('reports null when the payload carried no LGS marker at all', () => {
+      // Null means "learned nothing". If a payload without an LGS marker
+      // reported `false`, the caller would overwrite its state, and the next
+      // real `true` would be published as a fresh onset — manufacturing exactly
+      // the duplicates this fix removes.
+      const res = mapMarkers([{ index: 280, type: 'MEAL', amount: 20 }], ANCHOR, undefined, {
+        suspendedPreviously: true,
+      });
+      expect(res.suspendLevel).toBeNull();
+    });
+
+    it('does not re-emit after a restart, because the level is carried in', () => {
+      // A restart loses in-memory state; state.json carries the level. Without
+      // it, every restart mid-episode publishes a fresh onset note.
+      const res = mapMarkers(
+        [LGS(280, true)],
+        ANCHOR,
+        undefined,
+        { suspendedPreviously: true },
+      );
+      expect(res.treatments).toHaveLength(0);
+      expect(res.unmapped['LOW_GLUCOSE_SUSPENDED(still suspended)']).toBe(1);
+    });
   });
 
   it('refuses a future-dated offset rather than emitting it', () => {

@@ -337,6 +337,13 @@ export interface MarkerMappingResult {
   unmapped: Record<string, number>;
   /** Markers dropped because they could not be dated. */
   undatable: number;
+  /**
+   * The suspend level after this payload, to be fed back in as
+   * `ctx.suspendedPreviously` on the next call. `null` when the payload carried
+   * no LGS marker at all, meaning the caller learned nothing and should keep
+   * whatever it had.
+   */
+  suspendLevel: boolean | null;
 }
 
 /**
@@ -359,6 +366,22 @@ export interface MarkerContext {
    * mg/dL readings throughout), so the caller passes the *guarded* answer.
    */
   mmolL?: boolean;
+  /**
+   * Whether the PREVIOUS payload left the pump in a low-glucose suspend.
+   *
+   * `LOW_GLUCOSE_SUSPENDED` is a LEVEL: every marker inside a suspend episode
+   * carries `deliverySuspended: true`, so one payload cannot say which marker
+   * is the onset. Measured on the live account 2026-11-29 over 48 h: 74
+   * published `basal suspended` notes covering **5 real episodes** — the first
+   * episode alone produced 30+ consecutive notes, one per poll.
+   *
+   * Only the onset is an event, so the transition is tracked ACROSS payloads.
+   * This module maps one payload at a time by design, so the caller owns the
+   * state and passes it in. `null`/absent means "no previous observation",
+   * which emits the current level — a restart must not lose an episode already
+   * in progress.
+   */
+  suspendedPreviously?: boolean | null;
 }
 
 /**
@@ -455,6 +478,7 @@ export function mapMarkers(
     // discarded (measured). A census that corrupts itself is worse than none.
     unmapped: Object.create(null) as Record<string, number>,
     undatable: 0,
+    suspendLevel: null,
   };
   if (!Array.isArray(markers) || markers.length === 0) return out;
   // Snap once, here, so every marker in this payload is dated off the same
@@ -483,6 +507,30 @@ export function mapMarkers(
   const MAPPER_TYPES = new Set([
     ...MEAL_TYPES, ...INSULIN_TYPES, ...BG_TYPES, ...CALIBRATION_TYPES,
   ]);
+
+  /**
+   * The suspend level as of the marker currently being walked, seeded from the
+   * previous payload.
+   *
+   * Seeded rather than re-derived because one payload can contain several LGS
+   * markers — the live array holds five, alternating `false, true, false,
+   * true, false` — and each `false` is a genuine end of episode, so a later
+   * `true` in the SAME array is a new onset and must be published. Walking the
+   * level here makes that fall out instead of needing a special case.
+   */
+  let suspendLevel: boolean | null = ctx?.suspendedPreviously ?? null;
+
+  /**
+   * Whether this payload carried an LGS marker at all.
+   *
+   * The seeded level must NOT be reported back as if it were an observation:
+   * `suspendLevel: null` is the caller's signal that nothing was learned and it
+   * should keep what it had. Returning the seed instead would make "this
+   * payload said nothing" indistinguishable from "this payload said still
+   * suspended", and the caller would have no way to tell a truncated payload
+   * from a real one.
+   */
+  let sawSuspendMarker = false;
 
   for (const raw of markers) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -742,28 +790,77 @@ export function mapMarkers(
       continue;
     }
     if (t === 'AUTO_MODE_STATUS') {
-      const note = emit(m, 'Note');
-      if (note) {
-        note.notes = `SmartGuard auto-mode ${m.autoModeOn === true ? 'ON' : 'OFF'}`;
-      }
+      // `autoModeOn` is a LEVEL — the pump's current SmartGuard mode,
+      // re-asserted on every payload — published as if it were an EDGE.
+      //
+      // Measured on the live account 2026-11-29: 647 identical
+      // `SmartGuard auto-mode OFF` notes in 48 h, median gap 299 s — one per
+      // CGM slot. Every genuine transition is buried, and a consumer counting
+      // SmartGuard changes over-counts by two orders of magnitude.
+      //
+      // Dedup is per-treatment `_id` at Nightscout, and the marker's `index` is
+      // -1 with `dateTime`/`relativeOffset` both keyed to the fetch anchor, so
+      // each poll mints a new `_id` and nothing can collide.
+      //
+      // The value is already published CORRECTLY and cheaply elsewhere:
+      // `devicestatus.pump.autoMode.shieldState`. So the note is dropped
+      // entirely rather than deduped — a second copy of a level, emitted once
+      // per transition, is still a copy of something a consumer can read from
+      // the devicestatus row without a stateful comparison over the whole
+      // treatment history.
+      //
+      // Counted, not silent: an operator should be able to see the markers are
+      // arriving and are deliberately not treatments.
+      countUnmapped('AUTO_MODE_STATUS(level, in devicestatus)');
       continue;
     }
     if (t === 'LOW_GLUCOSE_SUSPENDED') {
-      // `deliverySuspended` is the pump's own statement. Only the ACTIVE state
-      // is an event worth recording; the "resumed" marker is the absence of
-      // one, and writing both would double the note count without adding a
-      // second fact.
-      if (m.deliverySuspended !== true) {
+      // Same shape, same defect, and it is the more dangerous half: a suspend
+      // is an insulin DELIVERY event, and these are the notes that say why the
+      // basal stopped.
+      //
+      // Measured on the live account 2026-11-29: **74 `basal suspended` notes
+      // for 5 real suspend episodes** over 48 h. The first episode alone wrote
+      // 30+ consecutive notes at ~5-minute intervals, one per poll, because
+      // `deliverySuspended: true` stays true for the whole episode and each
+      // re-assertion got a fresh `_id`.
+      //
+      // Only the ONSET is an event. The marker's own `deliverySuspended` cannot
+      // express "this is the onset" — every marker inside the episode says
+      // `true` — so the transition has to be tracked across marker arrays.
+      // `suspendState` carries that from the caller (null = unknown), because
+      // this function sees one payload at a time.
+      const suspended = m.deliverySuspended === true;
+      sawSuspendMarker = true;
+      if (suspended) {
+        if (suspendLevel === true) {
+          // Still suspended — the level has not changed, so this re-assertion
+          // is not a second event.
+          countUnmapped('LOW_GLUCOSE_SUSPENDED(still suspended)');
+          continue;
+        }
+        const note = emit(m, 'Note');
+        if (note) note.notes = 'basal suspended — low glucose suspend triggered';
+        suspendLevel = true;
+      } else {
+        // The resume is not published: the absence of a suspend is not a
+        // second event, and the episode's end is visible as the next
+        // non-suspended reading. It still has to clear the level, or the next
+        // onset in the same array would be swallowed.
         countUnmapped('LOW_GLUCOSE_SUSPENDED(resumed)');
-        continue;
+        suspendLevel = false;
       }
-      const note = emit(m, 'Note');
-      if (note) note.notes = 'basal suspended — low glucose suspend triggered';
       continue;
     }
 
     countUnmapped(t);
   }
+
+  // Report the level so the caller can carry it into the next payload. Left
+  // null when this payload carried no LGS marker, so a payload without one
+  // cannot silently reset the caller's state to "not suspended" and manufacture
+  // an onset on the next one.
+  out.suspendLevel = sawSuspendMarker ? suspendLevel : null;
 
   return out;
 }

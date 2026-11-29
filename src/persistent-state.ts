@@ -26,6 +26,17 @@ export interface PersistentState {
   circuitOpenUntil: number;
   lastRefreshTokenUse: number | null;
   nextScheduledRefresh: number | null;
+  /**
+   * Whether the pump was in a low-glucose suspend on the last observed payload,
+   * or null when no payload carrying an LGS marker has been seen.
+   *
+   * Persisted because the transition has to survive a restart: without it the
+   * first poll after a restart re-emits an onset note for an episode already in
+   * progress, which is the duplicate-write defect this field exists to
+   * prevent, arriving by a different route. Measured 2026-11-29: 74 notes for
+   * 5 real episodes.
+   */
+  suspended?: boolean | null;
 }
 
 export function defaultState(): PersistentState {
@@ -36,6 +47,7 @@ export function defaultState(): PersistentState {
     circuitOpenUntil: 0,
     lastRefreshTokenUse: null,
     nextScheduledRefresh: null,
+    suspended: null,
   };
 }
 
@@ -60,6 +72,10 @@ function isValidState(data: unknown): data is PersistentState {
   if (typeof d['circuitOpenUntil'] !== 'number') return false;
   if (d['lastRefreshTokenUse'] !== null && typeof d['lastRefreshTokenUse'] !== 'number') return false;
   if (d['nextScheduledRefresh'] !== null && typeof d['nextScheduledRefresh'] !== 'number') return false;
+  // Additive and optional: a state.json written before this field existed must
+  // still load, or every upgrade would reset the circuit breaker and the
+  // last-success clock along with it.
+  if (d['suspended'] !== undefined && d['suspended'] !== null && typeof d['suspended'] !== 'boolean') return false;
   return true;
 }
 
