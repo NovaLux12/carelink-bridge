@@ -53,7 +53,15 @@ async function main(argv: string[]): Promise<number> {
   if (sub === 'doctor') {
     await loadEnv();
     const { doctorCli } = await import('./doctor.js');
-    return doctorCli();
+    // Pass the REMAINING argv, not nothing. Dropping it here made `--deep`
+    // silently evaporate on the bundle and SEA builds: the run printed the
+    // unauthenticated banner, executed zero authenticated rows, and still
+    // reached "All checks passed" with exit 0 (issue #218). It is the one mode
+    // that can catch a dead refresh token or a 204/206 on the v13 route, so a
+    // packaged install was being told it was ready without a single
+    // authenticated call. Unknown flags now also exit 2 instead of being
+    // swallowed, because `doctorCli()` is what validates them.
+    return doctorCli(argv.slice(1));
   }
 
   if (sub === 'login') {

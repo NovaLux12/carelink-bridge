@@ -11,6 +11,24 @@ import * as logger from '../src/logger.js';
 const H = 3_600_000;
 const MIN = 60_000;
 
+/**
+ * Select AND commit — what a successful upload does.
+ *
+ * Before issue #212 the filter committed inside the selection call, so every
+ * test below simply called it twice. That implicit contract is gone: a batch is
+ * recorded only once the transport accepts it, which is what stops a failed
+ * POST losing the batch permanently. These tests are about dedup, not about the
+ * commit point, so they commit immediately and keep asserting the same thing.
+ */
+function send<T>(
+  f: { (items: T[]): T[]; commit(delivered: T[]): void },
+  items: T[],
+): T[] {
+  const out = f(items);
+  f.commit(out);
+  return out;
+}
+
 interface FakeEntry {
   type: string;
   someDateKey: number;
@@ -51,11 +69,11 @@ describe('makeRecencyFilter() — duplicate suppression (the original contract)'
     const base = Date.now() - 2 * H;
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey);
 
-    expect(filter([2, 3, 4].map(n => sgv(base + n)))).toHaveLength(3);
+    expect(send(filter, [2, 3, 4].map(n => sgv(base + n)))).toHaveLength(3);
 
-    expect(filter([2, 3, 4].map(n => sgv(base + n)))).toHaveLength(0);
+    expect(send(filter, [2, 3, 4].map(n => sgv(base + n)))).toHaveLength(0);
 
-    const filtered = filter([2, 3, 4, 8, 6, 7, 5].map(n => sgv(base + n)));
+    const filtered = send(filter, [2, 3, 4, 8, 6, 7, 5].map(n => sgv(base + n)));
     expect(filtered).toHaveLength(4);
     const dates = filtered.map((f) => f.someDateKey - base);
     for (const val of [5, 6, 7, 8]) {
@@ -67,9 +85,9 @@ describe('makeRecencyFilter() — duplicate suppression (the original contract)'
     const base = Date.now() - 2 * H;
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey);
 
-    expect(filter([sgv(base), sgv(base + 300_000)])).toHaveLength(2);
-    expect(filter([sgv(base), sgv(base + 300_000)])).toHaveLength(0);
-    expect(filter([sgv(base), sgv(base + 300_000), sgv(base + 600_000)])).toHaveLength(1);
+    expect(send(filter, [sgv(base), sgv(base + 300_000)])).toHaveLength(2);
+    expect(send(filter, [sgv(base), sgv(base + 300_000)])).toHaveLength(0);
+    expect(send(filter, [sgv(base), sgv(base + 300_000), sgv(base + 600_000)])).toHaveLength(1);
   });
 });
 
@@ -87,20 +105,20 @@ describe('makeRecencyFilter() — a late arrival is recovered, not discarded', (
     const t0 = now - 30 * MIN;
 
     // Two consecutive polls, 5 min apart, one reading each.
-    expect(filter([sgv(t0)])).toHaveLength(1);
+    expect(send(filter, [sgv(t0)])).toHaveLength(1);
     now += 5 * MIN;
-    expect(filter([sgv(t0 + 5 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(t0 + 5 * MIN)])).toHaveLength(1);
 
     // 02:20-shaped: t0+5min was sent, then CareLink backfills a slot BETWEEN
     // the two — the exact case the old high-water mark swallowed.
     now += 5 * MIN;
-    const late = filter([sgv(t0 + 2 * MIN)]);
+    const late = send(filter, [sgv(t0 + 2 * MIN)]);
     expect(late).toHaveLength(1);
     expect(late[0].someDateKey).toBe(t0 + 2 * MIN);
 
     // ...and it is not sent again on the following poll.
     now += 5 * MIN;
-    expect(filter([sgv(t0 + 2 * MIN)])).toHaveLength(0);
+    expect(send(filter, [sgv(t0 + 2 * MIN)])).toHaveLength(0);
   });
 
   it('recovers a late arrival even after several newer readings have gone', () => {
@@ -111,11 +129,11 @@ describe('makeRecencyFilter() — a late arrival is recovered, not discarded', (
     // Ten polls forward, so the late reading is far behind the frontier.
     for (let i = 0; i < 10; i++) {
       now += 5 * MIN;
-      expect(filter([sgv(t0 + i * 5 * MIN)])).toHaveLength(1);
+      expect(send(filter, [sgv(t0 + i * 5 * MIN)])).toHaveLength(1);
     }
 
     now += 5 * MIN;
-    expect(filter([sgv(t0 + 3 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(t0 + 3 * MIN)])).toHaveLength(1);
   });
 
   it('does not re-post a whole window when nothing new arrived', () => {
@@ -124,11 +142,11 @@ describe('makeRecencyFilter() — a late arrival is recovered, not discarded', (
     const base = now - H;
     const window = [0, 1, 2, 3, 4, 5].map(i => sgv(base + i * 5 * MIN));
 
-    expect(filter(window)).toHaveLength(6);
+    expect(send(filter, window)).toHaveLength(6);
     // The same window again — every item is already-forwarded, so nothing goes,
     // even though every item is comfortably inside the forward window.
-    expect(filter(window)).toHaveLength(0);
-    expect(filter([...window, sgv(base + 6 * 5 * MIN)])).toHaveLength(1);
+    expect(send(filter, window)).toHaveLength(0);
+    expect(send(filter, [...window, sgv(base + 6 * 5 * MIN)])).toHaveLength(1);
   });
 
   it('treats a timestamp older than the window as debris, not as a late arrival', () => {
@@ -138,9 +156,9 @@ describe('makeRecencyFilter() — a late arrival is recovered, not discarded', (
       forwardWindowMs: 6 * H,
     });
 
-    expect(filter([sgv(now - 7 * H)])).toHaveLength(0);
+    expect(send(filter, [sgv(now - 7 * H)])).toHaveLength(0);
     // Just inside the bound still passes.
-    expect(filter([sgv(now - 5 * H)])).toHaveLength(1);
+    expect(send(filter, [sgv(now - 5 * H)])).toHaveLength(1);
   });
 
   it('evicts and re-forwards consistently — eviction never re-posts the window', () => {
@@ -154,12 +172,12 @@ describe('makeRecencyFilter() — a late arrival is recovered, not discarded', (
     });
     const t = now - 50 * MIN;
 
-    expect(filter([sgv(t)])).toHaveLength(1);
+    expect(send(filter, [sgv(t)])).toHaveLength(1);
     // Age it past the window on both sides, then bring the timestamp back into
     // range by doing nothing but letting the clock advance past it.
     now += 90 * MIN;
-    expect(filter([sgv(t)])).toHaveLength(0); // outside the window: debris
-    expect(filter([sgv(t + 90 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(t)])).toHaveLength(0); // outside the window: debris
+    expect(send(filter, [sgv(t + 90 * MIN)])).toHaveLength(1);
   });
 });
 
@@ -168,17 +186,17 @@ describe('makeRecencyFilter() — future-dated reading must not poison the horiz
     const base = Date.now() - 2 * H;
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey);
 
-    expect(filter([sgv(base + 1000), sgv(base + 2000)])).toHaveLength(2);
+    expect(send(filter, [sgv(base + 1000), sgv(base + 2000)])).toHaveLength(2);
 
     // The poison: one reading a year in the future. Inside no plausible bound.
     const poison = Date.now() + 365 * 24 * H;
-    expect(filter([sgv(poison)])).toHaveLength(0);
+    expect(send(filter, [sgv(poison)])).toHaveLength(0);
 
     // The old filter emitted this AND set the mark beyond now, so everything
     // below returned []. That is the regression under test.
-    expect(filter([sgv(base + 3000), sgv(base + 4000)])).toHaveLength(2);
-    expect(filter([sgv(base + 3000), sgv(base + 4000)])).toHaveLength(0);
-    expect(filter([sgv(base + 5000)])).toHaveLength(1);
+    expect(send(filter, [sgv(base + 3000), sgv(base + 4000)])).toHaveLength(2);
+    expect(send(filter, [sgv(base + 3000), sgv(base + 4000)])).toHaveLength(0);
+    expect(send(filter, [sgv(base + 5000)])).toHaveLength(1);
   });
 
   it('logs the rejection with the value and the bound — never silent', () => {
@@ -186,7 +204,7 @@ describe('makeRecencyFilter() — future-dated reading must not poison the horiz
     const poison = Date.now() + 365 * 24 * H;
 
     const lines = capture(() => {
-      expect(filter([sgv(poison)])).toHaveLength(0);
+      expect(send(filter, [sgv(poison)])).toHaveLength(0);
     });
 
     expect(lines).toHaveLength(1);
@@ -208,25 +226,25 @@ describe('makeRecencyFilter() — future-dated reading must not poison the horiz
     });
 
     const skewed = now + 3 * H;
-    expect(filter([sgv(skewed)])).toHaveLength(1);
+    expect(send(filter, [sgv(skewed)])).toHaveLength(1);
     // ...but only once — the mark is capped at now, so the set is what stops it
     // being re-posted on every following poll.
-    expect(filter([sgv(skewed)])).toHaveLength(0);
+    expect(send(filter, [sgv(skewed)])).toHaveLength(0);
 
     // A genuine, past-dated reading still flows. Under the OLD behaviour this
     // returned [] because lastTime was now + 3 h.
-    expect(filter([sgv(now - MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(now - MIN)])).toHaveLength(1);
   });
 
   it('accepts exactly the 26 h bound and rejects one millisecond beyond it', () => {
     const now = Date.now();
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
 
-    expect(filter([sgv(now + MAX_FUTURE_SKEW_MS)])).toHaveLength(1);
+    expect(send(filter, [sgv(now + MAX_FUTURE_SKEW_MS)])).toHaveLength(1);
 
     const beyond = now + MAX_FUTURE_SKEW_MS + 1;
     const lines = capture(() => {
-      expect(filter([sgv(beyond)])).toHaveLength(0);
+      expect(send(filter, [sgv(beyond)])).toHaveLength(0);
     });
     expect(lines).toHaveLength(1);
   });
@@ -236,8 +254,8 @@ describe('makeRecencyFilter() — future-dated reading must not poison the horiz
     const now = Date.now();
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
 
-    expect(filter([sgv(now + 20 * H), sgv(now + 40 * H)])).toHaveLength(1);
-    expect(filter([sgv(now - 5 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(now + 20 * H), sgv(now + 40 * H)])).toHaveLength(1);
+    expect(send(filter, [sgv(now - 5 * MIN)])).toHaveLength(1);
   });
 });
 
@@ -250,7 +268,7 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
     });
     const base = now - 2 * H;
 
-    expect(filter([sgv(base + 10 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(base + 10 * MIN)])).toHaveLength(1);
 
     // A pump clock corrected backwards by EIGHT hours — not DST, which the
     // interval forward window now absorbs on its own (see the test below), but
@@ -259,13 +277,13 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
     const rewound = now - 9 * H;
     for (let i = 0; i < 3; i++) {
       now += 5 * MIN;
-      expect(filter([sgv(rewound), sgv(rewound + 5 * MIN)])).toHaveLength(0);
+      expect(send(filter, [sgv(rewound), sgv(rewound + 5 * MIN)])).toHaveLength(0);
     }
 
     // Past the stall window the filter resynchronises and data flows again.
     now += 30 * MIN;
     const lines = capture(() => {
-      expect(filter([sgv(rewound + 10 * MIN)])).toHaveLength(1);
+      expect(send(filter, [sgv(rewound + 10 * MIN)])).toHaveLength(1);
     });
     expect(lines).toHaveLength(1);
     const rec = JSON.parse(lines[0]);
@@ -275,8 +293,8 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
 
     // ...and suppression resumes against the re-anchored floor, rather than
     // re-posting the same reading every poll.
-    expect(filter([sgv(rewound + 10 * MIN)])).toHaveLength(0);
-    expect(filter([sgv(rewound + 15 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(rewound + 10 * MIN)])).toHaveLength(0);
+    expect(send(filter, [sgv(rewound + 15 * MIN)])).toHaveLength(1);
   });
 
   it('absorbs a one-hour DST fall-back without needing the reset at all', () => {
@@ -289,12 +307,12 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
       stallResetMs: 30 * MIN,
     });
 
-    expect(filter([sgv(now - 10 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(now - 10 * MIN)])).toHaveLength(1);
 
     now += 5 * MIN;
     const earlier = now - H - 10 * MIN; // one hour, plus the 5 min just elapsed
     const lines = capture(() => {
-      expect(filter([sgv(earlier)])).toHaveLength(1);
+      expect(send(filter, [sgv(earlier)])).toHaveLength(1);
     });
     expect(lines).toHaveLength(0); // no warning: this is not a stall
   });
@@ -307,19 +325,19 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
     });
     const base = now - 2 * H;
 
-    expect(filter([sgv(base)])).toHaveLength(1);
+    expect(send(filter, [sgv(base)])).toHaveLength(1);
 
     // Four polls over four hours: repeats, then an empty one, then a repeat.
     // None of them is evidence that the window is wrong, so none may warn.
     const lines = capture(() => {
       now += 60 * MIN;
-      expect(filter([sgv(base)])).toHaveLength(0);
+      expect(send(filter, [sgv(base)])).toHaveLength(0);
       now += 60 * MIN;
-      expect(filter([sgv(base)])).toHaveLength(0);
+      expect(send(filter, [sgv(base)])).toHaveLength(0);
       now += 60 * MIN;
-      expect(filter([])).toHaveLength(0);
+      expect(send(filter, [])).toHaveLength(0);
       now += 60 * MIN;
-      expect(filter([sgv(base)])).toHaveLength(0);
+      expect(send(filter, [sgv(base)])).toHaveLength(0);
     });
     expect(lines).toHaveLength(0);
   });
@@ -329,10 +347,10 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
     const base = now - 2 * H;
 
-    expect(filter([sgv(base)])).toHaveLength(1);
-    expect(filter([sgv(now + 100 * H)])).toHaveLength(0);
+    expect(send(filter, [sgv(base)])).toHaveLength(1);
+    expect(send(filter, [sgv(now + 100 * H)])).toHaveLength(0);
     // The genuine next reading still flows.
-    expect(filter([sgv(base + 5 * MIN)])).toHaveLength(1);
+    expect(send(filter, [sgv(base + 5 * MIN)])).toHaveLength(1);
   });
 });
 
@@ -340,7 +358,7 @@ describe('makeRecencyFilter() — unusable timestamps are reported, not swallowe
   it('warns and drops items whose time is NaN (e.g. an unparseable created_at)', () => {
     const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey);
     const lines = capture(() => {
-      expect(filter([{ type: 'sgv', someDateKey: Number.NaN }])).toHaveLength(0);
+      expect(send(filter, [{ type: 'sgv', someDateKey: Number.NaN }])).toHaveLength(0);
     });
     expect(lines).toHaveLength(1);
     const rec = JSON.parse(lines[0]);

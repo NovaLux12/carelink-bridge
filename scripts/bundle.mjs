@@ -150,6 +150,41 @@ async function main() {
   }
   console.log('smoke    `--help` lists the subcommands');
 
+  // The dispatcher used to call `doctorCli()` with NO arguments, so every flag
+  // evaporated on the bundle: `--deep` printed the unauthenticated banner, ran
+  // zero authenticated rows and still exited 0 with "All checks passed" (issue
+  // #218). The existing smoke test ran `doctor` with no flags, which is exactly
+  // why packaging could not see it. These two assertions are the ones that
+  // would have.
+  const deep = spawnSync(process.execPath, [OUT_FILE, 'doctor', '--deep'], {
+    cwd: ROOT,
+    encoding: 'utf-8',
+    timeout: 60_000,
+    env: { ...process.env, CARELINK_QUIET: 'true' },
+  });
+  if (!`${deep.stdout ?? ''}`.includes('doctor --deep')) {
+    console.error(
+      '\nthe bundle dropped `--deep`: its banner must read "doctor --deep".\n' +
+        'This means the dispatcher is not passing argv through to doctorCli().',
+    );
+    process.exit(1);
+  }
+  console.log('smoke    `doctor --deep` reaches doctor with its flag');
+
+  const bogus = spawnSync(process.execPath, [OUT_FILE, 'doctor', '--bogus'], {
+    cwd: ROOT,
+    encoding: 'utf-8',
+    timeout: 30_000,
+  });
+  if (bogus.status !== 2) {
+    console.error(
+      `\nthe bundle accepted an unknown flag (exit ${bogus.status}, expected 2).\n` +
+        'A silent no-op on a typo is how `--deep` went unnoticed in the first place.',
+    );
+    process.exit(1);
+  }
+  console.log('smoke    an unknown doctor flag exits 2');
+
   console.log(`\nrun it:  node ${path.relative(ROOT, OUT_FILE)} [doctor|login]`);
   console.log('note:    needs Node >= 22.12; Chromium is NOT included (see docs/adr/0009).');
 }
