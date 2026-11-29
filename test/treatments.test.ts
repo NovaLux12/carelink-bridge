@@ -117,21 +117,120 @@ describe('mapMarkers', () => {
     expect(res.treatments[0].insulin).toBeUndefined();
   });
 
-  it('maps BG readings and calibration to a BG Check with fingerstick glucose', () => {
+  it('maps a BG reading to a BG Check labelled Finger', () => {
     const res = mapMarkers(
       [
         { index: 277, type: 'BG_READING', value: 118 },
         { index: 276, type: 'BG', value: 132 },
-        { index: 275, type: 'CALIBRATION', value: 120 },
       ],
       ANCHOR,
     );
-    expect(res.treatments).toHaveLength(3);
+    expect(res.treatments).toHaveLength(2);
     for (const t of res.treatments) {
       expect(t.eventType).toBe('BG Check');
       expect(t.glucoseType).toBe('Finger');
+      expect(t.units).toBe('mg/dL');
     }
-    expect(res.treatments.map((t) => t.glucose)).toEqual([118, 132, 120]);
+    expect(res.treatments.map((t) => t.glucose)).toEqual([118, 132]);
+  });
+
+  it('does NOT label a CALIBRATION as a fingerstick (#205)', () => {
+    // A calibration is a sensor adjustment, not a capillary measurement. The
+    // old code put CALIBRATION in the same set as the three BG spellings, so
+    // the handler could not tell them apart and hardcoded `Finger`.
+    //
+    // Measured 2026-11-29 on a live 780G + Instinct: every glucose marker in
+    // the payload was a CALIBRATION (7 of 7, zero BG_READING), each carrying
+    // `calibrationSuccess: true`, on a factory-calibrated sensor
+    // (`calFreeSensor: true`). So this is the population the bridge actually
+    // sees, not a hypothetical.
+    const res = mapMarkers(
+      [{ index: 275, type: 'CALIBRATION', value: 120, calibrationSuccess: true }],
+      ANCHOR,
+    );
+    expect(res.treatments).toHaveLength(1);
+    const t = res.treatments[0];
+    // The value is real, so it still renders — but it makes no claim about
+    // provenance.
+    expect(t.eventType).toBe('BG Check');
+    expect(t.glucose).toBe(120);
+    expect(t.units).toBe('mg/dL');
+    expect(t.glucoseType).toBeUndefined();
+    expect(String(t.notes)).toContain('calibration');
+    expect(String(t.notes)).toContain('accepted');
+  });
+
+  it('says nothing about acceptance when the calibration did not succeed', () => {
+    const res = mapMarkers(
+      [{ index: 275, type: 'CALIBRATION', value: 120, calibrationSuccess: false }],
+      ANCHOR,
+    );
+    expect(String(res.treatments[0].notes)).toBe('carelink-marker calibration');
+  });
+
+  it('drops a zero-valued glucose marker instead of publishing a hypo (#206)', () => {
+    // `sg === 0` is the vendor's "no glucose at this slot" sentinel — the SGV
+    // path already skips it. The marker path passed it through, so Nightscout
+    // stored `glucose: 0`, a severe fabricated hypo in a record people dose
+    // from, which can drive low-glucose logic downstream.
+    const zero = mapMarkers(
+      [
+        { index: 280, type: 'BG_READING', value: 0 },
+        { index: 282, type: 'BG', amount: 0 },
+        { index: 283, type: 'CALIBRATION', value: 0 },
+      ],
+      ANCHOR,
+    );
+    expect(zero.treatments).toEqual([]);
+    // Its own key, not folded into "no value": the sentinel's presence is the
+    // evidence that settles whether markers share the sgs[] convention.
+    expect(zero.unmapped).toEqual({
+      'BG_READING(zero value)': 1,
+      'BG(zero value)': 1,
+      'CALIBRATION(zero value)': 1,
+    });
+  });
+
+  it('converts a mmol/L marker glucose to mg/dL rather than writing the raw number (#201)', () => {
+    // 7.2 mmol/L published verbatim as `glucose: 7.2 units: mg/dL` is an 18×
+    // understatement — a value someone can dose from, reading as a
+    // catastrophic low.
+    const res = mapMarkers(
+      [{ index: 280, type: 'CALIBRATION', value: 7.2 }],
+      ANCHOR,
+      undefined,
+      { mmolL: true },
+    );
+    expect(res.treatments[0].glucose).toBe(Math.round(7.2 * 18.0182)); // 130
+    expect(res.treatments[0].units).toBe('mg/dL');
+    // The wire value is preserved in prose so the conversion is auditable.
+    expect(String(res.treatments[0].note)).toContain('7.2 mmol/L');
+  });
+
+  it('does not convert a marker value that cannot be mmol/L, even when the payload says so', () => {
+    // The declaration is known to lie: measured 2026-11-27, `bgUnits: MMOL_L`
+    // with mg/dL readings throughout. 253 × 18.0182 = 4559 mg/dL, which
+    // Nightscout then rendered as 253 mmol/L. The value's own magnitude is the
+    // guard.
+    const res = mapMarkers(
+      [{ index: 280, type: 'CALIBRATION', value: 253 }],
+      ANCHOR,
+      undefined,
+      { mmolL: true },
+    );
+    expect(res.treatments[0].glucose).toBe(253);
+    expect(res.treatments[0].note).toBeUndefined();
+  });
+
+  it('leaves an mg/dL payload untouched', () => {
+    const res = mapMarkers(
+      [{ index: 280, type: 'BG_READING', value: 118 }],
+      ANCHOR,
+      undefined,
+      { mmolL: false },
+    );
+    expect(res.treatments[0].glucose).toBe(118);
+    expect(res.treatments[0].note).toBeUndefined();
   });
 
   it('counts the declared-but-unhandled SmartGuard markers instead of inventing a shape', () => {
@@ -157,14 +256,21 @@ describe('mapMarkers', () => {
     });
   });
 
-  it('records AUTO_MODE_STATUS as a Note rather than discarding it', () => {
+  it('does not publish AUTO_MODE_STATUS as a treatment at all (#204)', () => {
+    // `autoModeOn` is a LEVEL re-asserted on every poll; publishing it as an
+    // edge wrote 647 identical notes in 48 h on the live account (median gap
+    // 299 s — one per CGM slot). The fact is already published correctly in
+    // `devicestatus.pump.autoMode.shieldState`, so a note is a duplicate of
+    // something a consumer can read from the devicestatus row without a
+    // stateful comparison over treatment history.
     const res = mapMarkers(
       [{ index: 273, type: 'AUTO_MODE_STATUS', autoModeOn: true }],
       ANCHOR,
     );
-    expect(res.treatments).toHaveLength(1);
-    expect(res.treatments[0]['eventType']).toBe('Note');
-    expect(String(res.treatments[0]['notes'])).toContain('SmartGuard auto-mode ON');
+    expect(res.treatments).toHaveLength(0);
+    // Counted, not silent — the operator should be able to see the markers are
+    // arriving and are deliberately not treatments.
+    expect(res.unmapped['AUTO_MODE_STATUS(level, in devicestatus)']).toBe(1);
   });
 
   it('counts a marker it cannot date rather than dropping it silently', () => {
@@ -624,6 +730,158 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
     expect(String(res.treatments[0]['notes'])).toContain('extended=120min');
   });
 
+  describe('extended boluses carry computable fields (#203)', () => {
+    // The old test above asserts the PROSE, which is how the defect survived:
+    // `extended=120min` was present in the display string and absent from every
+    // field a consumer can compute from. So a 2 U + 3 U over 2 h bolus read as
+    // 5 U on board at t=0, decaying from the wrong start.
+
+    const COMBO = {
+      index: 280, type: 'INSULIN', bolusType: 'COMBO',
+      programmedFastAmount: 2, deliveredFastAmount: 2,
+      programmedExtendedAmount: 3, deliveredExtendedAmount: 3,
+      programmedDuration: 120,
+    };
+
+    it('publishes a COMBO as Combo Bolus with duration and splits', () => {
+      const res = mapMarkers([COMBO], ANCHOR);
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['duration']).toBe(120);
+      // 2 of 5 immediate = 40%, 3 of 5 extended = 60%.
+      expect(t['splitNow']).toBe(40);
+      expect(t['splitExt']).toBe(60);
+      // The dose is still the total: Nightscout's schema treats `insulin` as
+      // the whole bolus and the split as its decomposition.
+      expect(t['insulin']).toBe(5);
+    });
+
+    it('handles a pure square-wave bolus (fast 0)', () => {
+      const res = mapMarkers(
+        [{ index: 281, type: 'INSULIN', bolusType: 'EXTENDED',
+           programmedFastAmount: 0, deliveredFastAmount: 0,
+           programmedExtendedAmount: 3, deliveredExtendedAmount: 3,
+           programmedDuration: 90 }],
+        ANCHOR,
+      );
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['duration']).toBe(90);
+      expect(t['splitNow']).toBe(0);
+      expect(t['splitExt']).toBe(100);
+    });
+
+    it('keeps an instant bolus as an instant bolus', () => {
+      // The live payload's own shape: FAST, duration 0, no extended amount. A
+      // regression that made every bolus a Combo Bolus would tell a consumer
+      // there is an extended tail that does not exist.
+      const res = mapMarkers(
+        [{ index: 282, type: 'INSULIN', bolusType: 'FAST',
+           programmedFastAmount: 4.5, deliveredFastAmount: 4.5,
+           programmedExtendedAmount: 0, deliveredExtendedAmount: 0,
+           programmedDuration: 0, completed: true }],
+        ANCHOR,
+      );
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Correction Bolus');
+      expect(t['duration']).toBeUndefined();
+      expect(t['splitNow']).toBeUndefined();
+      expect(t['splitExt']).toBeUndefined();
+    });
+
+    it('omits the split rather than writing 0/0 when the split is unknown', () => {
+      // A duration with no amounts at all (a payload mid-write). 0/0 would
+      // assert that nothing was immediate AND nothing extended, contradicting
+      // the dose in the same document.
+      const res = mapMarkers(
+        [{ index: 283, type: 'INSULIN', bolusType: 'COMBO',
+           programmedFastAmount: 2, deliveredFastAmount: 2,
+           programmedExtendedAmount: 0, deliveredExtendedAmount: 0,
+           programmedDuration: 60 }],
+        ANCHOR,
+      );
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['duration']).toBe(60);
+      // fast=2, ext=0 → 100/0 IS a real statement, so both are written.
+      expect(t['splitNow']).toBe(100);
+      expect(t['splitExt']).toBe(0);
+    });
+
+    it('applies the shape to a meal-paired bolus too', () => {
+      const res = mapMarkers(
+        [{ index: 284, type: 'MEAL', amount: 40 }, { ...COMBO, index: 284 }],
+        ANCHOR,
+      );
+      expect(res.treatments).toHaveLength(1);
+      const t = res.treatments[0];
+      expect(t['eventType']).toBe('Combo Bolus');
+      expect(t['carbs']).toBe(40);
+      expect(t['duration']).toBe(120);
+      expect(t['splitNow']).toBe(40);
+    });
+  });
+
+  describe('one physical bolus is one row across the programmed→delivered transition (#202)', () => {
+    // `bolusDelivered()` falls back to the PROGRAMMED amount while the pump has
+    // not reported delivery, on the stated assumption that the next poll
+    // overwrites the row. It could not: `treatmentId()` hashed the amount, so
+    // the delivered total produced a different `_id` and Nightscout kept both
+    // rows, double-counting one bolus at two totals.
+
+    const midBolus = {
+      index: 280, type: 'INSULIN', bolusType: 'FAST',
+      programmedFastAmount: 4.4, programmedExtendedAmount: 0,
+      programmedDuration: 0, completed: false,
+    };
+    const deliveredBolus = {
+      ...midBolus,
+      deliveredFastAmount: 1.85, deliveredExtendedAmount: 0,
+    };
+
+    it('the two polls agree on _id', () => {
+      const poll1 = mapMarkers([midBolus], ANCHOR).treatments[0];
+      const poll2 = mapMarkers([deliveredBolus], ANCHOR).treatments[0];
+      expect(poll2['_id']).toBe(poll1['_id']);
+    });
+
+    it('the later poll carries the delivered figure, not the programmed one', () => {
+      const poll2 = mapMarkers([deliveredBolus], ANCHOR).treatments[0];
+      expect(poll2['insulin']).toBe(1.85);
+    });
+
+    it('still gives two simultaneous boluses distinct ids', () => {
+      // Removing the amount from the hash must not merge two real doses at the
+      // same slot — that is the lost-insulin defect the occurrence counter
+      // exists to prevent.
+      const res = mapMarkers(
+        [
+          { index: 280, type: 'INSULIN', bolusType: 'FAST', deliveredFastAmount: 3, deliveredExtendedAmount: 0 },
+          { index: 280, type: 'INSULIN', bolusType: 'FAST', deliveredFastAmount: 4, deliveredExtendedAmount: 0 },
+        ],
+        ANCHOR,
+      );
+      expect(res.treatments).toHaveLength(2);
+      const ids = res.treatments.map((t) => t['_id']);
+      expect(new Set(ids).size).toBe(2);
+      expect(res.treatments.map((t) => t['insulin']).sort()).toEqual([3, 4]);
+    });
+
+    it('keeps a meal and its bolus distinct from a second meal at the same slot', () => {
+      const res = mapMarkers(
+        [
+          { index: 285, type: 'MEAL', amount: 45 },
+          { index: 285, type: 'INSULIN', bolusType: 'FAST', deliveredFastAmount: 4 },
+          { index: 285, type: 'MEAL', amount: 12 },
+        ],
+        ANCHOR,
+      );
+      // The first meal pairs with the bolus; the second has no bolus left, so
+      // it becomes a Carb Correction with different carbs and a different id.
+      expect(new Set(res.treatments.map((t) => t['_id'])).size).toBe(res.treatments.length);
+    });
+  });
+
   it('does not invent a bolus from an all-zero delivered marker', () => {
     // A cancelled bolus: the pump was told 4.4 U and delivered nothing.
     const res = mapMarkers(
@@ -636,18 +894,22 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
     expect(res.unmapped['INSULIN(zero amount)']).toBe(1);
   });
 
-  it('dates an index:-1 state marker from its relativeOffset instead of dropping it', () => {
+  it('does not date a state marker into a treatment, but still reports it (#204)', () => {
+    // The `index: -1` shape used to produce a Note. It no longer produces a
+    // treatment, so the relativeOffset dating is now only observable through
+    // the census — which is the point: the level is not an event.
     const res = mapMarkers(
       [{ index: -1, type: 'AUTO_MODE_STATUS', kind: 'Marker',
          autoModeOn: false, relativeOffset: -86400,
          dateTime: '2026-11-26T15:23:03.000-00:00' }],
       ANCHOR,
     );
-    expect(res.treatments).toHaveLength(1);
-    expect(res.treatments[0]['eventType']).toBe('Note');
-    expect(String(res.treatments[0]['notes'])).toContain('SmartGuard auto-mode OFF');
-    expect(new Date(String(res.treatments[0]['created_at'])).getTime())
-      .toBe(ANCHOR - 86_400_000);
+    expect(res.treatments).toHaveLength(0);
+    expect(res.unmapped['AUTO_MODE_STATUS(level, in devicestatus)']).toBe(1);
+    // An `index: -1` marker is datable from `relativeOffset`, so it must NOT be
+    // counted as undatable — that counter means "could not be dated", and the
+    // census would then point an operator at the wrong problem.
+    expect(res.undatable).toBe(0);
   });
 
   it('records a pump TIME_CHANGE rather than swallowing it', () => {
@@ -673,6 +935,102 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
       ANCHOR,
     );
     expect(resumed.treatments).toHaveLength(0);
+  });
+
+  describe('low-glucose suspend is a LEVEL, published as an edge (#204)', () => {
+    // Measured on the live account 2026-11-29 over 48 h: **74 `basal suspended`
+    // notes for 5 real suspend episodes**. The first episode alone wrote 30+
+    // consecutive notes at ~5-minute intervals, because `deliverySuspended:
+    // true` stays true for the whole episode and every re-assertion got a fresh
+    // `_id` from the advancing anchor.
+    //
+    // These assertions exist because the single-marker test above cannot see a
+    // sequence bug — which is exactly why the original defect shipped.
+
+    const LGS = (index: number, suspended: boolean) =>
+      ({ index, type: 'LOW_GLUCOSE_SUSPENDED', deliverySuspended: suspended });
+
+    it('emits ONE note for an episode re-sent across ten polls', () => {
+      // The same episode, re-asserted every poll with an advancing anchor —
+      // exactly what CareLink's rolling window produces.
+      let level: boolean | null = null;
+      const emitted: Record<string, unknown>[] = [];
+      for (let poll = 0; poll < 10; poll++) {
+        const res = mapMarkers(
+          [LGS(280 - poll, true)],
+          ANCHOR + poll * MARKER_SLOT_MS,
+          undefined,
+          { suspendedPreviously: level },
+        );
+        emitted.push(...res.treatments);
+        level = res.suspendLevel;
+      }
+      expect(emitted).toHaveLength(1);
+      expect(String(emitted[0]['notes'])).toContain('low glucose suspend');
+    });
+
+    it('emits exactly one more note when a second episode starts', () => {
+      let level: boolean | null = null;
+      const emitted: Record<string, unknown>[] = [];
+      // Episode 1 (3 polls), resume (1 poll), episode 2 (3 polls).
+      for (const suspended of [true, true, true, false, true, true, true]) {
+        const res = mapMarkers(
+          [LGS(280, suspended)],
+          ANCHOR,
+          undefined,
+          { suspendedPreviously: level },
+        );
+        emitted.push(...res.treatments);
+        level = res.suspendLevel;
+      }
+      expect(emitted).toHaveLength(2);
+    });
+
+    it('publishes both onsets when one payload carries two episodes', () => {
+      // The live array genuinely holds several LGS markers alternating
+      // false/true. Each `false` is a real end of episode, so a later `true` in
+      // the same array is a NEW onset and must be published. Deriving the level
+      // from "was the previous payload suspended" alone would swallow it.
+      const res = mapMarkers(
+        [
+          LGS(181, true),
+          LGS(187, false),
+          LGS(202, true),
+          LGS(214, false),
+        ],
+        ANCHOR,
+      );
+      expect(res.treatments).toHaveLength(2);
+      for (const t of res.treatments) {
+        expect(String(t['notes'])).toContain('low glucose suspend');
+      }
+      // The level after this payload is "not suspended".
+      expect(res.suspendLevel).toBe(false);
+    });
+
+    it('reports null when the payload carried no LGS marker at all', () => {
+      // Null means "learned nothing". If a payload without an LGS marker
+      // reported `false`, the caller would overwrite its state, and the next
+      // real `true` would be published as a fresh onset — manufacturing exactly
+      // the duplicates this fix removes.
+      const res = mapMarkers([{ index: 280, type: 'MEAL', amount: 20 }], ANCHOR, undefined, {
+        suspendedPreviously: true,
+      });
+      expect(res.suspendLevel).toBeNull();
+    });
+
+    it('does not re-emit after a restart, because the level is carried in', () => {
+      // A restart loses in-memory state; state.json carries the level. Without
+      // it, every restart mid-episode publishes a fresh onset note.
+      const res = mapMarkers(
+        [LGS(280, true)],
+        ANCHOR,
+        undefined,
+        { suspendedPreviously: true },
+      );
+      expect(res.treatments).toHaveLength(0);
+      expect(res.unmapped['LOW_GLUCOSE_SUSPENDED(still suspended)']).toBe(1);
+    });
   });
 
   it('refuses a future-dated offset rather than emitting it', () => {

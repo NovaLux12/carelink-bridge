@@ -397,6 +397,73 @@ describe('transform()', () => {
         expect(result.entries[0].sgv).toBe(117);
       });
     });
+
+    describe('the same unit decision governs marker glucose (#201)', () => {
+      // The SGV path and the marker path must agree about the payload's unit.
+      // They used to disagree in the worst possible way: the SGV path converted
+      // (with a plausibility guard) while the marker path hardcoded
+      // `units: 'mg/dL'` and applied no conversion at all, so on a mmol/L
+      // account a 7.2 mmol/L calibration was published as glucose 7.2 mg/dL —
+      // a plausible-looking, fabricated, severe hypo.
+
+      it('converts a marker glucose on a genuine mmol/L payload', () => {
+        const result = transform(data({
+          bgunits: 'MMOL_L',
+          sgBelowLimit: 3.8,
+          limits: [
+            { index: 0, highLimit: 0, lowLimit: 3.8, kind: 'Limits', version: 1 },
+          ],
+          sgs: [makeSG(8.1, 'Nov 27, 2026 15:21:01')],
+          markers: [
+            { index: 280, type: 'CALIBRATION', value: 7.2, calibrationSuccess: true },
+          ],
+        } as never));
+
+        const bg = result.treatments.find((t) => t['eventType'] === 'BG Check');
+        expect(bg?.['glucose']).toBe(130); // 7.2 × 18.0182 = 129.7 → 130
+        expect(bg?.['units']).toBe('mg/dL');
+      });
+
+      it('does not convert a marker glucose when the declaration is implausible', () => {
+        // The live 780G shape: declares MMOL_L, carries mg/dL throughout, and
+        // its own low limit (68) proves the scale. A marker value of 253 is
+        // 253 mg/dL, not 4559.
+        const result = transform(data({
+          bgunits: 'MMOL_L',
+          sgBelowLimit: 50,
+          limits: [
+            { index: 0, highLimit: 0, lowLimit: 68, kind: 'Limits', version: 1 },
+          ],
+          sgs: [makeSG(253, 'Nov 27, 2026 15:21:01')],
+          markers: [
+            { index: 280, type: 'BG_READING', value: 253 },
+          ],
+        } as never));
+
+        const bg = result.treatments.find((t) => t['eventType'] === 'BG Check');
+        expect(bg?.['glucose']).toBe(253);
+      });
+
+      it('publishes no BG Check at all for a zero-value marker (live 780G)', () => {
+        // Measured 2026-11-29: the live payload contains exactly one `sg: 0`
+        // slot (index 95) — the vendor's "no reading here" sentinel, on the
+        // same array that already skips it. A marker carrying 0 is the same
+        // sentinel and must not become glucose: 0.
+        const result = transform(data({
+          bgunits: 'MMOL_L',
+          sgBelowLimit: 50,
+          limits: [
+            { index: 0, highLimit: 0, lowLimit: 68, kind: 'Limits', version: 1 },
+          ],
+          sgs: [makeSG(253, 'Nov 27, 2026 15:21:01')],
+          markers: [
+            { index: 280, type: 'CALIBRATION', value: 0, calibrationSuccess: true },
+          ],
+        } as never));
+
+        expect(result.treatments.filter((t) => t['eventType'] === 'BG Check')).toEqual([]);
+      });
+    });
   });
 
   // ---- fields Nightscout's own plugins read -------------------------------

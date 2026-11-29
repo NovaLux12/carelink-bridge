@@ -256,6 +256,25 @@ function resolveReadingTime(
   offsetMilliseconds: number,
   data: CareLinkData,
 ): number {
+  // A string that carries its OWN zone or offset is already unambiguous and
+  // needs no pump clock and no `clientTimeZoneName`.
+  //
+  // This case was unhandled, and it crashed: every path below appends
+  // " UTC" to the string, so `2026-11-29T20:32:01.418-00:00` — the form a live
+  // 780G actually sends for `sMedicalDeviceTime` — parsed to NaN once the
+  // device offset was unavailable. The NaN then reached `timestampAsString()`,
+  // which throws by design, taking down the whole transform. Reached whenever a
+  // payload has no `sMedicalDeviceTime`/`currentServerTime` pair (v13
+  // display/message) yet still carries ISO-formatted readings.
+  //
+  // Checked BEFORE the offset path deliberately: an explicit offset in the
+  // string is a stronger statement than an inferred device clock.
+  const explicit = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(rawTime.trim());
+  if (explicit) {
+    const parsed = Date.parse(rawTime.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+
   const finiteOffset = Number.isFinite(offsetMilliseconds);
   if (finiteOffset) {
     const parsed = parsePumpTime(rawTime, '', offsetMilliseconds);
@@ -1053,22 +1072,73 @@ function sgvEntries(
   return sgvs;
 }
 
-export function transform(data: CareLinkData, sgvLimit?: number): TransformResult {
-  // The staleness gate measures the age of the DEVICE reading, so it must use a
-  // server clock that is actually current. It cannot be `currentServerTime`:
-  // that field is CDN-cached and lags true now by the cache age, so
-  // `currentServerTime - lastMedicalDeviceDataUpdateServerTime` reports
-  // `true_age - cache_age` and UNDERSTATES how old the payload is. Measured on
-  // 5 live 780G payloads on 2026-11-28 that gap was +28 to +205 s, which let a
-  // payload up to ~23 min old pass a 20-min refusal — this is the one condition
-  // the stale watchdog exists to catch, so a permissive error is the bad
-  // direction. `lastConduitUpdateServerTime` is the conduit update instant,
-  // 1.3-1.6 s from the device clock, and is the honest basis.
+export interface TransformOptions {
+  /**
+   * The pump's low-glucose-suspend level as observed on the PREVIOUS payload.
+   *
+   * `LOW_GLUCOSE_SUSPENDED` markers are a level re-asserted on every fetch, so
+   * one payload cannot tell an onset from a continuation. Carrying it here is
+   * what turns ~74 notes into the 5 real episodes they describe (measured
+   * 2026-11-29). Null/absent means "no previous observation".
+   */
+  suspendedPreviously?: boolean | null;
+}
+
+export interface TransformResultWithSuspend extends TransformResult {
+  /**
+   * The suspend level after this payload, for the caller to feed back in next
+   * time. Null when the payload carried no LGS marker — the caller must keep
+   * its previous value rather than reading null as "not suspended".
+   */
+  suspendLevel?: boolean | null;
+}
+
+export function transform(
+  data: CareLinkData,
+  sgvLimit?: number,
+  opts?: TransformOptions,
+): TransformResultWithSuspend {
+  // The staleness gate asks ONE question: how old is this data RELATIVE TO NOW.
+  // "Now" therefore has to come from a clock that is actually current, and the
+  // candidate fields are not interchangeable.
   //
-  // Preferred pair: conduit update vs last device data update. Fall back to
-  // `currentServerTime` only when the conduit field is absent (v13 omits it),
-  // and note that the fallback is the less trustworthy one.
-  const serverNow = data.lastConduitUpdateServerTime ?? data.currentServerTime;
+  // MEASURED 2026-11-29 against a live 780G, three fetches seconds apart:
+  //
+  //   currentServerTime − request end   −96, −82, −92 ms
+  //   (earlier capture)                  −81 ms
+  //
+  // So `currentServerTime` is the server's real clock, accurate to ~100 ms — it
+  // sits INSIDE the request window, which a cached value could not do across
+  // three consecutive requests. Issue #194 measured it leading by 28–205 s; the
+  // field is honest now and the guard simply did not re-run.
+  //
+  // ⚠ `lastConduitUpdateServerTime` CANNOT be used here, and using it made this
+  // gate a no-op. It is the instant the CONDUIT last uploaded — the DATA's own
+  // timestamp — and on an offline pump it is identical to
+  // `lastMedicalDeviceDataUpdateServerTime`, so the difference below is ~0 and a
+  // payload two hours old passed a 20-minute refusal. Verified by construction:
+  // a payload with both conduit fields two hours old and an accurate
+  // `currentServerTime` was accepted, not refused.
+  //
+  // That is the exact failure mode the watchdog exists to catch ("stale but
+  // 200"), so the permissive direction was the wrong one to get wrong.
+  //
+  // `currentServerTime` is the only field that answers "what time is it", and it
+  // is measured accurate to ~100 ms (above). If it is ABSENT the age cannot be
+  // measured at all, and this gate must then skip rather than assume:
+  //
+  //  - falling back to `lastConduitUpdateServerTime` compared the payload to
+  //    ITSELF (the no-op above);
+  //  - falling back to `Date.now()` makes every historical fixture and every
+  //    replay read as "decades stale", which is a false positive on the exact
+  //    check an operator relies on to mean something.
+  //
+  // Skipping is the honest state: "not measurable" is reported as such, never as
+  // fresh and never as stale.
+  const serverNow =
+    typeof data.currentServerTime === 'number' && Number.isFinite(data.currentServerTime)
+      ? data.currentServerTime
+      : undefined;
   if (
     typeof serverNow === 'number' &&
     typeof data.lastMedicalDeviceDataUpdateServerTime === 'number'
@@ -1160,7 +1230,16 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
     return markerTimeOrOffset(marker, alignedMarkerAnchor);
   };
 
-  const markers = mapMarkers(data.markers, markerAnchor, resolveMarkerTime);
+  const markers = mapMarkers(data.markers, markerAnchor, resolveMarkerTime, {
+    // The GUARDED answer, not the payload's declaration: `isMmolL()` applies
+    // the plausibility check, because a live 780G payload declared MMOL_L while
+    // every `sgs[].sg` in it was mg/dL. Passing the declaration alone would
+    // repeat that 18× error on the marker path (#201).
+    mmolL: isMmolL(data),
+    // Level, not edge: seeded from the previous payload so a still-suspended
+    // pump does not write a note per poll (#204).
+    suspendedPreviously: opts?.suspendedPreviously ?? null,
+  });
   if (markers.undatable > 0) {
     // Loud, because the alternative reading is "this fetch had no meals" when
     // in fact it had some that could not be placed in time.
@@ -1181,5 +1260,9 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
     devicestatus: [deviceStatusEntry(data, offset, offsetMilliseconds)],
     entries: sgvEntries(data, offset, offsetMilliseconds).slice(-limit),
     treatments: markers.treatments,
+    // Carried out so main.ts can feed it back on the next poll. Passed through
+    // even when null, because the caller's rule is "null means I learned
+    // nothing", not "null means not suspended".
+    suspendLevel: markers.suspendLevel,
   };
 }
