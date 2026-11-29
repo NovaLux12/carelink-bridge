@@ -17,11 +17,12 @@ If you want to **read or modify** the bridge's code, see
 2. Downloads your latest pump and CGM (sensor) data, plus your
    treatments — meals, boluses and fingersticks — and your pump's
    SmartGuard auto-mode state.
-3. Uploads all of it to your
+3. Uploads it to your
    [Nightscout](http://www.nightscout.info/) site, as three
    collections: `entries` (glucose), `devicestatus` (reservoir,
-   battery, IOB, auto-mode state, last alarm) and `treatments`
-   (meals, boluses, fingersticks).
+   battery, IOB, auto-mode state, last alarm, and your pump's BG target
+   range) and `treatments` (meals, boluses, glucose checks, extended
+   or combo doses, pump clock changes, and low-glucose-suspend onsets).
 
 Nightscout is a free, open-source website for tracking diabetes
 data. Once your data is there, you (and your chosen tools) can see
@@ -446,7 +447,7 @@ is in `.env.example` and `deploy/systemd/carelink-bridge.env.example`.
 | `CARELINK_PATIENT` | *(empty)* | Patient username, only needed if your care-partner account has multiple patients |
 | `CARELINK_DATA_PATH` | `auto` | Which CareLink data route to use. `auto` tries `POST {baseUrlCumulus}/display/message` (the route the modern CareLink Connect app uses, and the one needed for Instinct-era sensors) and falls back to the legacy `monitor/data` / `blePereodicDataEndpoint` / `connect/data` chain if it fails. `cumulus` uses only `display/message` — a failure is then a visible failure rather than a quiet fallback, which is what you want while validating a new device. `legacy` never calls `display/message` (pre-v0.3 behaviour). |
 | `CARELINK_METRICS_PORT` | `0` | `0` = disabled (default, no inbound port). Set e.g. `8081` for a loopback-only observability server (`/healthz` + `/metrics`). |
-| `CARELINK_STATE_FILE` | `<deploy-dir>/state.json` | Where the bridge persists its circuit-breaker and last-success state (mode `600`). Only set this to move the file. |
+| `CARELINK_STATE_FILE` | `<deploy-dir>/state.json` | Where the bridge persists its circuit-breaker and last-success state, plus the low-glucose-suspend level so a restart mid-episode does not re-post an onset (mode `600`). Only set this to move the file. |
 | `CARELINK_CIRCUIT_THRESHOLD` | `5` | Consecutive failed fetches before the circuit breaker opens. |
 | `CARELINK_CIRCUIT_COOLDOWN_S` | `60` | Seconds the circuit stays open before a retry is attempted. |
 | `CARELINK_STALE_THRESHOLD_MINUTES` | `15` | Minutes without a successful fetch before the bridge logs a `STALE` warning. |
@@ -508,7 +509,7 @@ If your pump hasn't arrived yet, you can still get everything else ready so data
 
 1. **Bridge host** — `bash deploy/install.sh` on the machine that will run the bridge; create `~/carelink-bridge/.env` from `deploy/systemd/carelink-bridge.env.example`; fill in `CARELINK_USERNAME`, `CARELINK_PASSWORD`, `API_SECRET`, `NS`; `chmod 600 ~/carelink-bridge/.env`; verify with `systemd-analyze --user verify deploy/systemd/carelink-bridge.service`.
 2. **Nightscout** — bring up your Nightscout site and confirm the host answers. `curl https://your-nightscout/api/v1/status.json` returns **`401` on a default install** (`AUTH_DEFAULT_ROLES=denied` makes status.json non-public), which is a healthy server, not a fault; a `200` means that setting is open. Note the exact `NS` URL and `API_SECRET` — they must match the bridge's `.env`. `npm run doctor` is the check that distinguishes "up" from "secret rejected".
-3. **Pre-flight without a pump** — `npm run doctor` should show `✓` for `Config (.env)`, `CareLink reachable`, `Nightscout reachable`, and `Nightscout API secret`. `CareLink login (logindata.json)` will show `!` (warn) until you have logged in — expected before pairing, and expected again before you run `npm run login`.
+3. **Pre-flight without a pump** — `npm run doctor` should show `✓` for `Config (.env)`, `CareLink reachable`, `Nightscout reachable`, and `Nightscout API secret`. `CareLink login (logindata.json)` will show **`✗` (fail) until you have logged in**, and doctor will exit 1 — that is correct and expected before `npm run login`, not a fault to fix. It became a fail in v0.5.0 because a deploy gate that passed on a box with no token was passing on a box that could not authenticate.
 4. **Day the pump arrives** — pair the pump in the CareLink app, then `cd ~/carelink-bridge && npm run login` (one-time OAuth), `systemctl --user start carelink-bridge`, `journalctl --user -u carelink-bridge -f` and watch for `Fetch succeeded` within ~10 s; check `https://your-nightscout/api/v1/entries.json?count=10` for fresh SGVs.
 
    **`Fetch succeeded` only appears with `CARELINK_QUIET=false`** — it is an
@@ -629,8 +630,19 @@ CareLink / Nightscout, wrong API secret) in one command.
   you're on and what changed recently.
 - Open an issue on GitHub:
   <https://github.com/NovaLux12/carelink-bridge/issues>.
-  Include the output of `npm run doctor` and the relevant
-  log lines (with secrets redacted).
+
+  **Before pasting anything, remove these** — they identify you or your
+  hardware, and an issue is public and permanent:
+  - your CareLink **username** (`npm run doctor` prints it in the
+    `CareLink login` row as `user <your-address>`);
+  - your pump or sensor **serial number** — the `Device identity` log line
+    carries `deviceSerialNumber` verbatim and is **not** redacted;
+  - your Nightscout **URL and API secret**, and any `CARELINK_PASSWORD`.
+
+  The safest form is a *description* rather than a paste: say what the value
+  looked like and what you expected. "The device line shows
+  `medicalDeviceFamily: NGP` and a serial I've removed" is as useful as the raw
+  line and safe to leave up.
 
 ## Updates
 

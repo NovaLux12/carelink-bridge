@@ -92,9 +92,10 @@ required CI checks (the job was renamed from `test` to `ci` in
 the required contexts follow the job name).
 
 ⚠ **The required contexts and the CI matrix are a pair that drifts.** They are
-`ci (22)`, `ci (24)`, `cross-links` and — since 2026-11-16 — `image`, matching
-the `[22, 24]` matrix plus the `macos`, `image` and `cross-links` jobs. Verified
-against the live branch-protection config 2026-11-15 for the first three. This
+`ci (22)`, `ci (24)` and `cross-links` — matching the `[22, 24]` matrix plus the
+`cross-links` job. Verified against the live branch-protection config 2026-11-29
+(`gh api repos/NovaLux12/carelink-bridge/branches/main/protection --jq
+'.required_status_checks.contexts'`). This
 is recorded because it *had* drifted: until 2026-11-14 the required contexts
 were `ci (20)` and `ci (22)` while the matrix was `[22, 24]` (Node 20 was
 dropped when the floor moved to 22.12, ADR 0007), so `ci (20)` never reported
@@ -130,8 +131,11 @@ or Nightscout API secret in issues or PRs.
 If you find a bug that only shows up against real data, the
 most useful thing you can do is:
 
-1. Add a sanitised fixture to `test/samples.ts` (strip
-   your username, account IDs, patient identifiers).
+1. Add a sanitised fixture to `test/samples.ts`. Strip **your username, account
+   IDs, patient identifiers — and `deviceSerialNumber`.** That last one is the
+   one the source code explicitly warns about: the `Device identity` log line
+   writes it verbatim and is not redacted, so a fixture built by copying a real
+   payload will carry a persistent hardware identifier unless you remove it.
 2. Write a regression test against the fixture.
 3. Open the PR with the test failing, then the fix
    making it pass.

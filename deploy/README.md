@@ -141,7 +141,9 @@ reachable with the right API secret — without fetching pump data. Especially
 worth running the first time a new pump is paired; it turns "why is no data
 showing up" into a specific, named failure.
 
-**It is not a deploy gate in the unauthenticated mode, and it does not prove the
+**Expect `npm run doctor` to exit 1 before you have run `npm run login`** — a missing
+`logindata.json` is a `✗`, deliberately, since v0.5.0. That is the gate working, not
+a fault. It does not prove the
 bridge can fetch.** What each mode does and does not establish:
 
 - **Exit code.** Non-zero for any `✗` row. A missing or corrupt `logindata.json`

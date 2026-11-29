@@ -99,8 +99,8 @@ of truth for vulnerability detection. The rationale is in
 
 | Version | Supported | Notes |
 |---------|-----------|-------|
-| **v0.4.x** | ✅ | Current — validation-day readiness, then the doctor/Docker/bundle fixes |
-| v0.3.x and older | ❌ | No fixes will be backported |
+| **v0.5.x** | ✅ | Current — v0.5.0 correctness release, plus the two patches that followed it |
+| v0.4.x and older | ❌ | No fixes will be backported |
 
 The project is pre-1.0 and releases are infrequent, so **only the latest tagged
 release gets security fixes**. There is no long-term-support branch. If you are
