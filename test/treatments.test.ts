@@ -1039,10 +1039,21 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
     expect(markerTimeOrOffset({ index: -1, relativeOffset: 600 }, ANCHOR)).toBeNull();
   });
 
-  it('still prefers the slot over the offset when both are present', () => {
-    // The slot snaps to the poll grid, so re-sends dedupe exactly. The offset
-    // is the fallback, not the primary.
-    const bySlot = markerTime(280, ANCHOR);
-    expect(markerTimeOrOffset({ index: 280, relativeOffset: -99_999 }, ANCHOR)).toBe(bySlot);
+  it('prefers relativeOffset over the slot index (measured 2026-11-29)', () => {
+    // OLD CONTRACT, REPLACED: this test used to assert the slot won over the
+    // offset ("the slot snaps to the poll grid, so re-sends dedupe exactly").
+    // That reasoning was right about the goal and wrong about the field.
+    //
+    // MEASURED on a live 780G + Instinct, one payload, each event against its
+    // own ISO `dateTime`: anchor + relativeOffset was within +1.0 s, while
+    // anchor − (287 − index) × 300 s was off by min +3.0 s / median +139 s /
+    // max +287 s. Across two polls the offset derivation moved 0 ms, so it also
+    // dedupes better than the slot does — the slot index of an unchanged meal
+    // moved 32 slots (166 s).
+    const byOffset = ANCHOR + -99_999 * 1000;
+    expect(markerTimeOrOffset({ index: 280, relativeOffset: -99_999 }, ANCHOR)).toBe(byOffset);
+
+    // The slot is now the FALLBACK, used only when no offset is present.
+    expect(markerTimeOrOffset({ index: 280 }, ANCHOR)).toBe(markerTime(280, ANCHOR));
   });
 });

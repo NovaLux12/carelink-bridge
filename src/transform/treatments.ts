@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CareLinkMarker } from '../types/carelink.js';
+import { offsetTime } from './reading-offset.js';
 
 /**
  * CareLink `markers[]` → Nightscout treatments.
@@ -141,46 +142,43 @@ export function markerTime(index: unknown, anchorMs: number): number | null {
 }
 
 /**
- * A marker's time from slot arithmetic, falling back to `relativeOffset`.
+ * A marker's time from the pump's own ISO `dateTime` wherever possible,
+ * otherwise from `relativeOffset`, otherwise from slot arithmetic.
  *
- * ⚠ NOT STABLE ACROSS POLLS ON THE 780G — use only when the marker carries no
- * `dateTime` string.
+ * ⚠ `relativeOffset` IS NOW PREFERRED OVER THE SLOT INDEX, and the slot index is
+ * demoted to last resort. This reverses the previous order, on measurement, not
+ * preference — issue #147 asked for the comparison and this is its result.
  *
- * Measured 2026-11-27, the same 12 g meal marker fetched ~2 h 40 m apart:
+ * MEASURED 2026-11-29, live 780G + Instinct, one payload, 23 slot-carrying
+ * markers, each compared against that marker's own `dateTime` string:
  *
- *   capture   index   index-derived time   relativeOffset   dateTime
- *   15:22      228    10:27:04             -17726           10:27:37.000
- *   18:04      196    10:29:50             -27493           10:27:37.000
+ *   relativeOffset path (anchor + ro)      min +1.0 s,  max +1.0 s
+ *   slot path (anchor − (287−index)×300 s) min +3.0 s, median +139.0 s,
+ *                                          max +287.0 s
  *
- * The index moved 32 slots and the derived time by 166 s, while `dateTime` did
- * not move at all. `lastMedicalDeviceDataUpdateServerTime` — the anchor used
- * here — is not the clock the slot index is measured against, so the whole
- * calculation slides between fetches.
+ * and across TWO polls ~5 min apart, for all 310 events common to both, the
+ * `relativeOffset` derivation differed by **exactly 0 ms** while the slot index
+ * of an unchanged meal moved 32 slots (166 s) — the slide recorded below.
  *
- * That mattered: `treatmentId()` hashes the derived time, so a sliding anchor
- * minted a NEW `_id` for the same physical meal on every poll and Nightscout
- * appended duplicates instead of updating. Measured consequence — the dashboard
- * read **COB 15.1 g** because one 12 g meal had become two rows.
+ * So the slot path is not merely coarser; it is wrong by up to 4.8 minutes and
+ * unstable between fetches. `treatmentId()` hashes the derived time, which is
+ * why that instability minted a new `_id` per poll and Nightscout appended
+ * duplicates (measured: three rows for one 34 g meal, COB reading 15.1 g).
  *
- * `dateTime` is therefore preferred by the caller (`markerDateTime()` in
- * transform/index.ts). This function remains for payload shapes with no
- * `dateTime`, and for state markers (`index: -1`) as a last resort.
+ * The anchor used here must be `lastMedicalDeviceDataUpdateServerTime` — the
+ * same field the payload's offsets are relative to. Anchoring on
+ * `currentServerTime` instead misses by −139.2 s on every event (measured),
+ * because that field is CDN-cached; see `pump-offset.ts`.
  */
 export function markerTimeOrOffset(
   marker: CareLinkMarker,
   anchorMs: number,
 ): number | null {
+  const byOffset = offsetTime(marker.relativeOffset, anchorMs);
+  if (byOffset !== undefined) return byOffset;
+
   const bySlot = markerTime(marker.index, anchorMs);
   if (bySlot !== null) return bySlot;
-
-  const offset = marker.relativeOffset;
-  if (typeof offset === 'number' && Number.isFinite(offset) && Number.isFinite(anchorMs)) {
-    // relativeOffset is SECONDS before the anchor (negative = in the past).
-    const t = anchorMs + offset * 1000;
-    // A future-dated marker is the defect this bridge already corrects for on
-    // the CGM path; refuse rather than emit one.
-    if (t <= anchorMs) return t;
-  }
   return null;
 }
 

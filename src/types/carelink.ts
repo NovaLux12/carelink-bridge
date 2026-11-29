@@ -13,18 +13,25 @@ export interface CareLinkSG {
   // calibration-required reading be distinguished from a normal one, and is
   // published on the devicestatus `connect` block when present.
   //
-  // ⚠ `relativeOffset` does NOT belong here semantically, and reading it here
-  // would be wrong. The only source that describes it
-  // (`findings-log/probe-2026-10-08/APP-EMULATION-RESEARCH.md`) lists it as a
-  // **Marker** field — the treatments schema — not a `SensorGlucose` field; it
-  // does not occur in either the patient eager bundle or the lazy chunk that
-  // carries the marker parser (searched 2026-11-15, zero hits in both). It is
-  // kept declared only because a reading that does carry it should not be
-  // silently reshaped to drop the key. Timestamp correction is done once, at
-  // payload level, from the conduit/device clock pair in
-  // `src/transform/pump-offset.ts` — never per reading — so this field is not
-  // an input to it and must not become one without a real captured payload
-  // showing what its unit and epoch actually are. See issue #147.
+  // `sensorState` OBSERVED per reading on a live 780G + Instinct, 2026-11-29:
+  // present on all 288 of 288 `sgs[]` entries, valued `NO_ERROR_MESSAGE` on
+  // 278 and `NO_DATA_FROM_PUMP` on 10 — and every one of those 10 carried
+  // `sg: 0`, the vendor's "no reading in this slot" sentinel. So the per-slot
+  // state says WHY a slot is empty, which the top-level `sensorState` (a
+  // single, current value) cannot. It is consumed for that census only; it
+  // never decides whether a reading is plotted.
+  //
+  // ⚠ `relativeOffset` was documented here as "does NOT belong on a reading"
+  // because the vendor's client parser only showed it on Markers. That was
+  // WRONG, and it is now measured: a live payload carries it on 288 of 288
+  // `sgs[]` entries as well as on all 25 markers. It is SECONDS before the
+  // payload's own anchor (`lastMedicalDeviceDataUpdateServerTime`, the same
+  // value as `lastConduitUpdateServerTime`), negative for the past. Measured
+  // agreement with the same reading's ISO `datetime`: +333 ms when anchored on
+  // `sMedicalDeviceTime`, −1,021 ms when anchored on
+  // `lastMedicalDeviceDataUpdateServerTime`, and −139,179 ms — i.e. wrong by
+  // over two minutes — when anchored on `currentServerTime`, which is CDN
+  // cached. See `markerTimeOrOffset()` for the numbers and the rule.
   sensorState?: string;
   relativeOffset?: number;
   /**
@@ -259,6 +266,38 @@ export interface CareLinkData {
   sgBelowLimit?: number;
   belowHypoLimit?: number;
   aboveHyperLimit?: number;
+  /**
+   * The BG target schedule — the range(s) the pump is configured to aim at.
+   *
+   * OBSERVED POPULATED on a live 780G + Instinct 2026-11-29 (issue #148 was
+   * blocked on exactly this: "no response shows a schedule populated"). Two
+   * entries, identical, `highLimit: 0`:
+   *
+   *   {index: 0,  highLimit: 0, lowLimit: 68, kind: "Limits", version: 1}
+   *   {index: 37, highLimit: 0, lowLimit: 68, kind: "Limits", version: 1}
+   *
+   * ⚠ ALWAYS mg/dL, whatever `bgUnits` declares. The same payload declared
+   * `MMOL_L` and carried `sgs[].sg` up to 310, so its own numbers prove the
+   * scale: 68 mg/dL is 3.8 mmol/L, the pump's low alert. `resolveBgTargets()`
+   * in `src/transform/bg-targets.ts` therefore converts nothing.
+   *
+   * ⚠ `index` is a SLOT in the same rolling 288-slot window as `markers[]` and
+   * it MOVES between polls for an unchanged target (0/41 in one capture, 0/37
+   * five minutes later). Do not publish it or key on it.
+   */
+  limits?: CareLinkBgLimit[];
+  /**
+   * Scalar BG limits — the form the vendor's own client parser reads
+   * (`n.bgHighLimit=i.bgHighLimit, n.bgLowLimit=i.bgLowLimit`; research repo
+   * area DP, chunk byte 78,875).
+   *
+   * ⚠ ABSENT from both live captures (2026-11-29), so their unit and their
+   * relationship to `limits[]` are UNOBSERVED. Consumed only as a fallback when
+   * `limits[]` carries nothing usable, and converted with the same unit decision
+   * the readings use — an assumption, stated as one.
+   */
+  bgHighLimit?: number;
+  bgLowLimit?: number;
   pumpBannerState?: unknown[];
   systemStatusMessage?: string;
 
@@ -302,6 +341,21 @@ export interface CareLinkData {
   bgunits?: string;
   timeFormat?: string;
   [key: string]: unknown;
+}
+
+/**
+ * One entry of the pump's BG target schedule (`limits[]`).
+ *
+ * Values are mg/dL regardless of the payload's `bgUnits` — see `CareLinkData.limits`.
+ * `0` means "no limit configured" and is never a target.
+ */
+export interface CareLinkBgLimit {
+  /** Slot in the rolling 288-slot window. MOVES between polls — do not publish. */
+  index?: number;
+  highLimit?: number;
+  lowLimit?: number;
+  kind?: string;
+  version?: number;
 }
 
 /**

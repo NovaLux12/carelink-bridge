@@ -225,6 +225,17 @@ export interface NightscoutDeviceStatus {
   };
   connect: {
     sensorState: string;
+    /**
+     * Per-slot `sgs[].sensorState` census (issue #147), e.g.
+     * `{ NO_ERROR_MESSAGE: 278, NO_DATA_FROM_PUMP: 10 }`.
+     *
+     * Optional: absent when no reading carried the field, so a payload that
+     * simply does not send it is not reported as "all normal". Not read by any
+     * Nightscout plugin (verified scope: nothing in cgm-remote-monitor reads
+     * `connect.*` except `sensorState` via the pill text); it exists so a reader
+     * can tell a real sensor dropout from a bridge-side gap.
+     */
+    sensorStateCounts?: Record<string, number>;
     calibStatus: string;
     // Optional: the wire carries either `*Hours` (legacy) or `*Minutes`
     // (v13 display/message), and a payload can legitimately carry neither.
