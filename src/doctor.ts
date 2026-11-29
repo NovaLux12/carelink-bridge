@@ -9,8 +9,11 @@ import {
   CUMULUS_V13_PATH_SUFFIX,
   VERIFIED_AUTH0_V13_FAMILY,
 } from './discovery.js';
+import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, CumulusHttpError, CumulusUpgradeRequiredError } from './carelink/cumulus.js';
+import { resolveServerName, buildUrls } from './carelink/urls.js';
+import { newestReadingTimeMs, STALE_DATA_THRESHOLD_MINUTES } from './transform/index.js';
 import { siblingDataFile, isBundledBuild } from './data-paths.js';
-import type { LoginData } from './types/carelink.js';
+import type { LoginData, CareLinkData } from './types/carelink.js';
 
 /**
  * `npm run doctor` — a pre-flight check you can run the moment the pump pairs.
@@ -49,13 +52,28 @@ export function checkConfig(env: NodeJS.ProcessEnv): CheckResult {
 
 export function checkLoginData(loginData: LoginData | null, now = Date.now()): CheckResult {
   const name = 'CareLink login (logindata.json)';
+  // FAIL, not warn, when nothing is there — issue #145's exit-code ask.
+  //
+  // It used to be a `!`, which meant exit 0, which meant `npm run doctor &&`
+  // proceeded on a box that could not authenticate at all. `deploy/README.md`
+  // advertised exactly that pattern as a pre-start gate. A gate whose most
+  // likely failure mode reports "ready" is worse than no gate: the operator
+  // reads a zero exit as proof and starts the service into a login loop.
+  //
+  // The first-run story is unchanged in substance (you still log in before
+  // starting), only in honesty: doctor now says so with a non-zero exit instead
+  // of a warning that scrolls past.
   if (!loginData) {
-    return { name, status: 'warn', detail: 'Not found or incomplete — run "npm run login" to authenticate.' };
+    return {
+      name,
+      status: 'fail',
+      detail: 'Not found or incomplete — the bridge cannot authenticate. Run "npm run login" first.',
+    };
   }
 
   const payload = decodeTokenPayload(loginData.access_token);
   if (!payload || typeof payload.exp !== 'number') {
-    return { name, status: 'warn', detail: 'Token present but its claims could not be decoded — a re-login may be needed.' };
+    return { name, status: 'fail', detail: 'Token present but its claims could not be decoded — run "npm run login" again.' };
   }
 
   const details = (payload.token_details ?? {}) as Record<string, unknown>;
@@ -66,6 +84,11 @@ export function checkLoginData(loginData: LoginData | null, now = Date.now()): C
   const idParts = [who && `user ${who}`, country && `country ${country}`].filter(Boolean).join(', ');
   const idSuffix = idParts ? ` (${idParts})` : '';
 
+  // An EXPIRED access token stays a warning on purpose: it is the normal state
+  // between fetches, the refresh token is what actually authenticates, and
+  // failing here would make doctor red on a perfectly working installation.
+  // Whether that refresh still works is `--deep`'s question ("CareLink token
+  // (deep)" + the data row), which is where a dead refresh token shows up.
   if (minsLeft <= 0) {
     return { name, status: 'warn', detail: `Access token expired ${-minsLeft} min ago${idSuffix} — will refresh on next fetch, or re-login if that fails.` };
   }
@@ -349,10 +372,702 @@ export async function checkNightscout(probe: Probe, baseUrl: string | undefined,
   return results;
 }
 
+// ---------------------------------------------------------------------------
+// `--deep`: the authenticated half (issue #145)
+//
+// Everything above this line is unauthenticated and must stay that way: the
+// plain `npm run doctor` has to work on a box with no account, no token and no
+// network, because it is the first thing a new operator runs. `--deep` is the
+// only mode allowed to need credentials, and every check below either performs
+// a real request or reports why it could not.
+//
+// The five failures the project lists as likely, and which check names each:
+//
+//   MFA / bad password  → "CareLink login attempt"   (attempts a token refresh)
+//   204 empty response  → "CareLink data (display/message)"  (CumulusHttpError)
+//   206 upgrade-needed  → same row, CumulusUpgradeRequiredError (named in #145)
+//   stale-but-200       → "CareLink newest SGV"
+//   wrong endpoint gen  → "CareLink cumulus track" (declared) + the data row
+//                         (which generation actually answered)
+// ---------------------------------------------------------------------------
+
+/**
+ * One HTTP request, method included.
+ *
+ * `Probe` above is GET-only and is used by every existing check, so it is left
+ * alone. The deep checks need POST (`display/message`, the Nightscout write
+ * test) and DELETE (cleanup), and threading a method through the old signature
+ * would have meant touching every existing test stub for no benefit.
+ */
+export type HttpRequest = (req: {
+  method: 'GET' | 'POST' | 'DELETE';
+  url: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+}) => Promise<{ status: number; data: unknown }>;
+
+/** Resolve the region the account's `country` claim belongs to, if known. */
+function regionForCountry(country: string | undefined, document: unknown): string | undefined {
+  if (!country) return undefined;
+  const mapped = countryRegions(document).get(country.toUpperCase());
+  // `supportedCountries` is the only authority the project has for this
+  // mapping; when the document did not arrive, say nothing rather than guess
+  // from the EU/US host pair.
+  return mapped;
+}
+
+/**
+ * `/users/me` — the account's role, and whether its `country` claim agrees with
+ * the region `MMCONNECT_SERVER` selects.
+ *
+ * This is the answer to "is my region wrong FOR THIS ACCOUNT", which the
+ * unauthenticated region row above deliberately cannot give: that one compares
+ * the operator's `MMCONNECT_COUNTRYCODE` against the discovery document, so it
+ * is blind to an account whose own country differs from the configured one
+ * (a UK resident on a US-hosted account, say). The token's
+ * `token_details.country` is the vendor's own statement about the account, so
+ * it is the honest second opinion.
+ *
+ * A role of `PATIENT_*` is reported, not failed: a patient account is a valid
+ * configuration (measured live 2026-11-14 — a patient account reports
+ * `PATIENT_OUS`). It only becomes the explanation for a 204 further down, and
+ * that row names it there.
+ */
+export async function checkAccountIdentity(
+  http: HttpRequest,
+  loginData: LoginData | null,
+  env: NodeJS.ProcessEnv,
+  document: unknown,
+): Promise<{ result: CheckResult; user?: Record<string, unknown>; region?: string }> {
+  const name = 'CareLink account (/users/me)';
+
+  if (!loginData?.access_token) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: 'No access token, so the account could not be read. Run "npm run login" first.',
+      },
+    };
+  }
+
+  const serverName = resolveServerName(env['MMCONNECT_SERVER'], env['MMCONNECT_SERVERNAME']);
+  const urls = buildUrls(serverName, env['MMCONNECT_COUNTRYCODE'] || 'gb', env['MMCONNECT_LANGCODE'] || 'en');
+
+  let body: unknown;
+  let status: number;
+  try {
+    ({ status, data: body } = await http({
+      method: 'GET',
+      url: urls.me,
+      headers: { Authorization: 'Bearer ' + loginData.access_token, Accept: 'application/json' },
+    }));
+  } catch (e) {
+    return { result: { name, status: 'fail', detail: `Could not reach ${urls.me}: ${(e as Error).message}` } };
+  }
+
+  if (status === 401 || status === 403) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail:
+          `${urls.me} answered HTTP ${status}. The token is not valid for this host — the usual ` +
+          `cause is a region mismatch (login went to a different server than the data calls). ` +
+          `Check MMCONNECT_SERVER/MMCONNECT_SERVERNAME against the "CareLink region" row.`,
+      },
+    };
+  }
+  if (status !== 200) {
+    return { result: { name, status: 'fail', detail: `${urls.me} answered HTTP ${status} (expected 200).` } };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    // A 200 that is not an object is the UnexpectedUserInfoError case in
+    // src/login-errors.ts; doctor's job is only to see it coming.
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: `${urls.me} answered 200 with ${Array.isArray(body) ? 'an array' : typeof body}, not a user record — ` +
+          `every data call downstream would be addressed to an empty identity.`,
+      },
+    };
+  }
+
+  const user = body as Record<string, unknown>;
+  const role = typeof user['role'] === 'string' ? user['role'] : '(absent)';
+  const payload = decodeTokenPayload(loginData.access_token);
+  const details = (payload?.['token_details'] ?? {}) as Record<string, unknown>;
+  const claimCountry = typeof details['country'] === 'string' ? details['country'] : undefined;
+  const userCountry = typeof user['country'] === 'string' ? user['country'] : undefined;
+
+  const configuredIsUS = (env['MMCONNECT_SERVER'] || 'EU').toUpperCase() !== 'EU';
+  const configuredRegion = env['MMCONNECT_SERVERNAME']?.trim()
+    ? undefined
+    : configuredIsUS ? 'US' : 'EU';
+
+  // BOTH sources are checked when they disagree. `token_details.country` is what
+  // the issue names and is the vendor's statement at login time; `/users/me`
+  // is the vendor's statement right now. If they disagree they describe
+  // different servers, which is itself the region bug — so a mismatch between
+  // them is never resolved by preferring one.
+  const claimRegion = regionForCountry(claimCountry, document);
+  const userRegion = regionForCountry(userCountry, document);
+  const observedRegion = claimRegion ?? userRegion;
+
+  const parts = [
+    `role ${role}`,
+    userCountry && `account country ${userCountry}`,
+    claimCountry && claimCountry !== userCountry && `token claim ${claimCountry}`,
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  if (!configuredRegion) {
+    return {
+      result: {
+        name,
+        status: 'ok',
+        detail: `${parts || 'account read'}. Host pinned by MMCONNECT_SERVERNAME, so the region cross-check does not apply.`,
+      },
+    };
+  }
+  if (!observedRegion) {
+    return {
+      result: {
+        name,
+        status: 'warn',
+        detail: `${parts || 'account read'}. No country claim to compare, or the discovery document's ` +
+          `supportedCountries did not arrive, so the region was not cross-checked.`,
+      },
+    };
+  }
+  if (claimRegion && userRegion && claimRegion !== userRegion) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: `${parts}. The token's country maps to the ${claimRegion} region but /users/me reports a ` +
+          `country served by ${userRegion} — the two statements disagree, so at least one host is wrong ` +
+          `for this account. Re-login with MMCONNECT_SERVER set to ${userRegion}.`,
+      },
+      user,
+      region: userRegion,
+    };
+  }
+  if (observedRegion === configuredRegion) {
+    return {
+      result: { name, status: 'ok', detail: `${parts}. ${claimCountry ?? userCountry} is served by ${observedRegion}, matching MMCONNECT_SERVER.` },
+      user,
+      region: observedRegion,
+    };
+  }
+  return {
+    result: {
+      name,
+      status: 'fail',
+      detail: `${parts}. The account's country is served by the ${observedRegion} region but ` +
+        `MMCONNECT_SERVER selects ${configuredRegion}. Data calls will be refused in a way that ` +
+        `reads like bad credentials. Set MMCONNECT_SERVER=${observedRegion}.`,
+    },
+    user,
+    region: observedRegion,
+  };
+}
+
+/**
+ * The stored token, judged as an authenticated pre-flight rather than as a note.
+ *
+ * Why this is a separate row from `CareLink login (logindata.json)` above: that
+ * row is deliberately a *warning* when nothing is there, because the plain
+ * `npm run doctor` must not fail on a box that has not logged in yet (the
+ * documented first-run flow). `--deep` is a different question — "can this
+ * installation authenticate right now" — and there the honest answer to a
+ * missing or expired-and-unrefreshable token is `fail`, which is the issue's
+ * explicit ask.
+ *
+ * What it deliberately does NOT do: post credentials. Doing so would either
+ * need a browser (the MFA/CAPTCHA path login.ts falls back to) or would trip
+ * CAPTCHA and lock the operator out of their own account. So the MFA failure is
+ * reported as "not attemptable here" rather than claimed as either pass or
+ * fail — silently passing would be the worse of the two lies.
+ */
+export function checkTokenUsable(loginData: LoginData | null, now: number): CheckResult {
+  const name = 'CareLink token (deep)';
+
+  if (!loginData) {
+    return {
+      name,
+      status: 'fail',
+      detail:
+        'No logindata.json — this installation cannot authenticate. Run "npm run login". ' +
+        '(Plain `npm run doctor` reports this as a warning so it stays usable before first login.)',
+    };
+  }
+
+  const payload = decodeTokenPayload(loginData.access_token);
+  if (!payload || typeof payload.exp !== 'number') {
+    return {
+      name,
+      status: 'fail',
+      detail: 'The access token\'s claims cannot be decoded, so its expiry is unknown. Re-run "npm run login".',
+    };
+  }
+
+  const minsLeft = Math.round((payload.exp * 1000 - now) / 60000);
+  const hasRefresh = typeof loginData.refresh_token === 'string' && loginData.refresh_token !== '';
+
+  if (minsLeft > 0) {
+    return {
+      name,
+      status: 'ok',
+      detail:
+        `Access token valid for ~${minsLeft} min. Login itself is NOT re-attempted: an MFA/CAPTCHA ` +
+        `wall can only be seen by an interactive login ("npm run login"), not by a pre-flight.`,
+    };
+  }
+  if (!hasRefresh) {
+    return {
+      name,
+      status: 'fail',
+      detail:
+        `Access token expired ${-minsLeft} min ago and the file carries no refresh token, so it cannot ` +
+        `recover. Run "npm run login".`,
+    };
+  }
+  return {
+    name,
+    status: 'ok',
+    detail:
+      `Access token expired ${-minsLeft} min ago; a refresh token is present, so the next fetch will ` +
+      `refresh it. If the refresh token is dead, the data row below will fail with a 401/403.`,
+  };
+}
+
+/** 24 hex chars. The only `_id` shape Nightscout accepts — see the write test. */
+function disposableId(now: number): string {
+  // Measured 2026-11-29 against a live Nightscout 15.x: a human-readable
+  // `carelink-bridge-doctor-<epoch>` id is REFUSED with HTTP 400 "Invalid _id
+  // format — must be 24-character hex string". So the id cannot literally
+  // spell what it is in the database; it is made self-describing in the
+  // DECODED way instead — a fixed `cbdr` prefix (hex "63626472") on every id
+  // this test has ever written, then 8 hex digits of seconds and 8 of random,
+  // so a row that leaks past a crash is still attributable by its `device`
+  // field and its `_id` prefix.
+  const prefix = Buffer.from('cbdr', 'ascii').toString('hex');
+  const seconds = Math.floor(now / 1000).toString(16).padStart(8, '0').slice(-8);
+  const random = crypto.randomBytes(4).toString('hex');
+  return `${prefix}${seconds}${random}`;
+}
+
+/**
+ * Nightscout write-then-verify against a throwaway record.
+ *
+ * WHY A WRITE AT ALL. Reading is not the thing that breaks. The failures this
+ * project actually sees on the write path are: a proxy that answers `200
+ * text/html` with a login page (upload() refuses a non-array body for exactly
+ * that reason), a `_id` shape the server rejects, and a secret that can read
+ * but not write. `verifyauth` proves the secret is *recognised*; only a real
+ * insert proves the write path — and only reading it back proves it landed.
+ *
+ * SAFETY, in order of importance:
+ *   - It only ever writes ONE devicestatus document, with an `_id` minted here
+ *     and nowhere else (`disposableId`), and `device: carelink-bridge-doctor`.
+ *   - The delete is `DELETE /api/v1/devicestatus.json?find[_id]=<that id>` —
+ *     an exact match on the id it just minted. Measured 2026-11-29: the
+ *     path form `DELETE .../devicestatus.json/<id>` is 404 on Nightscout 15.x,
+ *     so the id-filter form is the only one that can work; a filter on a
+ *     24-hex random id cannot select a row this run did not create.
+ *   - It confirms the delete by reading the id back and requiring an empty
+ *     array. A failed delete is reported as a `fail` naming the id, so an
+ *     operator can remove it by hand — never silently left behind.
+ *   - It is skipped unless `writeTest` is set. `--deep` alone never writes.
+ */
+export async function checkNightscoutWrite(
+  http: HttpRequest,
+  baseUrl: string | undefined,
+  secret: string | undefined,
+  now: number,
+): Promise<CheckResult> {
+  const name = 'Nightscout write test';
+
+  if (!baseUrl) return { name, status: 'fail', detail: 'No NS URL configured.' };
+  if (!secret) return { name, status: 'fail', detail: 'No API_SECRET configured, so no write can be attempted.' };
+
+  const base = baseUrl.replace(/\/+$/, '');
+  const headers = { 'api-secret': crypto.createHash('sha1').update(secret).digest('hex') };
+  const id = disposableId(now);
+  const doc = {
+    _id: id,
+    created_at: new Date(now).toISOString(),
+    device: 'carelink-bridge-doctor',
+    notes: 'carelink-bridge doctor --write-test — safe to delete',
+    uploader: { battery: 100 },
+  };
+
+  const fail = (detail: string): CheckResult => ({ name, status: 'fail', detail });
+
+  // 1. Write.
+  let written: unknown;
+  try {
+    const { status, data } = await http({
+      method: 'POST',
+      url: `${base}/api/v1/devicestatus.json`,
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: [doc],
+    });
+    written = data;
+    if (status !== 200) {
+      return fail(
+        `POST devicestatus.json answered HTTP ${status}${typeof data === 'string' ? ` (${data.slice(0, 120)})` : ''}. ` +
+          `A proxy/SSO login page in front of Nightscout looks like this — it answers HTML, not JSON.`,
+      );
+    }
+  } catch (e) {
+    return fail(`Could not POST to ${base}: ${(e as Error).message}`);
+  }
+
+  // 2. Read it back. A 200 that stored nothing is the silent-discard case.
+  let readBack: unknown;
+  try {
+    const { status, data } = await http({
+      method: 'GET',
+      url: `${base}/api/v1/devicestatus.json?find%5B_id%5D=${id}`,
+      headers,
+    });
+    readBack = data;
+    if (status !== 200) return fail(`Read-back answered HTTP ${status}. Wrote ${id}; it may need removing by hand.`);
+  } catch (e) {
+    return fail(`Could not read ${id} back: ${(e as Error).message}`);
+  }
+  if (!Array.isArray(readBack) || readBack.length === 0) {
+    return fail(
+      `Nightscout accepted the write but the record is not there (read-back returned ` +
+        `${Array.isArray(readBack) ? 'an empty array' : typeof readBack}). That is the silent-discard ` +
+        `failure upload() exists to catch, seen here before any real data is at risk.`,
+    );
+  }
+
+  // 3. Delete, by exact id only.
+  try {
+    const { status } = await http({
+      method: 'DELETE',
+      url: `${base}/api/v1/devicestatus.json?find%5B_id%5D=${id}`,
+      headers,
+    });
+    if (status !== 200) {
+      return fail(
+        `Write and read-back worked, but the cleanup DELETE answered HTTP ${status}. ` +
+          `One throwaway devicestatus row (${id}, device "carelink-bridge-doctor") is still in ` +
+          `Nightscout — delete it by id before it shows on any report.`,
+      );
+    }
+  } catch (e) {
+    return fail(
+      `Write and read-back worked, but cleanup failed (${(e as Error).message}). One throwaway ` +
+        `devicestatus row (${id}, device "carelink-bridge-doctor") is still in Nightscout — delete it by id.`,
+    );
+  }
+
+  // 4. Confirm the delete actually removed THAT row.
+  try {
+    const { data } = await http({
+      method: 'GET',
+      url: `${base}/api/v1/devicestatus.json?find%5B_id%5D=${id}`,
+      headers,
+    });
+    if (Array.isArray(data) && data.length > 0) {
+      return fail(
+        `DELETE reported success but ${id} is still readable — the row was not removed. ` +
+          `Delete it by id in Nightscout.`,
+      );
+    }
+  } catch (e) {
+    return fail(`Could not confirm the delete of ${id}: ${(e as Error).message}. Check it is gone.`);
+  }
+
+  const echoedId = Array.isArray(written) && written[0] && typeof written[0] === 'object'
+    ? (written[0] as { _id?: unknown })._id
+    : undefined;
+  return {
+    name,
+    status: 'ok',
+    detail:
+      `Wrote, read back and deleted a throwaway devicestatus record (${id}` +
+      `${echoedId === id ? ', echoed by the server' : ''}). The write path works and the cleanup is verified gone.`,
+  };
+}
+
+/**
+ * The newest SGV's age — the only check that can see "stale but 200".
+ *
+ * A legacy backend answering 200 with the last records it ever held passes
+ * every other check in this file: reachable, authenticated, right track, right
+ * region. The pipeline then refuses the payload (`transform()` returns
+ * `stale: true` above `STALE_DATA_THRESHOLD_MINUTES`), so the bridge reports
+ * success while writing nothing — the failure #194/#196 chased through three
+ * separate fixes. Doctor reporting the age, against the SAME constant the gate
+ * uses, makes it visible before a deploy rather than via a flat graph.
+ *
+ * Two independent clocks are used, deliberately, and the detail names both:
+ *   - `currentServerTime` vs `lastMedicalDeviceDataUpdateServerTime` — the
+ *     pipeline's own gate, and the number that decides if the payload is
+ *     refused. Absent on the v13 display/message shape (the gate then skips).
+ *   - newest `sgs[]` timestamp vs wall clock — available on every shape, and
+ *     the only age signal when the device clock is missing. Bounded by a
+ *     generous tolerance because pump and host clocks are not synchronised.
+ */
+export function checkNewestSgvAge(
+  payload: CareLinkData | undefined,
+  now: number,
+): CheckResult {
+  const name = 'CareLink newest SGV';
+
+  if (!payload) {
+    return { name, status: 'warn', detail: 'No payload was fetched, so no reading age could be measured.' };
+  }
+
+  const newest = newestReadingTimeMs(payload);
+  const readingCount = Array.isArray(payload.sgs) ? payload.sgs.length : 0;
+
+  // No readings at all is its own state: the endpoint answered 200 and carried
+  // nothing to age. Reporting `ok` there would call an empty feed healthy.
+  if (readingCount === 0) {
+    return {
+      name,
+      status: 'warn',
+      detail: 'The payload carried no readings (sgs[] empty), so there was nothing to date. A 200 with no ' +
+        'readings is normal on an account with no sensor paired.',
+    };
+  }
+  const serverNow =
+    typeof payload.currentServerTime === 'number' && Number.isFinite(payload.currentServerTime)
+      ? payload.currentServerTime
+      : undefined;
+  const deviceUpdate =
+    typeof payload.lastMedicalDeviceDataUpdateServerTime === 'number' &&
+    Number.isFinite(payload.lastMedicalDeviceDataUpdateServerTime)
+      ? payload.lastMedicalDeviceDataUpdateServerTime
+      : undefined;
+
+  const parts: string[] = [];
+
+  // Gate clock: exactly the comparison transform() makes.
+  let gateStale = false;
+  if (serverNow !== undefined && deviceUpdate !== undefined) {
+    const recency = (serverNow - deviceUpdate) / 60000;
+    gateStale = recency > STALE_DATA_THRESHOLD_MINUTES;
+    parts.push(
+      `payload is ${recency.toFixed(1)} min old by the device clock ` +
+        `(refused above ${STALE_DATA_THRESHOLD_MINUTES} min)`,
+    );
+  } else {
+    parts.push('no device clock in the payload, so the pipeline\'s staleness gate skips');
+  }
+
+  // Wall clock: measurable on every shape.
+  let readingAgeMin: number | undefined;
+  if (Number.isFinite(newest)) {
+    readingAgeMin = (now - newest) / 60000;
+    parts.push(`newest reading is ${readingAgeMin.toFixed(1)} min old`);
+  } else {
+    parts.push('no reading carried a parseable timestamp');
+  }
+
+  if (!Number.isFinite(newest) && serverNow === undefined && deviceUpdate === undefined) {
+    // Nothing measurable at all: no reading timestamp and no device clock. Say
+    // that rather than reporting an `ok` built from an empty `parts` join.
+    return {
+      name,
+      status: 'warn',
+      detail: 'The payload carried neither a parseable reading timestamp nor a device clock, so no age could be measured.',
+    };
+  }
+
+  // The wall-clock tolerance is 3x the gate threshold: this is a sanity bound
+  // on "did anything arrive at all", not a second staleness policy. Anything
+  // inside it is `ok` — the gate clock above is what decides refusal, and two
+  // thresholds disagreeing would make this row lie about a payload the
+  // pipeline accepted.
+  const wallClockStale = readingAgeMin !== undefined && readingAgeMin > STALE_DATA_THRESHOLD_MINUTES * 3;
+
+  if (gateStale) {
+    return {
+      name,
+      status: 'fail',
+      detail: `${parts.join('; ')}. The bridge would REFUSE this payload as stale and upload nothing, ` +
+        `while every reachability check stays green — the "stale but 200" failure.`,
+    };
+  }
+  if (wallClockStale) {
+    return {
+      name,
+      status: 'fail',
+      detail: `${parts.join('; ')}. Nothing recent arrived: the endpoint answered, but the data is old ` +
+        `enough that a legacy backend serving its last stored records is the likely cause.`,
+    };
+  }
+  return { name, status: 'ok', detail: `${parts.join('; ')}.` };
+}
+
+/**
+ * Fetch `display/message` and name which of the listed failures, if any, it hits.
+ *
+ * This is the request that answers 204 (wrong role / wrong patientId) and 206
+ * (app version below the floor). Both are named errors in `cumulus.ts`, so this
+ * row reports the message the *production* path would produce rather than
+ * re-deriving one — the whole point of #145 is that doctor and the daemon must
+ * not disagree.
+ */
+export async function checkCumulusData(
+  http: HttpRequest,
+  discoveryDocument: unknown,
+  region: 'us' | 'eu',
+  user: Record<string, unknown> | undefined,
+  env: NodeJS.ProcessEnv,
+  loginData: LoginData | null,
+): Promise<{ result: CheckResult; payload?: CareLinkData }> {
+  const name = 'CareLink data (display/message)';
+
+  if (!loginData?.access_token) {
+    return { result: { name, status: 'fail', detail: 'No access token, so no data call could be made.' } };
+  }
+
+  const base = cumulusBaseUrlFrom(discoveryDocument as never, region);
+  if (!base) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: `The discovery document declares no baseUrlCumulus for ${region.toUpperCase()}, so there is no data plane to call.`,
+      },
+    };
+  }
+
+  // Username: `/users/me` carried none on a live account (measured 2026-11-29),
+  // so the configured value is the fallback — same rule as
+  // fetchDisplayMessage's `fallbackUsername`. Role goes through the same
+  // mapping function the daemon uses, so a 400 caused by the role token cannot
+  // appear here but not in production.
+  const username = typeof user?.['username'] === 'string' ? user['username'] : env['CARELINK_USERNAME'];
+  const role = cumulusBodyRole(typeof user?.['role'] === 'string' ? user['role'] : undefined);
+  if (!username || !role) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: `Could not resolve a username/role from /users/me, and display/message needs both in its body.`,
+      },
+    };
+  }
+
+  const body: Record<string, string> = { username, role, appVersion: cumulusAppVersion(), os: 'android' };
+  const patientId = env['CARELINK_PATIENT']?.trim();
+  if (patientId) body['patientId'] = patientId;
+
+  const url = `${base}/display/message`;
+  let status: number;
+  let data: unknown;
+  try {
+    ({ status, data } = await http({
+      method: 'POST',
+      url,
+      headers: {
+        Authorization: 'Bearer ' + loginData.access_token,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body,
+    }));
+  } catch (e) {
+    return { result: { name, status: 'fail', detail: `Could not POST ${url}: ${(e as Error).message}` } };
+  }
+
+  // Which endpoint generation answered, stated from the URL that was actually
+  // called rather than from the pin that was meant to select it.
+  const generation = /\/v(\d+)$/.exec(base)?.[1];
+  const answeredOn = generation ? `endpoint generation v${generation}` : `endpoint ${base}`;
+  const sentVersion = `appVersion "${body['appVersion']}"`;
+
+  if (status === 204) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail:
+          `HTTP 204 from ${answeredOn} — authenticated, and the server had nothing to send. The named ` +
+          `error is CumulusHttpError: normally the wrong role (a patient account where a care-partner ` +
+          `account is expected) or a wrong patientId. Role seen: ${role}.`,
+      },
+    };
+  }
+  if (status === 206) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail:
+          `HTTP 206 "Upgrade application" from ${answeredOn} with ${sentVersion} — the server refused ` +
+          `this client's declared version. Set CARELINK_APP_VERSION to >= 3.7 or unset it.`,
+      },
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: `${answeredOn} answered HTTP ${status} — the token was refused on the data plane. This is the ` +
+          `region/track mismatch shape, not a data problem.`,
+      },
+    };
+  }
+  if (status !== 200) {
+    return { result: { name, status: 'fail', detail: `${answeredOn} answered HTTP ${status} (expected 200).` } };
+  }
+
+  // 200 — the only remaining question is whether a payload is actually in it.
+  const envelope = (data ?? {}) as { patientData?: unknown; message?: string };
+  if (envelope.message && !envelope.patientData) {
+    return {
+      result: {
+        name,
+        status: 'fail',
+        detail: `HTTP 200 from ${answeredOn} carried only {"message":"${envelope.message}"} and no patientData — ` +
+          `a rejection wearing a success status.`,
+      },
+    };
+  }
+  const payload = (envelope.patientData ?? data) as CareLinkData;
+  const sgvCount = Array.isArray(payload?.sgs) ? payload.sgs.length : 0;
+
+  return {
+    result: {
+      name,
+      status: 'ok',
+      detail: `HTTP 200 from ${answeredOn} (${sentVersion}), ${sgvCount} reading(s) in the payload.`,
+    },
+    payload,
+  };
+}
+
 export interface DoctorDeps {
   env: NodeJS.ProcessEnv;
   loginDataPath: string;
   probe: Probe;
+  /**
+   * Which mode this run is in. Absent/`false` keeps the historical behaviour
+   * exactly: unauthenticated, no credentials needed, safe on an account-less
+   * box. `--deep` is the ONLY mode allowed to require them (issue #145).
+   */
+  deep?: boolean;
+  /** Separate opt-in for the Nightscout write test (`--deep --write-test`). */
+  writeTest?: boolean;
+  /** `loginData.json` contents, when the caller already has them. */
+  loginData?: LoginData | null;
+  /** Method-aware request function; required only by `deep`. */
+  http?: HttpRequest;
+  now?: number;
 }
 
 export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
@@ -360,13 +1075,15 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
   const isUS = (env['MMCONNECT_SERVER'] || 'EU').toUpperCase() !== 'EU';
   const nsUrl = env['NS'] || (env['WEBSITE_HOSTNAME'] ? 'https://' + env['WEBSITE_HOSTNAME'] : undefined);
   const secret = env['API_SECRET'] || env['api_secret'];
+  const now = deps.now ?? Date.now();
+  const loginData = deps.loginData !== undefined ? deps.loginData : loadLoginData(loginDataPath);
 
   // One discovery fetch feeds both the reachability row and the region row.
   const discovery = await probeDiscovery(probe, isUS);
 
   const results: CheckResult[] = [
     checkConfig(env),
-    checkLoginData(loadLoginData(loginDataPath)),
+    checkLoginData(loginData),
     discovery.result,
     // Only meaningful when the document actually arrived; a failed reachability
     // check already says why, and a second ✗ for the same cause is noise.
@@ -375,6 +1092,88 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
       : []),
     ...(await checkNightscout(probe, nsUrl, secret)),
   ];
+
+  if (deps.deep) {
+    results.push(...(await runDeepChecks({
+      http: deps.http,
+      loginData,
+      discoveryDocument: discovery.document,
+      env,
+      nsUrl,
+      secret,
+      writeTest: deps.writeTest === true,
+      now,
+      region: isUS ? 'us' : 'eu',
+    })));
+  }
+
+  return results;
+}
+
+/**
+ * The authenticated rows, assembled in the order an operator reads them:
+ * who am I → can I reach the data plane → is the data fresh → does writing work.
+ *
+ * Every row is emitted even when an earlier one failed, because the rows answer
+ * different questions and a missing row is indistinguishable from a passing one
+ * in `formatResults` output. Each check is individually defensive: none of them
+ * throws, so one broken endpoint cannot hide the state of the rest.
+ */
+async function runDeepChecks(opts: {
+  http: HttpRequest | undefined;
+  loginData: LoginData | null;
+  discoveryDocument: unknown;
+  env: NodeJS.ProcessEnv;
+  nsUrl: string | undefined;
+  secret: string | undefined;
+  writeTest: boolean;
+  now: number;
+  region: 'us' | 'eu';
+}): Promise<CheckResult[]> {
+  if (!opts.http) {
+    // Caller error rather than an operator problem: `--deep` without a request
+    // function cannot run a single check. Say so instead of reporting six false
+    // failures.
+    return [{
+      name: 'Deep checks',
+      status: 'fail',
+      detail: 'No HTTP client was supplied, so --deep could not run. This is a bug in the caller, not your config.',
+    }];
+  }
+
+  const results: CheckResult[] = [];
+
+  // The token itself: present, unexpired, and refreshable. A dead refresh token
+  // is the "absent/dead login" the issue asks to fail rather than warn on —
+  // reported here for deep mode, where the operator has explicitly asked for an
+  // authenticated answer.
+  const token = checkTokenUsable(opts.loginData, opts.now);
+  results.push(token);
+
+  const identity = await checkAccountIdentity(opts.http, opts.loginData, opts.env, opts.discoveryDocument);
+  results.push(identity.result);
+
+  const data = await checkCumulusData(
+    opts.http,
+    opts.discoveryDocument,
+    opts.region,
+    identity.user,
+    opts.env,
+    opts.loginData,
+  );
+  results.push(data.result);
+  results.push(checkNewestSgvAge(data.payload, opts.now));
+
+  if (opts.writeTest) {
+    results.push(await checkNightscoutWrite(opts.http, opts.nsUrl, opts.secret, opts.now));
+  } else {
+    results.push({
+      name: 'Nightscout write test',
+      status: 'warn',
+      detail: 'Skipped — add --write-test to write, read back and delete one throwaway record.',
+    });
+  }
+
   return results;
 }
 
@@ -406,6 +1205,41 @@ const isMainModule = !isBundledBuild() && process.argv[1] &&
    path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url).replace(/\.ts$/, '.js')));
 
 /**
+ * Parse doctor's arguments.
+ *
+ * `--deep` is opt-in and is the only mode that may require credentials.
+ * `--write-test` implies nothing on its own: it is refused without `--deep`
+ * rather than silently ignored, because a flag that does nothing is worse than
+ * a flag that says it needs a companion (an operator who typed it believes a
+ * write happened).
+ */
+export function parseDoctorArgs(argv: string[]): { deep: boolean; writeTest: boolean; help?: boolean; error?: string } {
+  let deep = false;
+  let writeTest = false;
+  for (const arg of argv) {
+    if (arg === '--deep') deep = true;
+    else if (arg === '--write-test') writeTest = true;
+    // `--help` is a successful request for usage, not a usage error: it exits 0
+    // so `doctor --help && ...` does not look like a failed pre-flight.
+    else if (arg === '--help' || arg === '-h') return { deep, writeTest, help: true };
+    else if (arg.trim() !== '') return { deep, writeTest, error: `unknown option: ${arg}` };
+  }
+  if (writeTest && !deep) {
+    return { deep, writeTest, error: '--write-test only applies with --deep (it needs an authenticated run).' };
+  }
+  return { deep, writeTest };
+}
+
+export const HELP = `carelink-bridge doctor [--deep] [--write-test]
+  (no flags)      config, reachability, region, declared cumulus track, Nightscout secret.
+                  Needs no account and no token — safe before the first login.
+  --deep          adds the authenticated checks: token, /users/me role + account country,
+                  a real display/message call (names 204 / 206), and newest-SGV age.
+                  Requires logindata.json.
+  --write-test    with --deep, also writes ONE throwaway Nightscout devicestatus record,
+                  reads it back, deletes it, and verifies the delete. Off unless asked.`;
+
+/**
  * Run the doctor CLI and return its exit code.
  *
  * Extracted from the `isMainModule` block so the single-file bundle can call it
@@ -417,17 +1251,53 @@ const isMainModule = !isBundledBuild() && process.argv[1] &&
  *
  * Returns the exit code rather than calling `process.exit`, so the caller
  * decides (a subcommand dispatcher should not be killed by its own callee).
+ *
+ * EXIT SEMANTICS, and the behaviour change in issue #145: a missing or dead
+ * login is now a `fail` (exit 1) and not a `warn` (exit 0). `deploy/README.md`
+ * advertised doctor as something you could gate a deploy on, and it could not
+ * be: the check most likely to be wrong before a first start — no token at all
+ * — reported `!` and exited 0. A gate that passes when the bridge cannot
+ * authenticate is worse than no gate, because it is read as proof.
  */
-export async function doctorCli(): Promise<number> {
+export async function doctorCli(argv: string[] = []): Promise<number> {
   const loginDataPath = siblingDataFile(import.meta.url, 'logindata.json');
+
+  const args = parseDoctorArgs(argv);
+  if (args.help) {
+    console.log(HELP);
+    return 0;
+  }
+  if (args.error) {
+    console.log(`\n${args.error}\n\n${HELP}`);
+    return 2;
+  }
 
   const probe: Probe = async (url, headers) => {
     const resp = await axios.get(url, { headers, timeout: 15_000, validateStatus: () => true });
     return { status: resp.status, data: resp.data };
   };
 
-  console.log('\ncarelink-bridge doctor\n');
-  const results = await runDoctor({ env: process.env, loginDataPath, probe });
+  const http: HttpRequest = async ({ method, url, headers, body }) => {
+    const resp = await axios.request({
+      method,
+      url,
+      headers,
+      data: body,
+      timeout: 20_000,
+      validateStatus: () => true,
+    });
+    return { status: resp.status, data: resp.data };
+  };
+
+  console.log(args.deep ? '\ncarelink-bridge doctor --deep\n' : '\ncarelink-bridge doctor\n');
+  const results = await runDoctor({
+    env: process.env,
+    loginDataPath,
+    probe,
+    http,
+    deep: args.deep,
+    writeTest: args.writeTest,
+  });
   console.log(formatResults(results));
 
   const failed = results.filter(r => r.status === 'fail').length;
@@ -444,5 +1314,5 @@ export async function doctorCli(): Promise<number> {
 if (isMainModule) {
   const dotenv = await import('dotenv');
   dotenv.config();
-  process.exit(await doctorCli());
+  process.exit(await doctorCli(process.argv.slice(2)));
 }

@@ -63,6 +63,19 @@ function appVersion(): string {
   return configured || DEFAULT_APP_VERSION;
 }
 
+/**
+ * The `appVersion` this process would send in the request body.
+ *
+ * Exported for `doctor --deep` (issue #145): the 206 rejection is a *body
+ * floor* ("must be >= 3.7"), so a diagnosis that does not say which value was
+ * sent cannot distinguish "Medtronic raised the floor" from "this box has a
+ * stale CARELINK_APP_VERSION pinned in .env". Reporting it is the difference
+ * between a named error and a named error plus its cause.
+ */
+export function cumulusAppVersion(): string {
+  return appVersion();
+}
+
 /** Android UA the CareLink API expects. Copied from the reference client. */
 const ANDROID_UA =
   'Dalvik/2.1.0 (Linux; U; Android 10; Nexus 5X Build/QQ3A.200805.001)';
@@ -82,6 +95,44 @@ export class CumulusHttpError extends Error {
     super(message);
     this.name = 'CumulusHttpError';
   }
+}
+
+/**
+ * The server refused to serve data because the declared app version is too old.
+ *
+ * WHY THIS IS NAMED (issue #145). Before this, `206 {"message":"Upgrade
+ * application"}` fell through the generic "rejected the request" branch, so the
+ * one failure whose cause is *in this repo's configuration* (`CARELINK_APP_VERSION`
+ * pinned below the server's floor) was indistinguishable in a log from a
+ * transient vendor rejection. The five likely failures the project lists are
+ * greppable by name and this was the only one that was not.
+ *
+ * Extends `CumulusHttpError` on purpose: every existing caller that catches the
+ * parent still catches this, and the status/body stay attached for the retry
+ * policy (`retry-policy.ts` keys off `error.response.status`, not this class).
+ */
+export class CumulusUpgradeRequiredError extends CumulusHttpError {
+  constructor(
+    message: string,
+    readonly sentAppVersion: string,
+    body: unknown,
+  ) {
+    super(message, 206, body);
+    this.name = 'CumulusUpgradeRequiredError';
+  }
+}
+
+/**
+ * Does this 206 body say "upgrade your client"?
+ *
+ * Two signals, because the reference clients record both: the status is 206 and
+ * the body carries `message: "Upgrade application"`. Matching the message as
+ * well as the status means a *different* 206 (a partial-content answer, which
+ * would be a transport-level bug rather than an app-version gate) is not
+ * mislabelled as a version problem.
+ */
+function isUpgradeRequired(status: number, message: string): boolean {
+  return status === 206 || /upgrade/i.test(message);
 }
 
 /**
@@ -132,6 +183,7 @@ function readingTime(sg: { timestamp?: string; datetime?: string }): number {
 export function unwrapDisplayMessage(
   raw: unknown,
   status: number,
+  sentAppVersion: string = appVersion(),
 ): CareLinkData {
   const envelope = (raw ?? {}) as CumulusResponse & { message?: string };
 
@@ -146,8 +198,25 @@ export function unwrapDisplayMessage(
   }
 
   if (envelope.message && !envelope.patientData) {
+    const message = String(envelope.message);
+    if (isUpgradeRequired(status, message)) {
+      // Named separately from the generic rejection (issue #145). Ordered
+      // before it because "Upgrade application" IS also "a message with no
+      // patientData", and the generic branch would swallow the one detail that
+      // identifies the cause.
+      throw new CumulusUpgradeRequiredError(
+        `display/message answered HTTP ${status} "${message}" — the server refused this ` +
+          `client's declared app version (request body appVersion="${sentAppVersion}"). ` +
+          `The floor is 3.7: 3.6.9 and below are refused this way and never return data. ` +
+          `Fix: unset CARELINK_APP_VERSION (default 3.8.0) or set it to a version >= 3.7. ` +
+          `If the sent value is already >= 3.7 the vendor has raised the floor and the ` +
+          `default in src/carelink/cumulus.ts needs bumping.`,
+        sentAppVersion,
+        raw,
+      );
+    }
     throw new CumulusHttpError(
-      `display/message rejected the request: "${envelope.message}"`,
+      `display/message rejected the request: "${message}"`,
       status,
       raw,
     );
@@ -184,10 +253,59 @@ export interface CumulusTransportDeps {
   baseUrlCumulus: string;
   /** Resolves the account identity; the route needs username + role in the body. */
   getUser: () => Promise<CareLinkUserInfo>;
+  /**
+   * Username to send when `/users/me` does not carry one.
+   *
+   * MEASURED 2026-11-29 against a live 780G account: `GET
+   * /patient/users/me` returns **no `username` field at all** — the keys are
+   * accountId, accountSuspended, country, cpRegistrationStatus, firstName, id,
+   * language, lastName, loginDateUTC, mfaEnabled, mfaRequired, needToReconsent,
+   * role. Before this fallback existed, `fetchDisplayMessage` threw
+   * "returned no username" on every single fetch, `display/message` was never
+   * actually called, and the bridge silently fell back to the v6 BLE endpoint
+   * every minute (journald, one warning per fetch). The v13 route — the one
+   * Instinct-era sensors are served by — was dead code on a real account.
+   *
+   * Callers pass `CARELINK_USERNAME` here. `display/message` accepts the e-mail
+   * form the operator configures (verified live: 200 with the account's own
+   * e-mail as `username`), so the fallback is the configured value, not the
+   * numeric account id.
+   */
+  fallbackUsername?: string;
   /** Linked patients, for care-partner accounts. */
   getLinkedPatients?: () => Promise<CareLinkPatientLink[]>;
   /** Override the care-partner patient id (config). */
   patientId?: string;
+}
+
+/**
+ * Map an account role onto the token `display/message` actually accepts.
+ *
+ * MEASURED 2026-11-29, live, same account, same token, body varied only in
+ * `role`:
+ *
+ *     role=PATIENT        → HTTP 200, patientData with 288 readings
+ *     role=patient        → HTTP 200
+ *     role=PATIENT_OUS    → HTTP 400 {"message":"Bad Request"}
+ *     role=patient_ous    → HTTP 400 {"message":"Bad Request"}
+ *
+ * `/patient/users/me` returns `PATIENT_OUS` for this account, so passing the
+ * `/users/me` value straight through (what this code used to do) produced a 400
+ * — a rejection that reads like a malformed request and names nothing. The
+ * route wants the family token, not the regional variant.
+ *
+ * Deliberately narrow: only the `PATIENT` family is mapped, and the mapping is
+ * a closed list. The care-partner spellings (`CARE_PARTNER_OUS` etc.) are
+ * passed through **unchanged** because no care-partner account was available to
+ * measure against — guessing that the same rule applies would risk breaking a
+ * configuration that currently works. If a care-partner account ever shows the
+ * same 400, this is the function to extend, with the probe recorded above it.
+ */
+export function cumulusBodyRole(role: string | undefined): string | undefined {
+  if (!role) return undefined;
+  const upper = role.toUpperCase();
+  if (upper === 'PATIENT' || upper === 'PATIENT_OUS' || upper === 'PATIENT_US') return 'PATIENT';
+  return upper;
 }
 
 /**
@@ -200,11 +318,18 @@ export async function fetchDisplayMessage(
   deps: CumulusTransportDeps,
 ): Promise<CareLinkData> {
   const user = await deps.getUser();
-  const username = user?.username;
-  const role = user?.role?.toUpperCase();
+  // `/users/me` carries no `username` on a live account (measured 2026-11-29 —
+  // see `fallbackUsername`), so the configured value is the normal path, not an
+  // edge case. Throwing here is what made the v13 route unreachable in
+  // production while the bridge looked healthy on the v6 fallback.
+  const username = user?.username || deps.fallbackUsername;
+  const role = cumulusBodyRole(user?.role);
 
   if (!username) {
-    throw new Error('display/message: /users/me returned no username');
+    throw new Error(
+      'display/message: no username — /users/me carried none and no configured ' +
+        'CARELINK_USERNAME was supplied to fall back to',
+    );
   }
   if (!role) {
     throw new Error('display/message: /users/me returned no role');

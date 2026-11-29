@@ -49,7 +49,7 @@ loopback-only observability server (/healthz + /metrics, src/observe-server.ts).
 src/
 ├── main.ts                  # Entry point: load config, ensure login, fetch loop (wires logger + metrics)
 ├── config.ts                # .env → typed Config (includes LOG_FORMAT)
-├── doctor.ts                # `npm run doctor` — pre-flight self-check
+├── doctor.ts                # `npm run doctor [--deep [--write-test]]` — pre-flight self-check
 ├── discovery.ts             # CareLink discovery app-version pin (ADR 0002)
 ├── login.ts                 # Three-strategy OAuth login flow
 ├── login-errors.ts          # Named error classes for Auth0 / identity-endpoint failures
@@ -899,7 +899,7 @@ Node 22 and 24 — Node 20 was dropped on 2026-11-13; see
 | `data-paths.test.ts` | `siblingDataFile()` resolves one path for all four call sites in a compiled build, and keeps the data file beside the `.mjs` in the bundle (never the filesystem root) |
 | `device-family-vocabulary.test.ts` | The published 16-family vocabulary audited family by family; every entry has a stated reason, including the ones `isBleDevice()` deliberately rejects |
 | `discovery.test.ts` | Discovery URL builder + app-version pin; `certificates[]` tripwire |
-| `doctor.test.ts` | `npm run doctor` pre-flight self-check |
+| `doctor.test.ts` | `npm run doctor`: config, discovery pin, region cross-check, cumulus track, Nightscout reachability/secret, and `--deep`'s authenticated rows — token, `/users/me` role + account country, real `display/message` (names 204/206 and the answered generation), newest-SGV age, and the throwaway Nightscout write/read/delete cycle |
 | `dst-drift.test.ts` | DST behaviour of the pump-clock offset: a ±60 min shift rounds exactly, never to :30 |
 | `endpoint-candidates.test.ts` | Carepartner data endpoint version list |
 | `filter.test.ts` | Recency filter (only-newest-kept) |

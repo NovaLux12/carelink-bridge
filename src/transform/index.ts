@@ -35,7 +35,15 @@ type DeviceStatusWithDrift = NightscoutDeviceStatus & {
   clock_drift_minutes?: number;
 };
 
-const STALE_DATA_THRESHOLD_MINUTES = 20;
+/**
+ * How old a payload's own device clock may be before `transform()` refuses it.
+ *
+ * Exported for `doctor --deep` (issue #145): the "stale but 200" failure mode is
+ * a decision made HERE, so a pre-flight that used a second, separately-invented
+ * threshold could report healthy data the pipeline would then throw away. One
+ * constant, two readers.
+ */
+export const STALE_DATA_THRESHOLD_MINUTES = 20;
 
 const MMOL_L_TO_MGDL = 18.0182;
 
@@ -217,10 +225,68 @@ function normalizeSgToMgdl(sg: number, data: CareLinkData): number {
  * bucket across a DST boundary; one pass is correct except within an hour of a
  * transition, two settles it.
  */
+/**
+ * Parse a fixed-offset zone NAME into milliseconds, or undefined.
+ *
+ * MEASURED 2026-11-29 against the live v13 `display/message` payload: its
+ * `clientTimeZoneName` is **`"GMT+00:00"`**, not an IANA name. Passing that to
+ * `Intl.DateTimeFormat({timeZone})` throws `RangeError: Invalid time zone
+ * specified`, so `parseInZone` returned NaN for EVERY reading in the payload
+ * whenever the device-offset path was unavailable — and the UTC fallback then
+ * also failed (see `parseWallClockAsUtc`), giving NaN for the whole array.
+ *
+ * The legacy `connect/data` path does carry `sMedicalDeviceTime` +
+ * `currentServerTime`, so a device offset usually rescues it and the bug was
+ * invisible there. The v13 shape deliberately carries neither, which is exactly
+ * the shape `newestReadingTime()` exists for as the `created_at` fallback, and
+ * the shape doctor's newest-SGV check reads. So the zero-offset path is not an
+ * edge case on the route the bridge is being moved to.
+ *
+ * Accepted forms (the vendor's own `GMT±HH:MM` spelling, plus the common
+ * variants): `GMT+00:00`, `GMT-05:00`, `UTC+01:00`, `GMT+0100`, `+02:00`.
+ * Anything else returns undefined and the caller falls through to Intl.
+ */
+export function fixedOffsetZoneMs(zone: string): number | undefined {
+  const m = /^(?:GMT|UTC)?\s*([+-])(\d{2}):?(\d{2})$/.exec(zone.trim().toUpperCase());
+  if (!m) return undefined;
+  const sign = m[1] === '-' ? -1 : 1;
+  const hours = Number(m[2]);
+  const minutes = Number(m[3]);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || minutes > 59) return undefined;
+  return sign * (hours * 60 + minutes) * 60_000;
+}
+
+/**
+ * Bind a zoneless wall-clock string to UTC, accepting BOTH wire formats.
+ *
+ * `Date.parse("2026-11-29 21:00:00 UTC")` works; `"2026-11-29T21:00:00 UTC"` is
+ * NaN — a space-separator with a trailing " UTC" is not ISO 8601, and V8 refuses
+ * the `T` form. The v13 payload sends exactly that `T` form
+ * (`"timestamp": "2026-11-29T21:00:00"`, measured live 2026-11-29), while the
+ * legacy `connect/data` shape sends the spelled-out form. Normalising the
+ * separator before appending the suffix is what keeps one resolver serving both
+ * instead of returning NaN for the newer route.
+ */
+function parseWallClockAsUtc(rawTime: string): number {
+  const normalised = rawTime.trim().replace(/^(\d{4}-\d{2}-\d{2})T/, '$1 ');
+  const parsed = Date.parse(normalised + ' UTC');
+  if (Number.isFinite(parsed)) return parsed;
+  return Date.parse(rawTime.trim());
+}
+
+/**
+ * Bind a wall-clock string to a named zone.
+ *
+ * Fixed-offset names are handled arithmetically (see `fixedOffsetZoneMs`) before
+ * Intl is consulted, because `"GMT+00:00"` is not an IANA zone and Intl throws.
+ */
 function parseInZone(rawTime: string, zone: string): number {
   // Scafold: the reading's components, armed as UTC so the host cannot skew it.
-  const scaffold = Date.parse(rawTime.replace(/\s*$/, '') + ' UTC');
+  const scaffold = parseWallClockAsUtc(rawTime);
   if (!Number.isFinite(scaffold)) return NaN;
+
+  const fixed = fixedOffsetZoneMs(zone);
+  if (fixed !== undefined) return scaffold - fixed;
 
   const fmt = (() => {
     try {
@@ -315,8 +381,7 @@ function resolveReadingTime(
       '" as UTC. If the patient is not in UTC, set CARELINK_ASSUME_TIMEZONE ' +
       "(e.g. 'Europe/London') or every reading will be offset.",
   );
-  const utc = Date.parse(rawTime.replace(/\s*$/, '') + ' UTC');
-  return Number.isFinite(utc) ? utc : NaN;
+  return parseWallClockAsUtc(rawTime);
 }
 
 /**
@@ -338,6 +403,21 @@ function newestReadingTime(data: CareLinkData): number {
     }
   }
   return newest;
+}
+
+/**
+ * Timestamp (epoch ms) of the newest SGV in a payload, or NaN when none parse.
+ *
+ * Exported for `doctor --deep` (issue #145). The age of the newest reading is
+ * the ONE number that separates "stale but 200" from "fresh": a legacy backend
+ * answering 200 with the last records it ever held looks identical to a healthy
+ * fetch in every status-code or row-count check. Reusing the transform's own
+ * resolver means doctor and the pipeline agree on the zone handling too — a
+ * second implementation would double-report the offset bugs
+ * (`resolveReadingTime` above exists because five of them shipped).
+ */
+export function newestReadingTimeMs(data: CareLinkData): number {
+  return newestReadingTime(data);
 }
 
 function parsePumpTime(
