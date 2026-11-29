@@ -12,6 +12,10 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.5.0] — 2026-11-29
+
 ### Added
 
 - **`doctor --deep`: an authenticated pre-flight that can diagnose the five
@@ -222,9 +226,21 @@ record, not reconstructed.
   instead of a bare `256U` beside an unlabelled battery percentage — two numbers
   with nothing to say which is which. The raw `reservoir` and `reservoirPercent`
   are unchanged for anything computing from them.
-- **`AUTO_MODE_STATUS` becomes a Note instead of being discarded.** SmartGuard
-  on/off is the context that makes a 780G trace readable; it was previously
-  filed as unhandled vocabulary.
+- **Deliberately NOT published as treatments: two pump state markers.** Both were
+  previously emitted as a Note per fetch — 82% of every treatment row in a 48 h
+  window. Measured 2026-11-29 on a live 780G:
+  - **`AUTO_MODE_STATUS`** produced 647 identical `SmartGuard auto-mode OFF`
+    notes in 48 h (median gap 299 s — one per CGM slot). `autoModeOn` is a
+    LEVEL, re-asserted on every payload, so each poll minted a fresh `_id` and
+    Nightscout appended another row. It is already published correctly and
+    cheaply on `devicestatus.pump.autoMode.shieldState`, so the note is dropped
+    entirely and the marker is counted instead. Issue #204.
+  - **`LOW_GLUCOSE_SUSPENDED`** produced 74 notes for **5 real suspend episodes**
+    — the first episode alone wrote 30+ at ~5-minute intervals. Only the ONSET
+    is an event, and a marker cannot express its own onset (every marker inside
+    an episode says `deliverySuspended: true`), so the transition is tracked
+    across payloads and persisted in `state.json`; a restart mid-episode
+    therefore does not re-publish one. Issue #204.
 
 
 - **CI verified that things were BUILT, not that they WORKED — four gaps closed.**
@@ -314,8 +330,9 @@ record, not reconstructed.
   it collides with puppeteer's own in the inlined build. Issue #143.
 - **The payload census now asks about the scalar BG targets**
   (`bgHighLimit` / `bgLowLimit`), so validation day answers the cheap half of
-  #148 for free. They are distinct from the `limits[]` schedule the issue is
-  blocked on, and a test pins that they are not conflated.
+  #148. Both are still absent from every capture taken since, so they remain a
+  fallback behind the `limits[]` schedule rather than the primary source — see
+  the emitted `devicestatus.carelink.bgTargets` entry under Added.
 - **A manual `workflow_dispatch` of the Docker workflow repointed `latest` at an
   unversioned build of `main`,** so `latest` meant "newest build" rather than
   "newest release" and any deployment tracking it silently jumped to a commit
@@ -1422,7 +1439,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/NovaLux12/carelink-bridge/compare/v0.3.1...v0.4.0
