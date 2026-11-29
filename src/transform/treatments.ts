@@ -38,9 +38,9 @@ import { offsetTime } from './reading-offset.js';
  *
  * The glucose spellings are not redundant: the vendor's client branches on
  * `connectType` and matches the literal `BG_READING` on the BLE (NGP) path but
- * the enum `BG` on the non-BLE path, so a consumer switching on one alone
- * drops every marker from the other family (area S4 §5.3, "the two
- * vocabularies diverge").
+ * the enum `BG` on the non-BLE path, so a consumer switching on only one drops
+ * every marker from the other family (area S4 §5.3, "the two vocabularies
+ * diverge").
  *
  * `'BG READING'` (with a space) is a third spelling documented in
  * `findings-log/medtronic-carelink-2026-07-21/03-data-model-and-gaps.md` §P1.1
@@ -578,6 +578,8 @@ export function mapMarkers(
   // delivered insulin is the dangerous direction for a dosing record, so the
   // boluses are kept as a LIST and consumed one at a time. Probed and confirmed
   // before the fix (7 U in, 4 U out).
+  // Keyed by slot index (legacy) OR resolved millisecond (v13, which has no
+  // index) — see the bucket comment in the marker loop.
   const insulinByIndex = new Map<number, CareLinkMarker[]>();
   const meals: CareLinkMarker[] = [];
   const others: CareLinkMarker[] = [];
@@ -627,18 +629,35 @@ export function mapMarkers(
       countUnmapped(t === undefined ? '(no type)' : '(non-string type)');
       continue;
     }
-    if (typeof m.index !== 'number') {
-      // A mappable type with no usable slot is UNDATABLE, not an unmapped
-      // type. Reporting it as `unmapped['MEAL']` would blame the vocabulary
-      // for a missing field and point an operator at the wrong thing.
+    // A marker can be datable without a slot index. The v13 `display/message`
+    // route has NO `index` at all — it dates every marker with a `timestamp`
+    // — so requiring a numeric index here rejected 16 of 23 markers as
+    // "undatable" on the first live fetch of that route, and treatments
+    // stopped publishing entirely.
+    //
+    // The index has exactly two jobs, and neither needs the wire to supply it:
+    //   - pairing a bolus with its meal (`insulinByIndex`), and
+    //   - the slot-arithmetic fallback for markers with no usable time string.
+    // So a marker is accepted when EITHER an index or a resolvable time
+    // exists, and the pairing bucket is keyed on whichever it has. On v13 the
+    // meal and the bolus of one event share a `timestamp` to the second
+    // (measured), so keying on the time pairs them exactly as the index did.
+    const hasIndex = typeof m.index === 'number';
+    const resolvedForBucket = hasIndex ? null : resolveTime(m);
+    if (!hasIndex && resolvedForBucket === null) {
+      // Neither a slot nor a time. Now it is genuinely undatable, and saying
+      // so is correct: this is a payload defect, not a vocabulary gap.
       if (MAPPER_TYPES.has(t)) { out.undatable++; continue; }
       countUnmapped(t);
       continue;
     }
     if (INSULIN_TYPES.has(t)) {
-      const bucket = insulinByIndex.get(m.index);
+      // `resolvedForBucket` is non-null whenever `hasIndex` is false (the
+      // guard above returns otherwise), so this narrowing is total.
+      const key: number = hasIndex ? (m.index as number) : (resolvedForBucket as number);
+      const bucket = insulinByIndex.get(key);
       if (bucket) bucket.push(m);
-      else insulinByIndex.set(m.index, [m]);
+      else insulinByIndex.set(key, [m]);
     } else if (MEAL_TYPES.has(t)) {
       meals.push(m);
     } else {
@@ -763,10 +782,17 @@ export function mapMarkers(
 
   for (const meal of meals) {
     const datable = resolveTime(meal) !== null;
+    // Same key the marker loop bucketed the boluses under: the slot index when
+    // the wire supplies one, otherwise the resolved time. Looking up
+    // `meal.index` unconditionally meant a v13 meal never found its bolus and
+    // published as a bare Carb Correction beside an unrelated Correction Bolus.
+    const mealKey = typeof meal.index === 'number' ? meal.index : resolveTime(meal);
     // Only consume a bolus for a meal that actually reaches the output.
     // Otherwise an undatable meal swallowed a datable bolus and the insulin
     // vanished with no count anywhere.
-    const bolus = datable ? takeBolus(insulinByIndex.get(meal.index as number)) : undefined;
+    const bolus = datable && mealKey !== null
+      ? takeBolus(insulinByIndex.get(mealKey as number))
+      : undefined;
     // `amount` is carbs on a MEAL and units on an INSULIN; the vendor's own
     // mapping reads them from the same field name (`docs` §P1.1).
     const carbs = num(meal.amount) ?? num(meal.value);

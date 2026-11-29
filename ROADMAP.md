@@ -54,6 +54,7 @@ staleness gate that compared the payload to itself (#194). Plus the pump BG targ
 on `devicestatus.carelink.bgTargets` (#148), `relativeOffset` consumed (#147), and
 `doctor --deep` (#145). 894-test suite |
 | v0.5.1 | ✅ | **v0.5.1** (2026-11-29) | Patch: untracked a `node_modules` symlink that leaked an absolute home path into every clone, closed the `.env`-backup gap, and extended the macOS leg's coverage to the second atomic write. |
+| v0.5.2 | ✅ | **v0.5.2** (2026-11-29) | The v13 marker wrapper, and the bolus-to-meal pairing it broke. Treatments had stopped publishing on the v13 route the moment v0.5.0 made that route reachable. 15 treatments from a live payload where the release produced 0. |
 | v0.6.0 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
 `Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle
 (#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining:

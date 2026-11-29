@@ -2,6 +2,7 @@ import * as logger from '../logger.js';
 import type { CareLinkData } from '../types/carelink.js';
 import { evaluateLastAlarm, logLastAlarm } from '../last-alarm.js';
 import { mapMarkers, markerTimeOrOffset, quantiseAnchor } from './treatments.js';
+import { normaliseMarkers } from './markers.js';
 import { resolveBgTargets } from './bg-targets.js';
 import { offsetTime, sensorStateCensus } from './reading-offset.js';
 
@@ -1335,7 +1336,7 @@ export function transform(
   // idempotence test caught immediately.
   const alignedMarkerAnchor = quantiseAnchor(markerAnchor);
 
-  const resolveMarkerTime = (marker: { dateTime?: string; index?: number }):
+  const resolveMarkerTime = (marker: { dateTime?: string; index?: number; timestamp?: string }):
     number | null => {
     if (typeof marker.dateTime === 'string' && marker.dateTime.trim() !== '') {
       // A marker `dateTime` is a FULL ISO string carrying its own offset
@@ -1359,10 +1360,32 @@ export function transform(
         return null;
       }
     }
+    // v13 `display/message` carries `timestamp` (zoneless local wall-clock,
+    // `2026-11-29T09:08:21`) and NO `dateTime`. Without this branch every v13
+    // marker was undatable, which is what "Dropped 16 marker(s)" meant on the
+    // first live fetch after the route became reachable.
+    //
+    // Resolved through `resolveReadingTime`, not `Date.parse`: a zoneless
+    // string must be bound to the payload's own zone, never the host's — the
+    // same rule readings use, and the reason `clientTimeZoneName` exists.
+    if (typeof marker.timestamp === 'string' && marker.timestamp.trim() !== '') {
+      const parsed = resolveReadingTime(marker.timestamp, offsetMilliseconds, data);
+      if (Number.isFinite(parsed)) {
+        if (parsed <= markerAnchor + 2 * 60_000) return parsed;
+        logger.warn(
+          'Dropping future-dated marker: ' + marker.timestamp + ' is after the payload anchor',
+        );
+        return null;
+      }
+    }
     return markerTimeOrOffset(marker, alignedMarkerAnchor);
   };
 
-  const markers = mapMarkers(data.markers, markerAnchor, resolveMarkerTime, {
+  // Normalise BEFORE mapping: the v13 wrapper nests every value under
+  // `data.dataValues` and has no `index`/`dateTime`. See markers.ts for the two
+  // measured shapes and why the v13 one was never exercised until the
+  // `display/message` username bug was fixed.
+  const markers = mapMarkers(normaliseMarkers(data.markers), markerAnchor, resolveMarkerTime, {
     // The GUARDED answer, not the payload's declaration: `isMmolL()` applies
     // the plausibility check, because a live 780G payload declared MMOL_L while
     // every `sgs[].sg` in it was mg/dL. Passing the declaration alone would

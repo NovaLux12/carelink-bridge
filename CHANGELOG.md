@@ -14,6 +14,58 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.2] — 2026-11-29
+
+### Fixed
+
+- **Treatments stopped publishing on the v13 route, because the bridge only ever
+  understood one marker shape.** Meals, boluses and glucose checks vanished while
+  the log said `Fetch succeeded`.
+
+  The two routes send different markers. Legacy (`connect/data`, and the BLE
+  fallback) sends a FLAT marker with `index`, `dateTime`, `amount` and
+  `relativeOffset`. v13 (`POST {cumulus}/display/message`) sends a WRAPPED one:
+
+  ```
+  { type: 'MEAL', timestamp: '2026-11-29T09:08:21',
+    data: { dataValues: { amount: 30 }, resourceValues: { ... } }, views: [...] }
+  ```
+
+  No `index`, no `dateTime`, every value nested and typed as a string.
+
+  This was invisible for the life of the v13 path because the path never ran:
+  `fetchDisplayMessage()` threw on `/users/me returned no username` and fell back
+  to the legacy route on every fetch. v0.5.0 fixed that username bug, which made
+  v13 reachable — and the first live fetch reported:
+
+  ```
+  Dropped 16 marker(s) that could not be dated (no usable anchor)
+  treatmentCount: 0
+  ```
+
+  Three faults, all now fixed and measured on the live payload:
+
+  1. **The wrapper was never unwrapped.** `src/transform/markers.ts` flattens
+     `data.dataValues` onto the marker, coerces the numeric strings
+     (`"5.6"` → `5.6`) and maps a calibration's `unitValue` onto `value`.
+  2. **The mapper rejected any marker without a numeric `index`** before it
+     could consult the time at all. Index now has to be present *or* a
+     resolvable time, and the bolus-to-meal pairing bucket keys on whichever the
+     marker has — on v13 one event's meal and bolus share a `timestamp` to the
+     second, so pairing is exact.
+  3. **v13 dates markers with `timestamp`, not `dateTime`.** Zoneless local
+     wall-clock, resolved through `resolveReadingTime` so it binds to the
+     payload's `clientTimeZoneName` and never the host's.
+
+  Verified against a real payload: **15 treatments from 23 markers** (4 Meal
+  Bolus with carbs and insulin paired, 6 BG Checks, 3 low-glucose-suspend
+  onsets), where the released code produced 0.
+
+  Note what this says about `AUTO_MODE_STATUS` on v13: `dataValues` is EMPTY —
+  the route carries no `autoModeOn` at all. Nothing depends on it (the state is
+  published from `devicestatus.pump.autoMode`), but it is recorded in
+  `markers.ts` so nobody later reads the absence as an accident.
+
 ## [0.5.1] — 2026-11-29
 
 ### Fixed
@@ -1480,7 +1532,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.1...v0.4.2
