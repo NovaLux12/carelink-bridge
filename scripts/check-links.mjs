@@ -17,11 +17,23 @@ import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+// Classification lives in its own module so it can be tested without network
+// I/O. `cross-links` is a required context, so a wrong verdict blocks merges:
+// measured 2026-11-28, GitHub throttled the CI runner with 429/503 for links
+// that return 200 when fetched directly, and the reported failure count GREW
+// across identical runs on unchanged content (1 → 12 → 17). The old message
+// then told the reader a target had been "renamed on the research side",
+// sending them after a rename that never happened.
+//
+// Only 404/410 is a broken link. Everything else is UNVERIFIED.
+import { TRANSIENT_STATUS, RETRY_STATUSES, RETRY_DELAYS_MS, classifyStatus }
+  from './link-status.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SIBLING = resolve(ROOT, '..', 'carelink-api-research');
 const REPO = 'NovaLux12/carelink-api-research';
 const ONLINE = process.argv.includes('--online');
+
 
 // Walk the whole tree once. Naming subdirectories here alongside '.' would scan
 // most of the repo twice and inflate the file count we report.
@@ -139,12 +151,21 @@ for (const [url, locs] of urls) {
       // Bound every request. A hung connection would otherwise occupy the CI
       // job for GitHub's default 6-hour limit, and a DNS blip is
       // indistinguishable from a broken link unless we separate the two.
-      const res = await fetch(url, {
-        method: 'HEAD',
-        redirect: 'follow',
-        signal: AbortSignal.timeout(20_000),
-      });
-      status = res.status;
+      //
+      // Retry the statuses GitHub's throttle actually returns. Three attempts
+      // with growing backoff, because the observed shape is a throttle that
+      // tightens under repeated requests from the same IP — a run that walks
+      // ~200 URLs from one runner IP is exactly the pattern that provokes it.
+      for (let attempt = 0; ; attempt++) {
+        const res = await fetch(url, {
+          method: 'HEAD',
+          redirect: 'follow',
+          signal: AbortSignal.timeout(20_000),
+        });
+        status = res.status;
+        if (!RETRY_STATUSES.has(status) || attempt >= RETRY_DELAYS_MS.length) break;
+        await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+      }
     } catch (e) {
       detail = ` (network error, not a verdict on the link: ${e.message})`;
       networkErrors++;
@@ -159,25 +180,43 @@ for (const [url, locs] of urls) {
     if (tmpl) {
       let tplStatus = 0;
       try {
-        const res = await fetch(
-          `https://raw.githubusercontent.com/${REPO}/main/${tmpl}`,
-          { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(20_000) },
-        );
-        tplStatus = res.status;
+        for (let attempt = 0; ; attempt++) {
+          const res = await fetch(
+            `https://raw.githubusercontent.com/${REPO}/main/${tmpl}`,
+            { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(20_000) },
+          );
+          tplStatus = res.status;
+          if (!RETRY_STATUSES.has(tplStatus) || attempt >= RETRY_DELAYS_MS.length) break;
+          await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+        }
       } catch (e) {
         console.log(`NET  ${url}  (template fetch failed: ${e.message})`);
         networkErrors++;
-        unverified.push(url);
+        unverified.push(`${url} (template fetch failed, not a verdict)`);
         continue;
       }
-      const tplOk = tplStatus === 200;
+      const tplVerdict = classifyStatus(tplStatus);
+      if (tplVerdict === 'unverified') {
+        console.log(`WAIT ${url}  (template ${tmpl} -> HTTP ${tplStatus} — server declined to answer)`);
+        unverified.push(`${url} (template HTTP ${tplStatus})`);
+        continue;
+      }
+      const tplOk = tplVerdict === 'ok';
       console.log(`${tplOk ? 'ok  ' : 'FAIL'} ${url}  (template ${tmpl} -> HTTP ${tplStatus})`);
       if (!tplOk) problems.push(`${url} → issue template ${tmpl} returned HTTP ${tplStatus}${where}`);
       continue;
     }
-    const ok = status >= 200 && status < 400;
-    console.log(`${ok ? 'ok  ' : status === 0 ? 'NET ' : 'FAIL'} ${url}`);
-    if (!ok) problems.push(`${url} → HTTP ${status}${detail}${where}`);
+    // A transient status, a network failure, or any other non-definitive
+    // answer is not a verdict about the LINK — only about the server. It is
+    // printed and counted as UNVERIFIED, never failed.
+    const verdict = classifyStatus(status);
+    if (verdict === 'unverified') {
+      console.log(`WAIT ${url}  (${status === 0 ? 'no response' : `HTTP ${status}`} — not a broken link)`);
+      unverified.push(`${url} (${status === 0 ? 'no response' : `HTTP ${status}`}${detail})`);
+      continue;
+    }
+    console.log(`${verdict === 'ok' ? 'ok  ' : 'FAIL'} ${url}`);
+    if (verdict === 'broken') problems.push(`${url} → HTTP ${status}${detail}${where}`);
     continue;
   }
 
@@ -249,12 +288,11 @@ console.log('');
 if (problems.length) {
   console.error(`links:check FAILED — ${problems.length} broken cross-repo link(s):\n`);
   for (const p of problems) console.error(`  ${p}`);
-  if (networkErrors) {
-    console.error(
-      `\nNote: ${networkErrors} of these are network errors, not 404s. A transient DNS/TLS\n` +
-      'failure looks identical to a broken link — re-run before acting on them.'
-    );
-  }
+  console.error(
+    '\nOnly a 404/410 is a broken link. Transient statuses (429/5xx) and network\n' +
+    'failures are reported as UNVERIFIED, because the server declining to answer\n' +
+    'is not evidence that the target moved.'
+  );
   console.error(
     '\nIf the target was renamed on the research side, update every reference here.'
   );
@@ -264,11 +302,15 @@ if (problems.length) {
 if (unverified.length) {
   console.log(
     `\nlinks:check PASSED — but ${unverified.length} link(s) were NOT verified.\n` +
-    '  Those links are unproven, not good.' +
+    '  Those links are unproven, not good.'
+  );
+  for (const u of unverified) console.log(`    - ${u}`);
+  console.log(
     (ONLINE
-      ? '\n  They are issue-template links: GitHub answers 200 whether or not the template exists,\n' +
-        '  so HTTP cannot settle them. Clone the research repo alongside this one and run\n' +
-        '  `npm run links:check` without --online to check them against the real files.'
+      ? '\n  Either the server declined to answer (429/5xx — GitHub throttles the CI\n' +
+        '  runner) or the link is an issue-template route, which GitHub answers 200\n' +
+        '  for whether or not the template exists. Re-run, or clone the research\n' +
+        '  repo alongside this one and run `npm run links:check` without --online.'
       : '\n  Run with --online to verify them over the network.')
   );
   process.exit(0);
