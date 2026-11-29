@@ -12,6 +12,37 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Added
+
+- **The pump's BG target range is now published, on
+  `devicestatus.carelink.bgTargets`** (#148). `limits[]` was typed but never
+  emitted, blocked on "no response shows a schedule populated". A live 780G +
+  Instinct capture on 2026-11-29 settles it — two entries, identical, with
+  `highLimit: 0` meaning "no high target configured" and `lowLimit: 68`. `0` is
+  emitted as an ABSENT field, never as a target. The values are always mg/dL
+  even though the same payload declares `bgUnits: "MMOL_L"`, so nothing is
+  converted: the payload's own `sgBelowLimit: 50` and `sgs[].sg` (up to 310)
+  prove the scale, exactly as `isMmolL()` already reasons.
+  `highLimit`/`bgHighLimit`/`bgLowLimit` are supported; the scalars are absent
+  from both captures, so they are a fallback only.
+  **Not** written to the Nightscout `profile` collection: `lib/server/profile.js`
+  `create()` inserts, and `last()` — behind `GET /api/v1/profile/current` —
+  returns the newest, so a bridge POST would become the ACTIVE profile with two
+  correct targets and no `sens`/`carb ratio`/`basal`/`dia`, which is strictly
+  worse than leaving it alone.
+- **`relativeOffset` and per-reading `sensorState` are consumed** (#147).
+  Measured against a live payload: `anchor + relativeOffset` agrees with the
+  reading's own ISO `datetime` to within **+1.0 s** (288 of 288 readings, all 25
+  markers) and is **poll-invariant to 0 ms**; the slot-index inference the
+  bridge used as its primary was out by min **+3 s / median +139 s / max +287 s**
+  on the same markers. So `relativeOffset` is now PREFERRED for markers and the
+  slot arithmetic is the fallback; on the reading path the offset is used only
+  when a reading's own time string does not parse, since its +1 s bias would
+  otherwise shift the whole series off the pump's 5-minute grid. Per-slot
+  `sensorState` is summarised on `connect.sensorStateCounts` — 10 of 288 live
+  readings were `NO_DATA_FROM_PUMP`, all with `sg: 0`, so a gap in the graph can
+  now be told apart from a bridge-side skip.
+
 ### Fixed
 
 - **`clock_drift_minutes` was reporting upload latency as pump clock error.**
