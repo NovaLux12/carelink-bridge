@@ -178,6 +178,21 @@ window is what stops it growing without bound. Eviction and the
 forwardable test must use the **same** bound; if eviction were tighter,
 the first poll after eviction would re-post a window on every poll.
 
+**Recording is a separate step from selecting, and that is the second fix**
+(issue #212). The returned function has a `commit(delivered)` method, and the
+caller invokes it only after the transport accepted the batch:
+
+```ts
+if (await uploadIfNew(newSgvs, entriesUrl)) filterSgvs.commit(newSgvs);
+```
+
+It used to record each timestamp *while selecting it*. A failed POST then lost
+that batch permanently: CareLink re-serves the same rolling window, the
+timestamps were already recorded, and they were suppressed until they aged out
+of the window entirely — measured, poll1 offers 2 items, the upload fails, poll2
+offers 0. Nightscout upserts, so a re-send after a failure is an update, not a
+duplicate; committing early bought nothing and cost the data.
+
 The consequence for restarts is unchanged in practice: on restart the
 set is empty, so the bridge re-uploads the last `CARELINK_SGV_LIMIT`
 (24) SGVs and Nightscout de-duplicates by `date+sgv`. So a restart costs
@@ -896,7 +911,7 @@ Two non-obvious loaders in `src/config.ts`:
 
 ## Test architecture
 
-The suite is **55 files** in `test/`, one per source module plus the
+The suite is **56 files** in `test/`, one per source module plus the
 cross-module files (`client-circuit.test.ts`, `stale-data.test.ts`,
 `integration.test.ts`) that pin behaviour which only exists in the
 wiring. The test runner is `vitest run` (CI's `ci` job runs the matrix on

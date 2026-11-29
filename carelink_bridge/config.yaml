@@ -1,5 +1,5 @@
 name: "CareLink Bridge"
-version: "0.5.2"
+version: "0.5.3"
 slug: "carelink_bridge"
 description: >-
   Bridge Medtronic CareLink pump and CGM data to Nightscout.
@@ -20,7 +20,7 @@ stage: experimental
 #
 # With `image:`, the Supervisor pulls that image and the tag is always
 # `version` — it never builds the Dockerfile in this folder. That would pull
-# ghcr.io/novalux12/carelink-bridge:0.5.2, which is the plain bridge image: it
+# ghcr.io/novalux12/carelink-bridge:0.5.3, which is the plain bridge image: it
 # runs `CMD ["node","dist/main.js"]` with no entrypoint, as `USER node`.
 # Measured against it (2026-11-16):
 #   * savePersistentState('/data/state.json') -> EACCES, because the Supervisor
@@ -36,7 +36,7 @@ stage: experimental
 # This is not a guess about Supervisor behaviour — `supervisor/apps/model.py`
 # defines `need_build` as `ATTR_IMAGE not in self.data`, and the pull tag is
 # `self.version` (`supervisor/docker/app.py`). Adding `image:` here would
-# therefore pull `<that image>:0.5.2` and skip the Dockerfile entirely.
+# therefore pull `<that image>:0.5.3` and skip the Dockerfile entirely.
 #
 # The follow-up that would let this key be set: publish the app image to its own
 # repository path from the existing GHCR workflow, e.g.
