@@ -67,6 +67,13 @@ const filterDeviceStatus = makeRecencyFilter<NightscoutDeviceStatus>(
 let lastSuccessTimestamp: number | null = persisted.lastSuccessTimestamp;
 let staleNotified = false;
 
+// Low-glucose-suspend level across polls. `LOW_GLUCOSE_SUSPENDED` markers
+// re-assert the pump's state on every fetch, so publishing the level as if it
+// were an edge wrote 74 notes for 5 real episodes (measured 2026-11-29). The
+// level is carried here — and in state.json, so a restart cannot manufacture an
+// onset for an episode already in progress.
+let suspended: boolean | null = persisted.suspended ?? null;
+
 function persistState(): void {
   try {
     savePersistentState(STATE_FILE, {
@@ -76,6 +83,9 @@ function persistState(): void {
       circuitOpenUntil: client.getCircuitOpenUntil(),
       lastRefreshTokenUse: client.getLastRefreshAt(),
       nextScheduledRefresh: client.getNextScheduledRefresh(),
+      // The LGS level as last observed, so a restart mid-episode does not
+      // re-emit an onset note (#204).
+      suspended,
     });
   } catch (err) {
     // State is best-effort — a disk failure here must never break the loop.
@@ -269,7 +279,9 @@ async function requestLoop(): Promise<void> {
         metrics.incFetch('failure');
         logger.warn('Empty or invalid data from CareLink', { component: 'bridge', keys: Object.keys(data || {}).length });
       } else {
-        const transformed = transform(data, config.sgvLimit);
+        const transformed = transform(data, config.sgvLimit, {
+          suspendedPreviously: suspended,
+        });
 
         if (transformed.stale) {
           // CareLink answered 200 with data that is older than the threshold.
@@ -289,6 +301,14 @@ async function requestLoop(): Promise<void> {
         metrics.incFetch('success');
         metrics.setLastSuccess(Date.now());
         metrics.observeFetchDuration(Date.now() - t0);
+
+        // Advance the suspend level only when this payload actually said
+        // something about it. A payload with no LGS marker reports `null`
+        // ("learned nothing"), and writing that through would look like a
+        // resume and manufacture an onset on the next poll.
+        if (transformed.suspendLevel !== null && transformed.suspendLevel !== undefined) {
+          suspended = transformed.suspendLevel;
+        }
 
         const newSgvs = filterSgvs(transformed.entries);
         const newDeviceStatuses = filterDeviceStatus(transformed.devicestatus);

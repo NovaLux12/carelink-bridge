@@ -261,8 +261,14 @@ The residual risks that remain genuine:
    (the legacy pair). The delta is rounded to a quarter hour and rejected
    outright if it exceeds 26 h. If SGV timestamps look skewed by whole or
    half hours, this is the suspect. `relativeOffset` is typed on `CareLinkSG`
-   (#85) but **not yet consumed** — it is the better input if the guess turns
-   out wrong.
+   (#85) and is now CONSUMED as a fallback for a reading whose own time string
+   does not parse, and as the PREFERRED time for markers ahead of slot
+   arithmetic (#147). Measured 2026-11-29: `anchor + relativeOffset` agrees with
+   the payload's own ISO `dateTime` to within +1.0 s on 288 of 288 readings and
+   all 25 markers, and is poll-invariant to 0 ms, while slot arithmetic is out
+   by a median of +139 s. The anchor must be
+   `lastMedicalDeviceDataUpdateServerTime`; `currentServerTime` misses by
+   −139 s because it is CDN-cached.
 3. **Token refresh under continuous operation.** Refresh is reactive (within
    ~1 min of expiry). Whether the refresh_token survives ~30 days of uptime is
    untested. A 4xx from refresh without `Retry-After` is treated as permanent.

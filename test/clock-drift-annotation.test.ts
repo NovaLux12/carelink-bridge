@@ -31,7 +31,7 @@ const HOUR = 60 * MINUTE;
 function withClockDelta(deltaMs: number): any {
   const server = 1_760_000_000_000;
   return data({
-    lastConduitUpdateServerDateTime: server,
+    lastConduitUpdateServerTime: server,
     lastConduitDateTime: server + deltaMs,
     // Keep staleness out of the way: the gate needs BOTH of these.
     currentServerTime: server,
@@ -108,7 +108,12 @@ describe('clock_drift_minutes is ABSENT, never zero, when unmeasurable', () => {
 
   it('is absent when the clock pair is unusable (only one half present)', () => {
     const p = withClockDelta(2 * HOUR + 6 * MINUTE);
-    delete p.lastConduitUpdateServerDateTime;
+    // BOTH conduit server fields must go. `lastMedicalDeviceDataUpdateServerTime`
+    // is an alias for `lastConduitUpdateServerTime` — identical on every live
+    // capture — so the resolver falls through to it. Deleting only one leaves the
+    // pair usable, which this test would then pass on for the wrong reason.
+    delete p.lastConduitUpdateServerTime;
+    delete p.lastMedicalDeviceDataUpdateServerTime;
     expect(entry(p)).not.toHaveProperty('clock_drift_minutes');
   });
 
