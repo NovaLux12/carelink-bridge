@@ -8,6 +8,7 @@ import {
   tightenLoginDataIfLoose,
   loadLoginData,
 } from '../src/carelink/token.js';
+import { savePersistentState, loadPersistentState } from '../src/persistent-state.js';
 
 // tightenLoginDataIfLoose early-returns on win32 (default ACL is user-only
 // there) and mode 0o600 has no portable meaning. Gate the POSIX-specific
@@ -192,5 +193,70 @@ describe('atomic write uses platform open flags, not hardcoded octals', () => {
     const { O_CREAT, O_WRONLY, O_EXCL } = fs.constants;
     const fingerprint = `${process.platform}: O_CREAT=${O_CREAT} O_WRONLY=${O_WRONLY} O_EXCL=${O_EXCL}`;
     expect(fingerprint).toMatch(/^[a-z0-9]+: O_CREAT=\d+ O_WRONLY=\d+ O_EXCL=\d+$/);
+  });
+});
+
+/**
+ * The SECOND atomic write, and the one the macOS job did not cover.
+ *
+ * `savePersistentState()` carried the same hardcoded Linux octals as
+ * `writeLoginDataAtomic()`. The macOS CI job runs exactly one test file
+ * (`test/atomic-write.test.ts`), which exercised only the token path — so the
+ * job that exists to catch this class could not see the instance that mattered
+ * most: `state.json` holds consecutive-failure count, circuit-open time and
+ * last-success timestamp, i.e. the exact state that has to survive a restart.
+ * On macOS `savePersistentState()` wrote nothing, silently, so every restart
+ * reset the circuit breaker.
+ *
+ * Kept in this file on purpose: this is the file the macOS job runs, so a
+ * regression here is caught on the platform where the bug is visible.
+ */
+describe('savePersistentState (the second atomic write)', () => {
+  it('writes and reads back on this platform', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atomic-state-'));
+    const target = path.join(dir, 'state.json');
+    const state = {
+      version: 1,
+      lastSuccessTimestamp: 1_700_000_000_000,
+      consecutiveFailures: 3,
+      circuitOpenUntil: 0,
+      lastRefreshTokenUse: null,
+      nextScheduledRefresh: null,
+    };
+    expect(() => savePersistentState(target, state)).not.toThrow();
+    expect(fs.existsSync(target)).toBe(true);
+    // Read it back through the real loader, not by parsing the JSON here: a
+    // file that writes but does not load is not "persisted".
+    const loaded = loadPersistentState(target);
+    expect(loaded.consecutiveFailures).toBe(3);
+    expect(loaded.lastSuccessTimestamp).toBe(1_700_000_000_000);
+    if (isPosix) {
+      expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('survives a stale temp file left by a crashed write', () => {
+    // This is what the `unlinkSync(tmpPath)` before the open is FOR, and it is
+    // not the same thing as "a second save works" — the normal path renames the
+    // temp file away, so two consecutive saves never meet one.
+    //
+    // A crash between `openSync` and `renameSync` leaves `state.json.tmp`
+    // behind. The next save opens that same path with O_CREAT|O_EXCL, which
+    // fails EEXIST unless it is removed first — so without the unlink, one
+    // killed process stops the bridge persisting state forever, silently,
+    // because persistState() swallows the error.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atomic-state2-'));
+    const target = path.join(dir, 'state.json');
+    const base = {
+      version: 1, lastSuccessTimestamp: null, consecutiveFailures: 0,
+      circuitOpenUntil: 0, lastRefreshTokenUse: null, nextScheduledRefresh: null,
+    };
+    // Simulate the interrupted write.
+    fs.writeFileSync(target + '.tmp', '{"truncated":', { mode: 0o600 });
+
+    expect(() => savePersistentState(target, { ...base, consecutiveFailures: 7 })).not.toThrow();
+    expect(loadPersistentState(target).consecutiveFailures).toBe(7);
+    // And the temp file is gone, so the NEXT save is not affected either.
+    expect(fs.existsSync(target + '.tmp')).toBe(false);
   });
 });

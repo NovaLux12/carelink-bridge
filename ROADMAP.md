@@ -20,15 +20,15 @@ Each phase below has the same shape:
    "blocked" should name the specific thing that's missing.
 6. **Tracking** — the GitHub issue and any workboard card.
 
-## Phase status (2026-11-15)
+## Phase status (2026-11-29)
 
 **"Shipped" in this table means a tag and a release exist.** That distinction
 had to be drawn on 2026-11-12 because it had stopped being true: v0.3.0 was
 marked shipped with a date while no such tag existed anywhere, so
 `package.json` read `0.2.0` and `git tag` stopped at `v0.2.0`. **That drift is
 now closed** — `v0.3.0` was tagged and released on 2026-11-12, `v0.3.1`
-followed the same day, `v0.4.0`/`v0.4.1` on 2026-11-14, and `v0.4.2` on
-2026-11-15. `package.json` reads `0.4.2`.
+followed the same day, `v0.4.0`/`v0.4.1` on 2026-11-14, `v0.4.2` on
+2026-11-15, and `v0.5.0` on 2026-11-29. `package.json` reads `0.5.0`.
 
 | Phase | Code on `main` | Tag / release | Notes |
 |-------|---------------|---------------|-------|
@@ -45,7 +45,19 @@ followed the same day, `v0.4.0`/`v0.4.1` on 2026-11-14, and `v0.4.2` on
 | v0.4.0 | ✅ | **v0.4.0** (2026-11-14) | **Reused number.** Originally reserved for observability, which shipped inside v0.3.0. Reassigned 2026-11-13 to validation-day readiness: v13 payload gate, treatment idempotence, vendor-derived alarm tiers, Loop/Nightscout conformance, failable `/healthz`, Node 22.12, tag-triggered release. 657-test suite |
 | v0.4.1 | ✅ | **v0.4.1** (2026-11-14) | The three fixes the v0.4.0 tag predates: portable `open()` flags, browser-login profile reuse, `monitor/data`'s `deviceFamily`. Plus a macOS CI leg and the GHCR publish workflow |
 | v0.4.2 | ✅ | **v0.4.2** (2026-11-15) | `doctor`: a secured Nightscout reported as unreachable, the nested `verifyauth` shape, the hardcoded discovery pin (#145). Docker `doctor:dist` / `login:dist` (#146). First release whose image is genuinely release-numbered |
-| v0.5.0 | 〰️ partial | ⬜ untagged | **Distribution is nearly done.** systemd unit (v0.1.3), `Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle (#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining: the SEA version-floor decision (collides with ADR 0007), and the HA add-on — which only runs on HA OS/Supervised, not plain-container installs |
+| v0.5.0 | ✅ | **v0.5.0** (2026-11-29) | **Correctness release.** The four defects a live 780G
+exposed, all of which had been publishing wrong numbers or duplicates: marker glucose
+unit/sentinel/provenance (#200–#206), auto-mode and low-glucose-suspend published as
+levels rather than edges (#204 — 82% of all treatment rows in a 48 h window were
+duplicates of these two), bolus identity and extended-bolus shape (#202/#203), and a
+staleness gate that compared the payload to itself (#194). Plus the pump BG target range
+on `devicestatus.carelink.bgTargets` (#148), `relativeOffset` consumed (#147), and
+`doctor --deep` (#145). 894-test suite |
+| v0.5.1 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
+`Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle
+(#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining:
+the SEA version-floor decision (collides with ADR 0007), and the HA add-on — which only runs
+on HA OS/Supervised, not plain-container installs |
 | v0.6.0+ | ❌ | — | Proposed, low priority |
 
 ---
@@ -338,10 +350,15 @@ unit change was needed.
 
 **Tracking:** [GitHub issue #10](https://github.com/NovaLux12/carelink-bridge/issues/10) (closed 2026-11-08, `COMPLETED`)
 
-## v0.5.0 — distribution (partially shipped)
+## v0.5.1 — distribution (not yet started as a release)
 
 **Goal:** make the bridge easy to install on a wider variety
 of hosts, beyond the current `git clone` + systemd path.
+
+**Renumbered 2026-11-29.** This scope was drafted as v0.5.0, but v0.5.0 was
+released as a correctness release — the marker, bolus and staleness defects a
+live 780G exposed. Distribution has not regressed; it simply has not shipped as
+a number yet, so the work below is unchanged and carries the next patch.
 
 - [x] systemd unit example — shipped in v0.1.3
 - [ ] Single static binary (using `pkg` or `bun build`) — **partly unblocked and
