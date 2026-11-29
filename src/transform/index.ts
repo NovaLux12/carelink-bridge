@@ -2,6 +2,8 @@ import * as logger from '../logger.js';
 import type { CareLinkData } from '../types/carelink.js';
 import { evaluateLastAlarm, logLastAlarm } from '../last-alarm.js';
 import { mapMarkers, markerTimeOrOffset, quantiseAnchor } from './treatments.js';
+import { resolveBgTargets } from './bg-targets.js';
+import { offsetTime, sensorStateCensus } from './reading-offset.js';
 
 import type { NightscoutSGVEntry, NightscoutDeviceStatus, NightscoutLastAlarmAnnotation, TransformResult } from '../types/nightscout.js';
 import { CARELINK_TREND_TO_NIGHTSCOUT_TREND } from './trend-map.js';
@@ -909,15 +911,40 @@ function deviceStatusEntry(
       if (typeof data.maxAutoBasalRate === 'number') limits.maxBasalRate = data.maxAutoBasalRate;
       if (typeof data.maxBolusAmount === 'number') limits.maxBolus = data.maxBolusAmount;
 
+      // The BG target range the pump is configured with (issue #148).
+      //
+      // Lives HERE, next to `pump.limits` (the PUMP's delivery ceilings), and
+      // not in the Nightscout `profile` collection — see `resolveBgTargets()`
+      // for the measured evidence and the reason a profile POST would be
+      // destructive. The two are named apart on purpose: `limits` is what the
+      // pump will accept, `bgTargets` is what it is aimed at.
+      const bgTargets = resolveBgTargets(data, isMmolL(data));
+
       const block: Record<string, unknown> = {};
       if (Object.keys(hardware).length) block.hardware = hardware;
       if (Object.keys(basalBlock).length) block.basal = basalBlock;
       if (Object.keys(limits).length) block.limits = limits;
+      if (bgTargets) block.bgTargets = bgTargets;
       if (data.systemStatusMessage !== undefined) block.statusMessage = data.systemStatusMessage;
       return Object.keys(block).length ? { carelink: block } : {};
     })(),
     connect: {
       sensorState: data.sensorState,
+      /**
+       * Per-slot sensor-state census (issue #147).
+       *
+       * `sgs[].sensorState` is present on 288 of 288 readings on a live 780G
+       * (2026-11-29) and carries information the single top-level
+       * `sensorState` cannot: 10 of those readings were `NO_DATA_FROM_PUMP`,
+       * all of them with `sg: 0`, i.e. slots the pump had nothing for. Those
+       * slots are dropped by `sgvEntries()`, so without this census a gap in
+       * the Nightscout graph is indistinguishable from a bridge that skipped
+       * readings. Only emitted when at least one reading carries the field.
+       */
+      ...(() => {
+        const census = sensorStateCensus(data.sgs);
+        return census ? { sensorStateCounts: census } : {};
+      })(),
       calibStatus: data.calibStatus,
       sensorDurationHours: sensorHours(data.sensorDurationHours, data.sensorDurationMinutes),
       timeToNextCalibHours: sensorHours(data.timeToNextCalibHours, data.timeToNextCalibrationMinutes),
@@ -998,9 +1025,34 @@ function sgvEntries(
     // dropped, not stamped "now": a dropped reading is a visible gap in the
     // graph, whereas a reading stamped "now" silently corrupts the series
     // (Nightscout accepts it and plots a flat line at the fetch time).
-    const timestamp = rawTime
+    //
+    // FALLBACK: `relativeOffset`, measured on a live 780G 2026-11-29 to agree
+    // with the same reading's ISO `datetime` to within +1.0 s (288 of 288
+    // readings in one payload; across two polls the derivation did not move at
+    // all). That is far more useful than dropping a reading whose time string
+    // is missing or malformed — but it is a FALLBACK and not the preference,
+    // because `datetime` places a reading on the pump's exact 5-minute grid
+    // (:00 s) while `anchor + relativeOffset` carries the anchor's own
+    // sub-second residue (:01.02). Advancing that would shift the whole series
+    // by a second for no gain. Same rule, same reason as the marker path.
+    let timestamp = rawTime
       ? resolveReadingTime(rawTime, offsetMilliseconds, data)
       : NaN;
+    if (!Number.isFinite(timestamp)) {
+      const byOffset = offsetTime(
+        sgv.relativeOffset,
+        Number.isFinite(data.lastMedicalDeviceDataUpdateServerTime)
+          ? (data.lastMedicalDeviceDataUpdateServerTime as number)
+          : NaN,
+      );
+      if (byOffset !== undefined) {
+        logger.log(
+          'Reading has no parseable time; dated from relativeOffset ' +
+            String(sgv.relativeOffset) + 's before the payload anchor',
+        );
+        timestamp = byOffset;
+      }
+    }
     if (!Number.isFinite(timestamp)) {
       logger.log('Dropping SGV with unparseable time: ' + JSON.stringify(rawTime));
       continue;
