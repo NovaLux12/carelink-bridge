@@ -143,10 +143,31 @@ function iso(ms: number): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : 'none';
 }
 
+export interface RecencyFilter<T> {
+  /** Candidates worth sending on this poll. Nothing is marked as sent yet. */
+  (items: T[]): T[];
+  /**
+   * Mark a batch as delivered, so it is suppressed on later polls.
+   *
+   * Call this ONLY after the transport accepted the batch. The filter used to
+   * commit inside the call above (issue #212), which meant a failed POST lost
+   * that batch permanently: CareLink re-serves the same rolling 24 h window,
+   * the timestamps were already in `forwarded`, and they were suppressed. Once
+   * they aged past the forward window they were dropped as too old as well, and
+   * the only recovery was a process restart. Measured: poll1 offers 2 items,
+   * the upload fails, poll2 offers 0.
+   *
+   * Nightscout upserts, so a re-send after a failure is an update rather than a
+   * duplicate — which is exactly why committing early bought nothing and cost
+   * the data.
+   */
+  commit(delivered: T[]): void;
+}
+
 export function makeRecencyFilter<T>(
   timeFn: (item: T) => number,
   options: RecencyFilterOptions = {},
-): (items: T[]) => T[] {
+): RecencyFilter<T> {
   const now = options.now ?? Date.now;
   const maxFutureMs = options.maxFutureMs ?? MAX_FUTURE_SKEW_MS;
   const stallResetMs = options.stallResetMs ?? DEFAULT_STALL_RESET_MS;
@@ -203,7 +224,7 @@ export function makeRecencyFilter<T>(
    */
   let stalledSince: number | null = null;
 
-  return function recencyFilter(items: T[]): T[] {
+  const recencyFilter = ((items: T[]): T[] => {
     const nowMs = now();
     const horizon = nowMs + maxFutureMs;
     // Oldest timestamp still worth forwarding. A late arrival inside this
@@ -254,7 +275,7 @@ export function makeRecencyFilter<T>(
         // repeat of the same instant, which is what keeps the horizon's cap
         // from turning one skewed reading into a permanent re-post.
         if (forwardedFuture.has(t)) continue;
-        forwardedFuture.add(t);
+        // Same reason as below: committed by the caller, not here (#212).
         out.push(item);
         continue;
       }
@@ -266,7 +287,9 @@ export function makeRecencyFilter<T>(
         continue;
       }
       if (forwarded.has(t)) continue;
-      forwarded.add(t);
+      // NOT recorded here: the caller commits after the transport accepts it
+      // (see RecencyFilter.commit / issue #212). Recorded before, a failed POST
+      // lost the batch permanently.
       out.push(item);
       if (t > newestAccepted) newestAccepted = t;
     }
@@ -365,5 +388,26 @@ export function makeRecencyFilter<T>(
       resumed.push(item);
     }
     return resumed;
+  }) as RecencyFilter<T>;
+
+  /**
+   * Record a batch as delivered. Split from the selection above so the caller
+   * can decide AFTER the transport answers — see `RecencyFilter.commit`.
+   *
+   * Safe to call more than once for the same item (a set), and deliberately
+   * does not touch the stall/resync bookkeeping: that describes what the SOURCE
+   * published, not what we managed to deliver.
+   */
+  recencyFilter.commit = (delivered: T[]): void => {
+    for (const item of delivered) {
+      const t = timeFn(item);
+      if (!Number.isFinite(t)) continue;
+      // Same bucket the selection put it in, so a future-dated item is
+      // suppressed by the set that owns it.
+      if (t > now()) forwardedFuture.add(t);
+      else forwarded.add(t);
+    }
   };
+
+  return recencyFilter;
 }

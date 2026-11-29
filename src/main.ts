@@ -210,10 +210,11 @@ function sleep(ms: number, abortSignal?: { aborted: boolean }): Promise<void> {
   });
 }
 
-async function uploadIfNew(items: unknown[], endpoint: string): Promise<void> {
+async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean> {
   if (items.length === 0) {
     logger.log('No new items for', endpoint);
-    return;
+    // Nothing to send is not a failure: there is nothing to retry.
+    return true;
   }
   try {
     const stored = await upload(items, endpoint, config.nsSecret);
@@ -249,6 +250,7 @@ async function uploadIfNew(items: unknown[], endpoint: string): Promise<void> {
     } else {
       logger.info('Upload accepted', { endpoint, count: stored });
     }
+    return true;
   } catch (err) {
     // Continue even if Nightscout can't be reached, but COUNT it. Before this
     // the failure existed only as a log line, so a Nightscout that had started
@@ -264,6 +266,9 @@ async function uploadIfNew(items: unknown[], endpoint: string): Promise<void> {
       reason,
     );
     logger.error('Upload failed', { endpoint, reason, error: (err as Error).message });
+    // The caller must NOT commit these to the recency filter: a failed POST
+    // used to lose the batch permanently (issue #212).
+    return false;
   }
 }
 
@@ -345,8 +350,20 @@ async function requestLoop(): Promise<void> {
           ` (at ${new Date(Date.now() + config.interval)})`,
         );
 
-        await uploadIfNew(newSgvs, entriesUrl);
-        await uploadIfNew(newDeviceStatuses, devicestatusUrl);
+        // Commit to the recency filter only what the transport accepted.
+        //
+        // Before this, the filter marked items as forwarded while SELECTING
+        // them, so a failed POST lost that batch for good: CareLink re-serves
+        // the same rolling window, the timestamps were already recorded, and
+        // they were suppressed until they aged out of the window entirely.
+        // Nightscout upserts, so a re-send is an update, not a duplicate — the
+        // early commit bought nothing and cost the data.
+        if (await uploadIfNew(newSgvs, entriesUrl)) filterSgvs.commit(newSgvs);
+        if (await uploadIfNew(newDeviceStatuses, devicestatusUrl)) {
+          filterDeviceStatus.commit(newDeviceStatuses);
+        }
+        // Treatments carry a deterministic `_id` and are re-sent every poll on
+        // purpose, so they are not filtered and have nothing to commit.
         await uploadIfNew(newTreatments, treatmentsUrl);
       }
     } catch (error) {

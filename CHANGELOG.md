@@ -14,6 +14,50 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.3] — 2026-11-29
+
+### Fixed
+
+- **A failed Nightscout POST permanently lost that batch** (#212). The recency
+  filter recorded each timestamp as forwarded **while selecting it**, and the
+  POST happened afterwards, so a Nightscout restart, a proxy 502 or the 30 s
+  timeout punched a hole in the CGM series that never healed — CareLink
+  re-served the same rolling window, the timestamps were already recorded, and
+  they were suppressed until they aged out entirely. The only recovery was a
+  process restart, and no metric counted it. Measured: poll1 offers 2, the
+  upload fails, poll2 offers 0. The filter now exposes `commit(delivered)` and
+  `main.ts` commits only what the transport accepted; Nightscout upserts, so a
+  re-send is an update.
+
+- **Only the numeric `0` was filtered out of `sgv`** (#213). `sg === 0` was the
+  whole validation, so `"0"`, `null`, `NaN`, negatives and numeric strings were
+  all published as readings — a gap disguised as data, and `NaN` downstream.
+  Values are now coerced and gated (finite, positive, ≤ 1000 mg/dL), dropped
+  with a count, and reported once per poll.
+
+- **The bundle and SEA dispatcher dropped doctor's arguments** (#218), so
+  `doctor --deep` printed the unauthenticated banner, ran zero authenticated
+  rows, and still exited 0 with "All checks passed". `--bogus` also no-opped
+  instead of exiting 2. Fixed, and the bundle build now fails if either
+  regression returns — the smoke test previously ran `doctor` with no flags,
+  which is why packaging could not see it.
+
+- **A Combo Bolus published the whole dose in `insulin`** (#219), the only field
+  Nightscout's IOB plugin reads. A 2 U immediate + 3 U over 2 h dose showed
+  5 U on board at t=0: +3.00 U over-stated for the first hour, then −3.00 U
+  under-stated by t+180 min. Now written as Care Portal writes it — `insulin`
+  the immediate part, `enteredinsulin` the total, `relative` in units/hour —
+  which also makes the record readable by AAPS's combo branch, which requires
+  `enteredinsulin`. **Not fully closed:** Nightscout's `iob.js` reads none of
+  these extra fields, so its own IOB pill still counts the immediate part only.
+
+- **`relativeOffset` markers were dated off a slot-floored anchor** (#220), up
+  to 299.999 s early by exactly the anchor's sub-slot residue — which changes
+  every fetch, so `treatmentId()` minted a new `_id` each poll and Nightscout
+  kept both rows. That is the duplicate-treatment defect the offset branch was
+  added to remove. The offset now uses the raw anchor; slot arithmetic keeps the
+  grid-aligned one.
+
 ## [0.5.2] — 2026-11-29
 
 ### Fixed
@@ -1532,7 +1576,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/NovaLux12/carelink-bridge/compare/v0.4.2...v0.5.0

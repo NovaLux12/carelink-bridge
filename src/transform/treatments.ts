@@ -173,11 +173,28 @@ export function markerTime(index: unknown, anchorMs: number): number | null {
 export function markerTimeOrOffset(
   marker: CareLinkMarker,
   anchorMs: number,
+  /**
+   * Anchor for the SLOT path only. Defaults to `anchorMs`.
+   *
+   * The two paths need different anchors, and using one for both was issue #220:
+   * `relativeOffset` is measured in seconds before the RAW
+   * `lastMedicalDeviceDataUpdateServerTime`, while the slot path must use an
+   * anchor snapped to the 5-minute grid or its derived time drifts between
+   * polls. The production caller passed the QUANTISED anchor for both, so an
+   * offset-derived marker landed up to 299.999 s early — by exactly the
+   * anchor's sub-slot residue, which changes every fetch.
+   *
+   * Two consequences, both measured: the wrong time (a meal up to 4.9 min
+   * early), and an unstable `_id` (because `treatmentId()` hashes that time,
+   * so each poll minted a new one and Nightscout kept both rows — the duplicate
+   * defect the offset branch exists to fix, reintroduced).
+   */
+  slotAnchorMs: number = anchorMs,
 ): number | null {
   const byOffset = offsetTime(marker.relativeOffset, anchorMs);
   if (byOffset !== undefined) return byOffset;
 
-  const bySlot = markerTime(marker.index, anchorMs);
+  const bySlot = markerTime(marker.index, slotAnchorMs);
   if (bySlot !== null) return bySlot;
   return null;
 }
@@ -770,11 +787,36 @@ export function mapMarkers(
     const fast = split.fast ?? 0;
     const ext = split.extended ?? 0;
     const total = fast + ext;
-    // Percentages, as Nightscout's own writer emits them ("Immediate part of
-    // combo bolus (in percent)"). Omitted rather than written as 0/0 when the
-    // split is unknown: 0/0 would assert that nothing was immediate AND nothing
-    // was extended, which contradicts the dose sitting in the same document.
+
+    // ⚠ `insulin` is the IMMEDIATE part, not the total (issue #219).
+    //
+    // Nightscout's IOB plugin reads `treatment.insulin` and nothing else
+    // (`lib/plugins/iob.js`), so publishing the total made it see the whole dose
+    // on board at t=0 and decay from the wrong start. Measured error for a
+    // 2 U + 3 U over 2 h combo: +3.00 U at t+0, still +2.02 U at t+30 min, then
+    // −3.00 U by t+180 min — over-stated by the entire extended tail in the
+    // window a correction is decided in.
+    //
+    // The shape below is exactly what Nightscout's own Care Portal writes
+    // (`lib/client/careportal.js`): `enteredinsulin` holds the total, `insulin`
+    // the immediate share, `relative` the extended share expressed as units per
+    // hour. AAPS's `TreatmentMapper` reads `enteredinsulin` for the combo branch
+    // and REQUIRES it, so without these fields a follower either ingests the
+    // whole dose as an instant bolus or drops the record entirely.
+    //
+    // Honest limitation, verified rather than assumed: Nightscout's `iob.js`
+    // never reads `relative`, `duration`, `splitNow` or `splitExt` — grepped,
+    // zero matches. So this makes the DOCUMENT correct and AAPS correct, but
+    // Nightscout's own IOB pill will still count only the immediate part and
+    // ignore the tail. The only true splay of the tail available to Nightscout
+    // is the pump's own `devicestatus.activeInsulin`, which the bridge already
+    // uploads.
     if (total > 0) {
+      t.enteredinsulin = round(total);
+      t.insulin = round(fast);
+      if (split.durationMinutes !== undefined && split.durationMinutes > 0) {
+        t.relative = round((ext / split.durationMinutes) * 60);
+      }
       t.splitNow = Math.round((fast / total) * 1000) / 10;
       t.splitExt = Math.round((ext / total) * 1000) / 10;
     }

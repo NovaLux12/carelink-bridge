@@ -49,6 +49,15 @@ export const STALE_DATA_THRESHOLD_MINUTES = 20;
 const MMOL_L_TO_MGDL = 18.0182;
 
 /**
+ * Highest value accepted as a blood glucose, in mg/dL.
+ *
+ * Far above any survivable reading (~40 mmol/L ≈ 720 mg/dL) and far below the
+ * sentinel values a payload uses for “no reading”. Anything above this is a
+ * corrupt or mis-scaled value, and publishing it is worse than a gap.
+ */
+const MAX_SG_MGDL = 1000;
+
+/**
  * Detects whether a CareLink payload reports glucose in mmol/L.
  *
  * CareLink has shipped both `bgUnits` and `bgunits` casing historically; we
@@ -1069,6 +1078,7 @@ function sgvEntries(
   }
 
   const sgvs: NightscoutSGVEntry[] = [];
+  let countedOutSgv = 0;
   for (const sgv of data.sgs) {
     // `kind` is a GUESS: it is typed required in types/carelink.ts, but it has
     // never been observed on the display/message route — the route this bridge's
@@ -1086,7 +1096,43 @@ function sgvEntries(
         continue;
       }
     }
-    if (sgv.sg === 0) continue;
+    // Validate the value BEFORE anything else looks at it (issue #213).
+    //
+    // The only check here used to be `sgv.sg === 0` — type-strict, so exactly
+    // one spelling of the vendor's empty-slot sentinel was caught and every
+    // other shape was published as a reading. Measured through `transform()`:
+    //
+    //   sg=0     -> 0 entries   (correct)
+    //   sg="0"   -> 1 entry, sgv ["0"]    <- the sentinel as a string
+    //   sg=null  -> 1 entry, sgv [null]
+    //   sg=NaN   -> 1 entry, sgv [null]
+    //   sg=-5    -> 1 entry, sgv [-5]
+    //   sg="120" -> 1 entry, sgv ["120"]
+    //
+    // The row still counts as "a reading at that time", so a gap is disguised
+    // as data; a null/string/negative cannot be plotted and turns downstream
+    // arithmetic into NaN. `CareLinkSG.sg` is typed `number` but the wire is not
+    // typed, and this payload already demonstrates one style variant (an
+    // omitted key rather than a zero on `NO_DATA_FROM_PUMP` slots).
+    //
+    // Coerce, then gate: a numeric string is real data and is converted, while
+    // anything non-finite, non-positive or above any survivable blood glucose is
+    // dropped. 1000 mg/dL is deliberately far above a real value and far below
+    // a sentinel.
+    const rawSg: unknown = sgv.sg;
+    const coercedSg =
+      typeof rawSg === 'string' && rawSg.trim() !== '' ? Number(rawSg) : rawSg;
+    if (
+      typeof coercedSg !== 'number' ||
+      !Number.isFinite(coercedSg) ||
+      coercedSg <= 0 ||
+      coercedSg > MAX_SG_MGDL
+    ) {
+      // Counted, not silent: a systematic shape change should be visible in the
+      // journal rather than showing up as a quieter graph.
+      countedOutSgv++;
+      continue;
+    }
 
     // Precedence: `datetime` FIRST, then `timestamp`.
     //
@@ -1141,7 +1187,7 @@ function sgvEntries(
 
     sgvs.push({
       type: 'sgv' as const,
-      sgv: normalizeSgToMgdl(sgv.sg, data),
+      sgv: normalizeSgToMgdl(coercedSg, data),
       date: timestamp,
       dateString: timestampAsString(timestamp),
       device: deviceName(data),
@@ -1200,6 +1246,17 @@ function sgvEntries(
     if (trendData) {
       sgvs[sgvs.length - 1] = { ...sgvs[sgvs.length - 1], ...trendData };
     }
+  }
+
+  // One line per poll, not per reading: a systematic shape change (a new
+  // sentinel spelling, a mis-scaled payload) should be visible in the journal
+  // without 288 identical lines burying it.
+  if (countedOutSgv > 0) {
+    logger.warn(
+      'Dropped ' + countedOutSgv + ' reading(s) with an unusable glucose value ' +
+        '(not a finite number in 1..' + MAX_SG_MGDL + ' mg/dL)',
+      { component: 'transform', dropped: countedOutSgv },
+    );
   }
 
   return sgvs;
@@ -1378,7 +1435,9 @@ export function transform(
         return null;
       }
     }
-    return markerTimeOrOffset(marker, alignedMarkerAnchor);
+    // Two anchors on purpose (#220): the offset is relative to the RAW
+    // anchor, the slot arithmetic needs the grid-aligned one.
+    return markerTimeOrOffset(marker, markerAnchor, alignedMarkerAnchor);
   };
 
   // Normalise BEFORE mapping: the v13 wrapper nests every value under

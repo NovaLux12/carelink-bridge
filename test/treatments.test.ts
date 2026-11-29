@@ -725,7 +725,10 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
          programmedDuration: 120, deliveredExtendedAmount2: 0 }],
       ANCHOR,
     );
-    expect(res.treatments[0]['insulin']).toBe(5);
+    // `insulin` is the IMMEDIATE half (2 U), not the total (issue #219); the
+    // total lives in `enteredinsulin` as Nightscout's own Care Portal writes it.
+    expect(res.treatments[0]['insulin']).toBe(2);
+    expect(res.treatments[0]['enteredinsulin']).toBe(5);
     expect(String(res.treatments[0]['notes'])).toContain('bolus=COMBO');
     expect(String(res.treatments[0]['notes'])).toContain('extended=120min');
   });
@@ -751,9 +754,14 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
       // 2 of 5 immediate = 40%, 3 of 5 extended = 60%.
       expect(t['splitNow']).toBe(40);
       expect(t['splitExt']).toBe(60);
-      // The dose is still the total: Nightscout's schema treats `insulin` as
-      // the whole bolus and the split as its decomposition.
-      expect(t['insulin']).toBe(5);
+      // `insulin` is the immediate part only, because that is the field
+      // Nightscout's IOB plugin reads and nothing else (#219). The total is
+      // preserved in `enteredinsulin`, which is what Care Portal stores and
+      // what AAPS's combo branch REQUIRES.
+      expect(t['insulin']).toBe(2);
+      expect(t['enteredinsulin']).toBe(5);
+      // The extended 3 U over 120 min, expressed as units/hour (1.5).
+      expect(t['relative']).toBe(1.5);
     });
 
     it('handles a pure square-wave bolus (fast 0)', () => {
