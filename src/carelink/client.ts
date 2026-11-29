@@ -316,6 +316,11 @@ export class CareLinkClient {
         baseUrlCumulus,
         // The route needs the SAME identity getConnectData() already resolved.
         getUser: async () => this.currentUser as CareLinkUserInfo,
+        // `/users/me` carries no `username` on a live 780G account (measured
+        // 2026-11-29), so this fallback is the normal path. Without it every
+        // fetch threw here and the bridge quietly used the v6 BLE endpoint
+        // instead — see CumulusTransportDeps.fallbackUsername.
+        fallbackUsername: this.options.username,
         getLinkedPatients: async () => {
           const resp = await this.axiosInstance.get<CareLinkPatientLink[]>(this.urls.linkedPatients);
           const patients = Array.isArray(resp.data) ? resp.data : [];

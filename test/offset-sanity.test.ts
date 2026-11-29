@@ -61,7 +61,7 @@ describe('conduit clock pair preference (v13)', () => {
     const d: any = data({
       currentServerTime: base,
       sMedicalDeviceTime: new Date(base - 1 * H).toISOString(),   // would say 1h
-      lastConduitUpdateServerDateTime: base,
+      lastConduitUpdateServerTime: base,
       lastConduitDateTime: base - 2 * H,                           // says -2h
     });
     expect(guessPumpOffsetMilliseconds(d)).toBe(-2 * H);

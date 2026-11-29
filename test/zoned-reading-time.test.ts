@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { transform } from '../src/transform/index.js';
+import { transform, fixedOffsetZoneMs } from '../src/transform/index.js';
 
 /**
  * A CareLink wall-clock string has NO zone. `Date.parse` binds it to the HOST's
@@ -94,5 +94,73 @@ describe('no clientTimeZoneName — UTC fallback, not host', () => {
       if (prev === undefined) delete process.env['CARELINK_ASSUME_TIMEZONE'];
       else process.env['CARELINK_ASSUME_TIMEZONE'] = prev;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The v13 `display/message` shape, measured live 2026-11-29.
+//
+// Two things about it break the zero-device-offset path, and both were silent
+// (NaN, not an error):
+//
+//   - `clientTimeZoneName` is "GMT+00:00" — a FIXED OFFSET, not an IANA name.
+//     Intl.DateTimeFormat throws on it, so every reading resolved to NaN.
+//   - readings arrive as `"2026-11-29T21:00:00"` (ISO `T` separator), and the
+//     old code appended " UTC" to that, which V8 refuses: `Date.parse` is NaN.
+//
+// The legacy connect/data payload carries a device clock, so its offset path
+// usually rescued it and hid both defects. The v13 shape carries no device
+// clock at all, which is precisely when these are the ONLY path left.
+// ---------------------------------------------------------------------------
+describe('v13 display/message shape: fixed-offset zone and ISO timestamps', () => {
+  function atV13(ts: string, zone: string) {
+    const p: any = {
+      deviceFamily: 'INSTINCT',
+      clientTimeZoneName: zone,
+      sensorState: 'NORMAL',
+      lastSGTrend: 'FLAT',
+      sgs: [{ sg: 280, timestamp: ts, version: 1, isBackfill: false, kind: 'SG' }],
+    };
+    return transform(p).entries[0]?.dateString;
+  }
+
+  it('resolves an ISO "T" timestamp with no device clock', () => {
+    // NaN here means every reading in a v13 payload was undatable, which then
+    // silently emptied created_at and the newest-SGV age.
+    expect(atV13('2026-11-29T21:00:00', 'Europe/London')).toBe('2026-11-29T21:00:00.000Z');
+  });
+
+  it('resolves the vendor\'s "GMT+00:00" zone name', () => {
+    expect(atV13('2026-11-29T21:00:00', 'GMT+00:00')).toBe('2026-11-29T21:00:00.000Z');
+  });
+
+  it('applies a non-zero fixed offset in the right direction', () => {
+    // UTC-5: 21:00 local is 02:00Z the next day.
+    expect(atV13('2026-11-29T21:00:00', 'GMT-05:00')).toBe('2026-11-30T02:00:00.000Z');
+    expect(atV13('2026-11-29T21:00:00', 'UTC+02:00')).toBe('2026-11-29T19:00:00.000Z');
+  });
+
+  it('still resolves the legacy spelled-out form', () => {
+    expect(atV13('Nov 29, 2026 21:00:00', 'GMT+00:00')).toBe('2026-11-29T21:00:00.000Z');
+  });
+});
+
+describe('fixedOffsetZoneMs()', () => {
+  it('parses the vendor spellings and the common variants', () => {
+    expect(fixedOffsetZoneMs('GMT+00:00')).toBe(0);
+    expect(fixedOffsetZoneMs('GMT-05:00')).toBe(-5 * 3600_000);
+    expect(fixedOffsetZoneMs('UTC+01:00')).toBe(3600_000);
+    expect(fixedOffsetZoneMs('+02:00')).toBe(2 * 3600_000);
+    expect(fixedOffsetZoneMs('GMT+0100')).toBe(3600_000);
+  });
+
+  it('returns undefined for IANA names, so Intl still gets them', () => {
+    for (const z of ['Europe/London', 'America/New_York', 'Asia/Tokyo', 'Not/AZone', '']) {
+      expect(fixedOffsetZoneMs(z)).toBeUndefined();
+    }
+  });
+
+  it('rejects a nonsensical minute field rather than inventing an offset', () => {
+    expect(fixedOffsetZoneMs('GMT+00:99')).toBeUndefined();
   });
 });

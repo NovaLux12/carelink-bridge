@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CareLinkMarker } from '../types/carelink.js';
+import { offsetTime } from './reading-offset.js';
 
 /**
  * CareLink `markers[]` → Nightscout treatments.
@@ -44,11 +45,48 @@ import type { CareLinkMarker } from '../types/carelink.js';
  * `'BG READING'` (with a space) is a third spelling documented in
  * `findings-log/medtronic-carelink-2026-07-21/03-data-model-and-gaps.md` §P1.1
  * for paradigm-era payloads, and is the spelling the 2015 sample actually
- * carries. All three mean one thing — a fingerstick — so they share a branch.
+ * carries. All three mean one thing — a glucose value entered as a BG — so
+ * they share a branch.
+ *
+ * ⚠ CALIBRATION IS NOT A MEMBER, and it used to be (issue #205).
+ *
+ * A calibration is a sensor adjustment, not a capillary measurement, and on a
+ * factory-calibrated sensor it is not a measurement at all. Merging it into
+ * this set made the distinction unrepresentable: the handler below is
+ * undifferentiated, so the split has to happen at the type level.
+ *
+ * Measured 2026-11-29 on a live 780G + Instinct, one payload, 25 markers:
+ * **every glucose marker in the array was a `CALIBRATION`** — 7 of them, and
+ * zero `BG_READING`/`BG`/`BG READING`. That also retires #200's premise: the
+ * Bolus Wizard flow that Jack described ("I go to bolus wiz and select BG and
+ * it pulls it from cgm") produces a CALIBRATION marker carrying
+ * `calibrationSuccess: true`, not a `BG_READING`. So the population that #200
+ * was written for is, on this device, the calibration population — which is
+ * why the two issues are one fix.
  */
 const MEAL_TYPES = new Set(['MEAL']);
 const INSULIN_TYPES = new Set(['INSULIN']);
-const BG_TYPES = new Set(['BG_READING', 'BG', 'BG READING', 'CALIBRATION']);
+const BG_TYPES = new Set(['BG_READING', 'BG', 'BG READING']);
+/**
+ * A calibration: a glucose value associated with adjusting the sensor.
+ *
+ * Emitted as a `BG Check` so it still renders on the glucose track — the value
+ * is real and comes from the pump — but with **no `glucoseType`**, because the
+ * bridge has no evidence which method produced it. See the emit site.
+ */
+const CALIBRATION_TYPES = new Set(['CALIBRATION']);
+
+/**
+ * Highest value that could be a real blood glucose in mmol/L.
+ *
+ * 40 mmol/L ≈ 720 mg/dL: survivable but extreme, and well below anything an
+ * mg/dL value would look like after a mistaken conversion. Used to decide
+ * whether a marker value is in the unit the payload declared.
+ */
+const MMOL_CEILING = 40;
+
+/** mg/dL → mmol/L divisor, the exact same constant the SGV path uses. */
+const MMOL_L_TO_MGDL = 18.0182;
 
 /** CareLink's slot width: 287 slots of 5 minutes ≈ 24 h. */
 export const MARKER_SLOT_MS = 300_000;
@@ -104,6 +142,47 @@ export function markerTime(index: unknown, anchorMs: number): number | null {
 }
 
 /**
+ * A marker's time from the pump's own ISO `dateTime` wherever possible,
+ * otherwise from `relativeOffset`, otherwise from slot arithmetic.
+ *
+ * ⚠ `relativeOffset` IS NOW PREFERRED OVER THE SLOT INDEX, and the slot index is
+ * demoted to last resort. This reverses the previous order, on measurement, not
+ * preference — issue #147 asked for the comparison and this is its result.
+ *
+ * MEASURED 2026-11-29, live 780G + Instinct, one payload, 23 slot-carrying
+ * markers, each compared against that marker's own `dateTime` string:
+ *
+ *   relativeOffset path (anchor + ro)      min +1.0 s,  max +1.0 s
+ *   slot path (anchor − (287−index)×300 s) min +3.0 s, median +139.0 s,
+ *                                          max +287.0 s
+ *
+ * and across TWO polls ~5 min apart, for all 310 events common to both, the
+ * `relativeOffset` derivation differed by **exactly 0 ms** while the slot index
+ * of an unchanged meal moved 32 slots (166 s) — the slide recorded below.
+ *
+ * So the slot path is not merely coarser; it is wrong by up to 4.8 minutes and
+ * unstable between fetches. `treatmentId()` hashes the derived time, which is
+ * why that instability minted a new `_id` per poll and Nightscout appended
+ * duplicates (measured: three rows for one 34 g meal, COB reading 15.1 g).
+ *
+ * The anchor used here must be `lastMedicalDeviceDataUpdateServerTime` — the
+ * same field the payload's offsets are relative to. Anchoring on
+ * `currentServerTime` instead misses by −139.2 s on every event (measured),
+ * because that field is CDN-cached; see `pump-offset.ts`.
+ */
+export function markerTimeOrOffset(
+  marker: CareLinkMarker,
+  anchorMs: number,
+): number | null {
+  const byOffset = offsetTime(marker.relativeOffset, anchorMs);
+  if (byOffset !== undefined) return byOffset;
+
+  const bySlot = markerTime(marker.index, anchorMs);
+  if (bySlot !== null) return bySlot;
+  return null;
+}
+
+/**
  * A stable `_id` so a re-post UPDATES rather than inserts.
  *
  * Nightscout dedups entries on (sysTime, type) but treatments only on `_id`,
@@ -113,12 +192,34 @@ export function markerTime(index: unknown, anchorMs: number): number | null {
  *
  * The id is derived from the fields that define the event, not from its
  * arrival time, so the same meal always hashes the same.
+ *
+ * ⚠ THE AMOUNT IS DELIBERATELY NOT HASHED (issue #202).
+ *
+ * It used to be, and that broke the one case the `programmed` fallback exists
+ * to serve. A bolus observed mid-delivery reports `programmedFastAmount: 4.4`
+ * with no `delivered*` fields; the next poll reports `deliveredFastAmount:
+ * 1.85`. Hashing the amount gave those two polls two different `_id`s —
+ * measured: `carelink-marker-421e877…` at 4.4 U and
+ * `carelink-marker-024b14a…` at 1.85 U, same timestamp — so Nightscout kept
+ * BOTH and IOB counted one physical bolus twice, at two different totals.
+ *
+ * The comment in `bolusDelivered()` asserted this invariant ("the next poll
+ * carries the delivered total and overwrites it, because the treatment `_id`
+ * is derived from time and not from the amount") while the code did the
+ * opposite. Removing the amount from the hash makes the comment true.
+ *
+ * Collision safety is unaffected: two boluses at the same marker slot hash the
+ * same WITHOUT `occurrence`, and `occurrence` is still hashed — so the second
+ * gets a different id. That count is stable across polls because the marker set
+ * at a given slot does not change between re-sends.
  */
 export function treatmentId(
   createdMs: number,
   eventType: string,
   carbs: number | undefined,
-  insulin: number | undefined,
+  /** Kept in the signature: callers and tests pass it, and it documents that a
+   * dose is part of the event's identity even though it is not part of the id. */
+  _insulin: number | undefined,
   /**
    * Position among same-keyed siblings, 0 for the first. Two IDENTICAL boluses
    * at the same marker index share every field the hash reads — timestamp,
@@ -126,10 +227,10 @@ export function treatmentId(
    * Nightscout's `_id` dedup silently discards the second. That is the same
    * lost-insulin defect as the Map overwrite, arriving by a different route.
    */
-  occurrence = 0,
+  occurrence = 0
 ): string {
   const digest = createHash('sha1')
-    .update(`${createdMs}|${eventType}|${carbs ?? ''}|${insulin ?? ''}|${occurrence}`)
+    .update(`${createdMs}|${eventType}|${carbs ?? ''}|${occurrence}`)
     .digest('hex');
   return `carelink-marker-${digest.slice(0, 24)}`;
 }
@@ -172,12 +273,243 @@ function round(v: number): number {
   return Math.round(v * 1000) / 1000;
 }
 
+/**
+ * Units of insulin actually delivered by one INSULIN marker.
+ *
+ * TWO payload shapes exist and they must not be conflated:
+ *
+ *  - **BLE / NGP (780G, Instinct).** No `amount`/`value` at all. The dose is a
+ *    pair of split amounts: `deliveredFastAmount` + `deliveredExtendedAmount`
+ *    for a `COMBO` bolus. This is the shape the 780G actually sends, and the
+ *    reason every bolus was previously counted as `INSULIN(no amount)` — the
+ *    bridge looked in a field this route never populates.
+ *
+ *  - **Legacy / carepartner.** A single `amount` or `value`.
+ *
+ * **DELIVERED, never PROGRAMMED.** Measured 2026-11-27 on a real 780G: a bolus
+ * was programmed at 4.4 U and delivered 1.85 U, because the pump raised
+ * `BC_SID_ACTIVE_INSULIN_CLEARED_DUE_PUMP_ERROR` mid-bolus. The two differ by
+ * 2.55 U. Writing the programmed figure would overstate IOB at the exact
+ * moment the true figure matters, so `programmed*` is never used as a dose —
+ * it is only ever the fallback when the delivered fields are absent, and then
+ * only because a payload that reports nothing delivered yet is mid-bolus.
+ */
+function bolusDelivered(m: CareLinkMarker): number | undefined {
+  const fast = num(m.deliveredFastAmount);
+  const extended = num(m.deliveredExtendedAmount);
+
+  // BLE shape: at least one delivered field present. `0` is meaningful here —
+  // a pure square-wave bolus has deliveredFastAmount 0 and a real extended
+  // amount, and a cancelled bolus has both zero — so treat presence, not
+  // truthiness.
+  if (m.deliveredFastAmount !== undefined || m.deliveredExtendedAmount !== undefined) {
+    const total = (fast ?? 0) + (extended ?? 0);
+    return total > 0 ? total : undefined;
+  }
+
+  // Mid-bolus on the BLE route: the delivered fields are absent because nothing
+  // has been delivered yet, but the pump HAS been told an amount. Report the
+  // programmed figure rather than dropping a bolus the user actually gave.
+  //
+  // This ONLY works because `treatmentId()` no longer hashes the amount (#202):
+  // the next poll carries the delivered total and updates the same row. While
+  // the amount WAS hashed, these two polls minted two ids and Nightscout kept
+  // both, double-counting one physical bolus at two different totals.
+  const programmedFast = num(m.programmedFastAmount);
+  const programmedExtended = num(m.programmedExtendedAmount);
+  if (programmedFast !== undefined || programmedExtended !== undefined) {
+    const total = (programmedFast ?? 0) + (programmedExtended ?? 0);
+    return total > 0 ? total : undefined;
+  }
+
+  // Legacy shape. A zero here is "0 U" — a prime or a cancelled bolus — which
+  // is a marker with no dose, not a dose of nothing. Undefined routes it to the
+  // zero-amount counter instead of emitting an empty bolus.
+  const legacy = num(m.amount) ?? num(m.value);
+  return legacy !== undefined && legacy > 0 ? legacy : undefined;
+}
+
+/**
+ * The delivered split of one INSULIN marker, in the shape Nightscout's treatment
+ * schema defines for a dual-wave bolus.
+ *
+ * WHY THIS EXISTS (issue #203). `programmedDuration` was read, understood, and
+ * written into `notes` — a human-readable string — while the emitted document
+ * said `insulin: 5` at one instant with no duration. Anyone computing IOB saw
+ * the whole dose on board immediately and decaying from the wrong start: too
+ * high for the first hours, then wrong by the entire extended tail, which is
+ * exactly the window a correction decision gets made in.
+ *
+ * Nightscout has carried `duration`, `splitNow` and `splitExt` for extended
+ * boluses for years, and its own Care Portal writes them (`eventType: 'Combo
+ * Bolus'`, `duration` in minutes, splits as PERCENT). This returns them.
+ *
+ * `splitNow`/`splitExt` are fractions here (0..1) and converted to percent at
+ * the emit site, because the wire carries absolute units and a percentage is a
+ * display convention.
+ */
+function bolusSplit(m: CareLinkMarker): {
+  fast?: number;
+  extended?: number;
+  /** Minutes. Zero and absent are treated the same: not an extended bolus. */
+  durationMinutes?: number;
+} {
+  const fast = m.deliveredFastAmount !== undefined
+    ? num(m.deliveredFastAmount)
+    : num(m.programmedFastAmount);
+  const extended = m.deliveredExtendedAmount !== undefined
+    ? num(m.deliveredExtendedAmount)
+    : num(m.programmedExtendedAmount);
+  const duration = num(m.programmedDuration);
+  return {
+    fast,
+    extended,
+    durationMinutes: duration !== undefined && duration > 0 ? duration : undefined,
+  };
+}
+
+/**
+ * Whether this bolus was extended at all — a COMBO (dual-wave) or a pure
+ * square-wave delivery.
+ *
+ * `bolusType` is present on every INSULIN marker on the BLE route (measured:
+ * `FAST` on all 7 in one live payload), but it is not trusted alone: a marker
+ * that carries a positive extended amount or a duration IS extended whatever
+ * the type says. The type is a hint; the fields are the evidence.
+ */
+function isExtendedBolus(m: CareLinkMarker): boolean {
+  const split = bolusSplit(m);
+  if (split.durationMinutes !== undefined) return true;
+  if ((split.extended ?? 0) > 0) return true;
+  return m.bolusType === 'COMBO' || m.bolusType === 'EXTENDED';
+}
+
+/**
+ * How the event should be labelled from the pump's own bolus metadata.
+ *
+ * The COMPUTABLE fields (duration, splits) are set by `applyBolusShape()`; this
+ * is the human-readable half. A stopped or incomplete bolus is worth being able
+ * to find later, because it is the difference between "I gave 4.4" and "the
+ * pump gave me 1.85".
+ */
+function bolusNote(m: CareLinkMarker): string | undefined {
+  const parts: string[] = ['carelink-marker'];
+  if (m.bolusType && m.bolusType !== 'FAST') parts.push(`bolus=${m.bolusType}`);
+  if (m.activationType) parts.push(`activation=${m.activationType}`);
+  if (m.completed === false) parts.push('INCOMPLETE');
+  if (m.programmedDuration) parts.push(`extended=${m.programmedDuration}min`);
+
+  // The shortfall is the clinically load-bearing part. A bolus programmed at
+  // 4.4 U and delivered at 1.85 U explains a rise that no other field records.
+  const programmed = (num(m.programmedFastAmount) ?? 0) + (num(m.programmedExtendedAmount) ?? 0);
+  const delivered = (num(m.deliveredFastAmount) ?? 0) + (num(m.deliveredExtendedAmount) ?? 0);
+  if (programmed > 0 && delivered >= 0 && Math.abs(programmed - delivered) > 0.01) {
+    parts.push(`programmed=${round(programmed)}U delivered=${round(delivered)}U`);
+  }
+  return parts.join(' ');
+}
+
 export interface MarkerMappingResult {
   treatments: Record<string, unknown>[];
   /** Marker types present but deliberately unmapped, with their counts. */
   unmapped: Record<string, number>;
   /** Markers dropped because they could not be dated. */
   undatable: number;
+  /**
+   * The suspend level after this payload, to be fed back in as
+   * `ctx.suspendedPreviously` on the next call. `null` when the payload carried
+   * no LGS marker at all, meaning the caller learned nothing and should keep
+   * whatever it had.
+   */
+  suspendLevel: boolean | null;
+}
+
+/**
+ * Everything about the enclosing payload that a marker needs but does not
+ * carry.
+ *
+ * WHY A CONTEXT OBJECT. A BG marker's `value` has no unit field of its own
+ * (measured 2026-11-29: a CALIBRATION marker's key set is
+ * `calibrationSuccess, dateTime, index, kind, relativeOffset, type, value,
+ * version`). The only unit statement is the payload's, so the unit can only be
+ * resolved by something that can see the payload. Before this existed the
+ * marker path hardcoded `units: 'mg/dL'` and applied no conversion, which on a
+ * mmol/L account is an 18× understatement of a value people dose from (#201).
+ */
+export interface MarkerContext {
+  /**
+   * True when the payload reports glucose in mmol/L, as decided by
+   * `isMmolL()` — which is not the same as "the payload declares mmol/L": the
+   * declaration is known to lie (measured 2026-11-27, `bgUnits: "MMOL_L"` with
+   * mg/dL readings throughout), so the caller passes the *guarded* answer.
+   */
+  mmolL?: boolean;
+  /**
+   * Whether the PREVIOUS payload left the pump in a low-glucose suspend.
+   *
+   * `LOW_GLUCOSE_SUSPENDED` is a LEVEL: every marker inside a suspend episode
+   * carries `deliverySuspended: true`, so one payload cannot say which marker
+   * is the onset. Measured on the live account 2026-11-29 over 48 h: 74
+   * published `basal suspended` notes covering **5 real episodes** — the first
+   * episode alone produced 30+ consecutive notes, one per poll.
+   *
+   * Only the onset is an event, so the transition is tracked ACROSS payloads.
+   * This module maps one payload at a time by design, so the caller owns the
+   * state and passes it in. `null`/absent means "no previous observation",
+   * which emits the current level — a restart must not lose an episode already
+   * in progress.
+   */
+  suspendedPreviously?: boolean | null;
+}
+
+/**
+ * Reject a marker value that cannot be a glucose reading.
+ *
+ * `num()` deliberately lets `0` through because a delivered 0 U is a real
+ * statement (a prime, a cancelled bolus). A glucose of 0 is not a statement
+ * anyone made — it is the vendor's "no reading at this slot" sentinel, which
+ * the SGV path already skips explicitly (`if (sgv.sg === 0) continue`). The
+ * two paths disagreeing about what 0 means is issue #206: publishing
+ * `glucose: 0` writes a severe, fabricated hypo into a record people dose
+ * from, and can drive low-glucose logic downstream.
+ *
+ * Counted separately from "no value" so the sentinel's presence stays visible:
+ * folding it into `no value` would hide the one piece of evidence that would
+ * tell an operator whether the marker path uses the same convention as `sgs[]`.
+ */
+function glucoseValue(m: CareLinkMarker): { value?: number; problem?: string } {
+  const raw = m.value ?? m.amount;
+  const n = num(raw);
+  if (n === undefined) return { problem: amountProblem(raw) ?? 'no value' };
+  if (n === 0) return { problem: 'zero value' };
+  return { value: n };
+}
+
+/**
+ * Express a marker glucose in mg/dL, the unit Nightscout stores.
+ *
+ * Nightscout's treatment schema declares `units` as "mg/dl or mmol/l" and
+ * *recommends* filling it in, but its API, its IOB/COB plugin and the
+ * glucose-track rendering all treat `glucose` as the account's own display
+ * unit; publishing a converted value with a truthful `units: 'mg/dL'` is what
+ * this bridge's SGV path already does, and what #201 asks for.
+ *
+ * The marker carries no unit of its own, so on a plausibly-mmol/L payload the
+ * value's OWN magnitude decides, exactly as `unitDeclarationIsImplausible()`
+ * does for `sgs[]`: no blood glucose exceeds 40 mmol/L, so a value above that
+ * is mg/dL wearing the payload's label. This is a heuristic, and it is stated
+ * as one — but both directions of the alternative are worse. Trusting the
+ * declaration blindly is the 18×-understatement bug (#201); ignoring it
+ * entirely is the 18×-overstatement bug that shipped on 2026-11-27 and put
+ * 4559 mg/dL into Nightscout.
+ */
+export function markerGlucoseToMgdl(
+  value: number,
+  ctx: MarkerContext | undefined,
+): { glucose: number; converted: boolean } {
+  if (!ctx?.mmolL) return { glucose: round(value), converted: false };
+  if (value > MMOL_CEILING) return { glucose: round(value), converted: false };
+  return { glucose: Math.round(value * MMOL_L_TO_MGDL), converted: true };
 }
 
 /**
@@ -196,6 +528,24 @@ export interface MarkerMappingResult {
 export function mapMarkers(
   markers: unknown,
   anchorMs: number,
+  /**
+   * Resolves a marker's absolute time. Injected so this module stays free of
+   * `parsePumpTime` and the logger, which live in transform/index.ts.
+   *
+   * Defaults to slot arithmetic for callers (and tests) that have no pump clock
+   * context — but every real caller should pass the `dateTime`-preferring
+   * resolver, because slot arithmetic is unstable on the 780G. See
+   * `markerTimeOrOffset` for the measurements.
+   */
+  resolveTime: (marker: CareLinkMarker) => number | null =
+    (marker) => markerTimeOrOffset(marker, anchorMs),
+  /**
+   * Payload-level facts a marker cannot state about itself — currently just
+   * the glucose unit. Optional so existing callers and tests keep working, but
+   * the production caller passes it: without it a mmol/L account gets mg/dL
+   * assumed, which is #201.
+   */
+  ctx?: MarkerContext,
 ): MarkerMappingResult {
   const out: MarkerMappingResult = {
     treatments: [],
@@ -206,6 +556,7 @@ export function mapMarkers(
     // discarded (measured). A census that corrupts itself is worse than none.
     unmapped: Object.create(null) as Record<string, number>,
     undatable: 0,
+    suspendLevel: null,
   };
   if (!Array.isArray(markers) || markers.length === 0) return out;
   // Snap once, here, so every marker in this payload is dated off the same
@@ -231,7 +582,33 @@ export function mapMarkers(
   const meals: CareLinkMarker[] = [];
   const others: CareLinkMarker[] = [];
 
-  const MAPPER_TYPES = new Set([...MEAL_TYPES, ...INSULIN_TYPES, ...BG_TYPES]);
+  const MAPPER_TYPES = new Set([
+    ...MEAL_TYPES, ...INSULIN_TYPES, ...BG_TYPES, ...CALIBRATION_TYPES,
+  ]);
+
+  /**
+   * The suspend level as of the marker currently being walked, seeded from the
+   * previous payload.
+   *
+   * Seeded rather than re-derived because one payload can contain several LGS
+   * markers — the live array holds five, alternating `false, true, false,
+   * true, false` — and each `false` is a genuine end of episode, so a later
+   * `true` in the SAME array is a new onset and must be published. Walking the
+   * level here makes that fall out instead of needing a special case.
+   */
+  let suspendLevel: boolean | null = ctx?.suspendedPreviously ?? null;
+
+  /**
+   * Whether this payload carried an LGS marker at all.
+   *
+   * The seeded level must NOT be reported back as if it were an observation:
+   * `suspendLevel: null` is the caller's signal that nothing was learned and it
+   * should keep what it had. Returning the seed instead would make "this
+   * payload said nothing" indistinguishable from "this payload said still
+   * suspended", and the caller would have no way to tell a truncated payload
+   * from a real one.
+   */
+  let sawSuspendMarker = false;
 
   for (const raw of markers) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -291,9 +668,18 @@ export function mapMarkers(
     carbs?: number,
     insulin?: number,
   ): Record<string, unknown> | null => {
-    const created = markerTime(m.index, alignedAnchor);
+    const created = resolveTime(m);
     if (created === null) { out.undatable++; return null; }
-    const key = `${created}|${eventType}|${carbs ?? ''}|${insulin ?? ''}`;
+    // The sibling key MUST match what `treatmentId()` hashes, field for field.
+    //
+    // It used to include `insulin` while the id does not (since #202), which is
+    // now actively wrong: two different boluses at the same slot would compute
+    // different KEYS but the same OCCURRENCE (both 0), and therefore the same
+    // `_id` — so the second would silently overwrite the first in Nightscout.
+    // That is the lost-insulin defect this counter exists to prevent,
+    // reintroduced by a mismatch between two hash inputs that are supposed to
+    // describe the same tuple.
+    const key = `${created}|${eventType}|${carbs ?? ''}`;
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
     const t: Record<string, unknown> = {
@@ -333,14 +719,50 @@ export function mapMarkers(
   const takeBolus = (bucket: CareLinkMarker[] | undefined): CareLinkMarker | undefined => {
     if (!bucket || bucket.length === 0) return undefined;
     const i = bucket.findIndex((b) => {
-      const v = num(b.amount) ?? num(b.value);
+      const v = bolusDelivered(b);
       return v !== undefined && v > 0;
     });
     return i < 0 ? undefined : bucket.splice(i, 1)[0];
   };
 
+  /**
+   * Put the extended-bolus shape into the fields a consumer can COMPUTE from.
+   *
+   * Issue #203: `programmedDuration` was preserved only in `notes`, so a 2 U
+   * now + 3 U over 2 h COMBO was published as `insulin: 5` at one instant.
+   * Anyone computing IOB from that sees all 5 U on board immediately and
+   * decaying from the wrong start — too high for the first hours, then wrong by
+   * the whole extended tail, which is the window a correction is decided in.
+   *
+   * A dual-wave bolus is Nightscout's `Combo Bolus` eventType, which its Care
+   * Portal writes with `duration` in minutes and `splitNow`/`splitExt` as
+   * percentages. Those are the fields Loop and AAPS read.
+   *
+   * The NOTE is kept as well as the fields, not instead of them: it carries
+   * provenance (which marker type, activation, incompleteness) that has no
+   * schema field, and dropping it would lose information the issues do not ask
+   * to lose.
+   */
+  const applyBolusShape = (t: Record<string, unknown>, bolus: CareLinkMarker): void => {
+    if (!isExtendedBolus(bolus)) return;
+    const split = bolusSplit(bolus);
+    t.eventType = 'Combo Bolus';
+    if (split.durationMinutes !== undefined) t.duration = split.durationMinutes;
+    const fast = split.fast ?? 0;
+    const ext = split.extended ?? 0;
+    const total = fast + ext;
+    // Percentages, as Nightscout's own writer emits them ("Immediate part of
+    // combo bolus (in percent)"). Omitted rather than written as 0/0 when the
+    // split is unknown: 0/0 would assert that nothing was immediate AND nothing
+    // was extended, which contradicts the dose sitting in the same document.
+    if (total > 0) {
+      t.splitNow = Math.round((fast / total) * 1000) / 10;
+      t.splitExt = Math.round((ext / total) * 1000) / 10;
+    }
+  };
+
   for (const meal of meals) {
-    const datable = markerTime(meal.index, alignedAnchor) !== null;
+    const datable = resolveTime(meal) !== null;
     // Only consume a bolus for a meal that actually reaches the output.
     // Otherwise an undatable meal swallowed a datable bolus and the insulin
     // vanished with no count anywhere.
@@ -348,7 +770,7 @@ export function mapMarkers(
     // `amount` is carbs on a MEAL and units on an INSULIN; the vendor's own
     // mapping reads them from the same field name (`docs` §P1.1).
     const carbs = num(meal.amount) ?? num(meal.value);
-    const insulin = bolus ? num(bolus.amount) ?? num(bolus.value) : undefined;
+    const insulin = bolus ? bolusDelivered(bolus) : undefined;
 
     if (carbs === undefined && insulin === undefined) {
       // A meal with neither carbs nor a bolus would become a treatment that
@@ -360,8 +782,13 @@ export function mapMarkers(
     if (bolus) {
       // A paired 0 g meal is a bolus with no carbs; writing `carbs: 0` would
       // assert a carb entry that does not exist.
-      emit(meal, 'Meal Bolus', carbs === undefined || carbs === 0 ? undefined : round(carbs),
+      const t = emit(meal, 'Meal Bolus', carbs === undefined || carbs === 0 ? undefined : round(carbs),
            insulin === undefined ? undefined : round(insulin));
+      if (t && bolus) {
+        applyBolusShape(t, bolus);
+        const note = bolusNote(bolus);
+        if (note && note !== 'carelink-marker') t.notes = note;
+      }
     } else if (carbs !== undefined && carbs > 0) {
       // A meal with no bolus still happened; record the carbs.
       emit(meal, 'Carb Correction', round(carbs));
@@ -375,28 +802,47 @@ export function mapMarkers(
   // the output is deterministic regardless of the wire order.
   for (const idx of [...insulinByIndex.keys()].sort((a, b) => a - b)) {
     for (const bolus of insulinByIndex.get(idx) ?? []) {
-      const raw = bolus.amount ?? bolus.value;
-      const insulin = num(raw);
+      const insulin = bolusDelivered(bolus);
       if (insulin === undefined) {
-        countUnmapped(`INSULIN(${amountProblem(raw) ?? 'no amount'})`);
+        // Name the reason precisely. "no amount" used to cover three different
+        // failures, one of which — a BLE bolus carrying only the split
+        // programmed/delivered amounts — was a total loss of insulin. Now the
+        // counter says which of the three it actually was:
+        //   zero amount  : the pump reported a dose of 0 (prime / cancelled)
+        //   no amount    : no dose field at all, in any vocabulary
+        const statedZero =
+          bolus.deliveredFastAmount === 0 ||
+          bolus.deliveredExtendedAmount === 0 ||
+          bolus.programmedFastAmount !== undefined ||
+          num(bolus.amount) === 0 ||
+          num(bolus.value) === 0;
+        countUnmapped(
+          statedZero
+            ? 'INSULIN(zero amount)'
+            : `INSULIN(${amountProblem(bolus.amount ?? bolus.value) ?? 'no amount'})`,
+        );
         continue;
       }
-      if (insulin === 0) {
-        // "0 U delivered" is not an event Nightscout should hold as a bolus;
-        // it is a marker with no dose. Reported, not emitted.
-        countUnmapped('INSULIN(zero amount)');
-        continue;
+      const t = emit(bolus, 'Correction Bolus', undefined, round(insulin));
+      if (t) {
+        applyBolusShape(t, bolus);
+        const note = bolusNote(bolus);
+        if (note && note !== 'carelink-marker') t.notes = note;
       }
-      emit(bolus, 'Correction Bolus', undefined, round(insulin));
     }
   }
 
   for (const m of others) {
     const t = String(m.type);
-    if (BG_TYPES.has(t)) {
-      const glucose = num(m.value) ?? num(m.amount);
+    const isCalibration = CALIBRATION_TYPES.has(t);
+    if (BG_TYPES.has(t) || isCalibration) {
+      const { value: glucose, problem } = glucoseValue(m);
       if (glucose === undefined) {
-        countUnmapped(`${t}(${amountProblem(m.value ?? m.amount) ?? 'no value'})`);
+        // `zero value` is counted under its own key on purpose: it is the
+        // vendor's no-reading sentinel, and its presence is the evidence an
+        // operator needs to decide whether the marker path shares `sgs[]`'s
+        // convention (issue #206).
+        countUnmapped(`${t}(${problem ?? 'no value'})`);
         continue;
       }
       // Attach the glucose to the treatment emit() RETURNED — never to
@@ -404,23 +850,142 @@ export function mapMarkers(
       // event whenever this marker could not be dated.
       const treatment = emit(m, 'BG Check');
       if (treatment) {
-        treatment.glucose = round(glucose);
-        treatment.glucoseType = 'Finger';
-        // `units` because Loop requires it. `BGCheckNightscoutTreatment
+        const { glucose: mgdl, converted } = markerGlucoseToMgdl(glucose, ctx);
+        treatment.glucose = mgdl;
+        // `units` because Loop requires it: `BGCheckNightscoutTreatment
         // .fromServer` reads `entry["units"] as String` and is failable, so
-        // without this Loop discards every fingerstick as well as every carb
-        // event. The value is what the bridge actually published: `glucose` has
-        // already been normalised to mg/dL by `round(glucose)` off the raw
-        // marker, which for a BG marker is always mg/dL in CareLink's own
-        // vocabulary — a mmol/L account is converted on the SGV path, not here.
+        // without this Loop discards every glucose event. The value is what was
+        // actually published — mg/dL, converted above when the payload said
+        // mmol/L — so this is now a statement about the value rather than a
+        // hardcoded claim about the wire (#201).
         treatment.units = 'mg/dL';
+        if (converted) treatment.note = `${glucose} mmol/L`;
+
+        // `glucoseType` is a claim about PROVENANCE, and the bridge only has
+        // evidence for one of the two cases.
+        //
+        // A calibration is a sensor adjustment. Nothing on the wire says
+        // whether the number came from a meter, and on a factory-calibrated
+        // sensor (`calFreeSensor: true` on the live payload, measured
+        // 2026-11-29) there is no fingerstick in the workflow at all. Loop's
+        // parser makes the field REQUIRED, so leaving it off costs Loop the
+        // row — but asserting "Finger" costs every consumer the truth, and
+        // makes any fingerstick-vs-CGM agreement analysis circular. Omission is
+        // the honest direction: Nightscout's own schema lists it as optional
+        // and its glucose column renders a bare value without it (issues #200,
+        // #205).
+        if (BG_TYPES.has(t)) {
+          treatment.glucoseType = 'Finger';
+        } else {
+          treatment.notes = `carelink-marker calibration${
+            m.calibrationSuccess === true ? ' accepted' : ''
+          }`;
+        }
       }
       continue;
     }
     // Declared in the vocabulary but never handled by the vendor either. Count
     // them so their existence is visible rather than silently swallowed.
+    //
+    // ---- the three the 780G actually sends (measured 2026-11-27) ------------
+    //
+    // TIME_CHANGE, AUTO_MODE_STATUS and LOW_GLUCOSE_SUSPENDED all arrive on a
+    // real NGP payload and were previously counted as unmapped and discarded.
+    // Each one is a real event with a permanent meaning, and each explains a
+    // glucose curve that otherwise has no cause recorded:
+    //
+    //  - TIME_CHANGE (the pump's clock was altered). Any refractory window is
+    //    one of these, so a gap in treatment history that is really a clock
+    //    edit looks like missing data forever.
+    //  - AUTO_MODE_STATUS. SmartGuard switching on or off is the single most
+    //    important context for reading a 780G trace, and from Monday it is what
+    //    distinguishes "the algorithm did that" from "I did that".
+    //  - LOW_GLUCOSE_SUSPENDED. Basal interrupted because of a predicted or
+    //    actual low. This is an insulin DELIVERY event: without it, a rise
+    //    after a suspend looks like under-bolusing.
+    //
+    // Written as a `Note` rather than an invented eventType, because
+    // Nightscout's treatment vocabulary is closed and a novel type is dropped
+    // by filters and by Loop's failable parser. A Note is permanent, greppable
+    // and typed as free text by design — which is exactly what these are.
+    if (t === 'TIME_CHANGE') {
+      const prev = m.previousDateTime ? String(m.previousDateTime) : 'unknown';
+      const note = emit(m, 'Note');
+      if (note) note.notes = `pump clock changed (previous reading dated ${prev})`;
+      continue;
+    }
+    if (t === 'AUTO_MODE_STATUS') {
+      // `autoModeOn` is a LEVEL — the pump's current SmartGuard mode,
+      // re-asserted on every payload — published as if it were an EDGE.
+      //
+      // Measured on the live account 2026-11-29: 647 identical
+      // `SmartGuard auto-mode OFF` notes in 48 h, median gap 299 s — one per
+      // CGM slot. Every genuine transition is buried, and a consumer counting
+      // SmartGuard changes over-counts by two orders of magnitude.
+      //
+      // Dedup is per-treatment `_id` at Nightscout, and the marker's `index` is
+      // -1 with `dateTime`/`relativeOffset` both keyed to the fetch anchor, so
+      // each poll mints a new `_id` and nothing can collide.
+      //
+      // The value is already published CORRECTLY and cheaply elsewhere:
+      // `devicestatus.pump.autoMode.shieldState`. So the note is dropped
+      // entirely rather than deduped — a second copy of a level, emitted once
+      // per transition, is still a copy of something a consumer can read from
+      // the devicestatus row without a stateful comparison over the whole
+      // treatment history.
+      //
+      // Counted, not silent: an operator should be able to see the markers are
+      // arriving and are deliberately not treatments.
+      countUnmapped('AUTO_MODE_STATUS(level, in devicestatus)');
+      continue;
+    }
+    if (t === 'LOW_GLUCOSE_SUSPENDED') {
+      // Same shape, same defect, and it is the more dangerous half: a suspend
+      // is an insulin DELIVERY event, and these are the notes that say why the
+      // basal stopped.
+      //
+      // Measured on the live account 2026-11-29: **74 `basal suspended` notes
+      // for 5 real suspend episodes** over 48 h. The first episode alone wrote
+      // 30+ consecutive notes at ~5-minute intervals, one per poll, because
+      // `deliverySuspended: true` stays true for the whole episode and each
+      // re-assertion got a fresh `_id`.
+      //
+      // Only the ONSET is an event. The marker's own `deliverySuspended` cannot
+      // express "this is the onset" — every marker inside the episode says
+      // `true` — so the transition has to be tracked across marker arrays.
+      // `suspendState` carries that from the caller (null = unknown), because
+      // this function sees one payload at a time.
+      const suspended = m.deliverySuspended === true;
+      sawSuspendMarker = true;
+      if (suspended) {
+        if (suspendLevel === true) {
+          // Still suspended — the level has not changed, so this re-assertion
+          // is not a second event.
+          countUnmapped('LOW_GLUCOSE_SUSPENDED(still suspended)');
+          continue;
+        }
+        const note = emit(m, 'Note');
+        if (note) note.notes = 'basal suspended — low glucose suspend triggered';
+        suspendLevel = true;
+      } else {
+        // The resume is not published: the absence of a suspend is not a
+        // second event, and the episode's end is visible as the next
+        // non-suspended reading. It still has to clear the level, or the next
+        // onset in the same array would be swallowed.
+        countUnmapped('LOW_GLUCOSE_SUSPENDED(resumed)');
+        suspendLevel = false;
+      }
+      continue;
+    }
+
     countUnmapped(t);
   }
+
+  // Report the level so the caller can carry it into the next payload. Left
+  // null when this payload carried no LGS marker, so a payload without one
+  // cannot silently reset the caller's state to "not suspended" and manufacture
+  // an onset on the next one.
+  out.suspendLevel = sawSuspendMarker ? suspendLevel : null;
 
   return out;
 }

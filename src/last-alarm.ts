@@ -24,7 +24,7 @@
  * the canonical numeric form (24). Numeric input is unchanged.
  */
 
-import type { CareLinkAlarm } from './types/carelink.js';
+import type { CareLinkAlarm, CareLinkData } from './types/carelink.js';
 import type { NightscoutLastAlarmAnnotation } from './types/nightscout.js';
 import * as logger from './logger.js';
 
@@ -41,6 +41,12 @@ export interface LastAlarmEvaluation {
    * downstream consumers.
    */
   wireCode?: string;
+  /**
+   * The moment the alarm actually fired, recovered from `notificationHistory`.
+   * Absent when the alarm had aged out of the retained list, in which case the
+   * published `datetime` is the clear time and is the best available.
+   */
+  triggeredAt?: string;
 }
 
 /**
@@ -165,6 +171,15 @@ const ATTENTION_CODES: ReadonlySet<number> = new Set([
   66,  // No Reservoir Detected During Infusion Set Change
   69,  // Loading Incomplete During Infusion Set Change
   84,  // Pump Battery Removed. Replace Battery
+  // 808 — Maximum 2 Hour Suspend Time Reached. OBSERVED live 2026-11-28.
+  //
+  // Tiers deliberately chosen as `attention`, not `delivery_stopped` and not
+  // `stop_using_pump`. No pump failure is in evidence, and labelling it
+  // "delivery stopped" would be a lie if basal resumes at the limit — which the
+  // payload cannot tell us either way. `attention` stays visible without
+  // asserting something unverified. It is still louder than `other`, which is
+  // where every code without a tier lands and which is silent by default.
+  808,
 ]);
 
 /**
@@ -300,6 +315,22 @@ const ALARM_TEXT: Readonly<Record<number, string>> = Object.freeze({
   802: "Low Sensor Glucose",
   803: "Low Sensor Glucose. Check BG",
   822: "Maximum Delivery Timeout. BG Required",
+  // ⚠ 808 — CONFLICT between the vendor alias table and the live pump.
+  //
+  // The vendor's connect-monitor alias map canonicalises `808 -> 807`, "Basal
+  // Delivery Resumed. Check BG". The live payload disagrees: on a 780G this code
+  // pairs with messageId BC_SID_MAXIMUM_2_HOUR_SUSPEND_TIME_REACHED_CHECK_BG and
+  // arrives immediately after two low-glucose suspends (803 then 827).
+  //
+  // Texting it "Basal Delivery Resumed" would render a two-hour insulin
+  // suspension as a reassuring recovery — worse than "Unknown". Whether the pump
+  // then resumes basal is UNKNOWN from the payload alone, so the text below
+  // asserts the limit was reached and asks for a BG check, and says nothing
+  // about delivery state either way.
+  //
+  // OBSERVED live 2026-11-28. Evidence: carelink-api-research
+  // findings-log/2026-11-28-alarm-semantics.
+  808: "Maximum 2 Hour Suspend Time Reached. Check BG",
   821: "Minimum Delivery Timeout. BG Required",
   107: "Missed Meal Bolus Reminder",
   66: "No Reservoir Detected During Infusion Set Change",
@@ -359,7 +390,63 @@ function severityFor(code: number): LastAlarmSeverity {
  * string, is preserved on `wireCode` and surfaced by `logLastAlarm` so
  * operators see exactly what the pump sent.
  */
-export function evaluateLastAlarm(alarm: CareLinkAlarm | undefined): LastAlarmEvaluation | null {
+/**
+ * Resolve the moment an alarm actually FIRED, from `notificationHistory`.
+ *
+ * `lastAlarm.datetime` is the CLEAR time (verified live 2026-11-28: it is
+ * byte-identical to `clearedNotifications[].dateTime`), and `lastAlarm` carries
+ * no trigger time at all. The real moment survives only in the retained history,
+ * which is matched by `referenceGUID` — falling back to `instanceId` because a
+ * notification that has aged out of `clearedNotifications` takes its GUID with
+ * it, and then nothing better exists.
+ *
+ * Observed lag between clear and trigger: 3 s to 36 m 27 s, median 133.5 s. In
+ * the extreme the published time is nearly half an hour late, which reports a
+ * hypo suspend as having begun when it ended.
+ *
+ * Returns undefined when the alarm cannot be found in the retained history —
+ * the caller must then keep the clear time rather than invent one, and say so.
+ */
+export function alarmTriggeredAt(
+  alarm: CareLinkAlarm | undefined,
+  data: Pick<CareLinkData, 'notificationHistory'> | undefined,
+): string | undefined {
+  if (!alarm) return undefined;
+
+  const history = data?.notificationHistory;
+  if (!history) return undefined;
+
+  const all = [
+    ...(history.activeNotifications ?? []),
+    ...(history.clearedNotifications ?? []),
+  ];
+  if (all.length === 0) return undefined;
+
+  // GUID first: it is stable 1:1 across payloads (verified 12 re-occurrences,
+  // zero field disagreements). instanceId is the fallback for an aged-out entry.
+  const byGuid =
+    alarm.referenceGUID !== undefined
+      ? all.find((n) => n.referenceGUID === alarm.referenceGUID)
+      : undefined;
+  const match =
+    byGuid ??
+    (alarm.instanceId !== undefined
+      ? all.find((n) => n.instanceId === alarm.instanceId)
+      : undefined);
+
+  return match?.triggeredDateTime;
+}
+
+export function evaluateLastAlarm(
+  alarm: CareLinkAlarm | undefined,
+  /**
+   * The enclosing payload, used ONLY to recover the true trigger time from
+   * `notificationHistory`. Optional so existing callers keep working — but
+   * omitting it silently reverts to publishing the clear time, so the transform
+   * always passes it.
+   */
+  data?: Pick<CareLinkData, 'notificationHistory'>,
+): LastAlarmEvaluation | null {
   if (!alarm) return null;
   const code = normaliseAlarmCode(alarm.code);
   if (code === null) return null;
@@ -367,18 +454,29 @@ export function evaluateLastAlarm(alarm: CareLinkAlarm | undefined): LastAlarmEv
   const text = textFor(code);
   const severity = severityFor(code);
   const wc = wireCode(alarm.code);
+  const triggeredAt = alarmTriggeredAt(alarm, data);
 
   return {
     annotation: {
       code,
       ...(wc ? { wireCode: wc } : {}),
-      datetime: alarm.datetime,
+      datetime: triggeredAt ?? alarm.datetime,
       text,
       severity,
+      /**
+       * Only set when it DIFFERS from the published `datetime`, i.e. when the
+       * true trigger was recovered. Nightscout readers that know nothing of
+       * this field still see a correct `datetime`; readers that do can tell
+       * that clears were being published before this fix.
+       */
+      ...(triggeredAt && triggeredAt !== alarm.datetime
+        ? { clearedAt: alarm.datetime }
+        : {}),
     },
     severity,
     text,
     ...(wc ? { wireCode: wc } : {}),
+    ...(triggeredAt ? { triggeredAt } : {}),
   };
 }
 

@@ -12,7 +12,220 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Added
+
+- **`doctor --deep`: an authenticated pre-flight that can diagnose the five
+  failures the project lists** (issue #145). The default run still needs no
+  account, no token and no network beyond discovery; `--deep` is opt-in and adds
+  four rows after the unauthenticated ones:
+  - `CareLink token (deep)` — a missing/unrecoverable token is a `✗`. MFA is
+    explicitly reported as *not attemptable* (a pre-flight that posted
+    credentials would risk tripping CAPTCHA), never claimed as a pass.
+  - `CareLink account (/users/me)` — the account's **role**, and whether the
+    account's own country (token claim + `/users/me`) is served by the region
+    `MMCONNECT_SERVER` selects. This is the per-account question the
+    unauthenticated region row cannot answer.
+  - `CareLink data (display/message)` — a real data call. Names `204` (wrong
+    role/patientId), `206 Upgrade application` (app version below the floor), a
+    401/403 (region/track), and reports **which endpoint generation answered**
+    from the URL actually called.
+  - `CareLink newest SGV` — the reading's age, compared against the same
+    `STALE_DATA_THRESHOLD_MINUTES` constant `transform()` refuses on. The only
+    check that can see **stale but 200**.
+- **`--deep --write-test`** writes ONE throwaway Nightscout `devicestatus` row,
+  reads it back, deletes it by `_id` filter and verifies it is gone. Off unless
+  asked; never touches a treatment or entry. Nightscout semantics were measured,
+  not assumed (see the `_id` note under Fixed).
+
+### Changed
+
+- **A missing or undecodable `logindata.json` is now a `✗`, not a `!`** — and
+  therefore exits non-zero. `deploy/README.md` advertised doctor as a pre-start
+  gate, but the check most likely to be wrong (no token at all) reported a
+  warning and exited 0, so the gate passed on a box that could not
+  authenticate. An expired-but-refreshable access token stays a `!`: that is the
+  normal between-fetches state and failing it would make doctor red on a working
+  install. `deploy/README.md` and `USER-GUIDE.md` are updated.
+- `206 {"message":"Upgrade application"}` now raises the named
+  `CumulusUpgradeRequiredError` (a `CumulusHttpError` subclass, so existing
+  handlers still catch it) instead of the generic "rejected the request". It
+  names the `appVersion` that was sent, which is what distinguishes a stale
+  `CARELINK_APP_VERSION` from the vendor raising its floor.
+- **The pump's BG target range is now published, on
+  `devicestatus.carelink.bgTargets`** (#148). `limits[]` was typed but never
+  emitted, blocked on "no response shows a schedule populated". A live 780G +
+  Instinct capture on 2026-11-29 settles it — two entries, identical, with
+  `highLimit: 0` meaning "no high target configured" and `lowLimit: 68`. `0` is
+  emitted as an ABSENT field, never as a target. The values are always mg/dL
+  even though the same payload declares `bgUnits: "MMOL_L"`, so nothing is
+  converted: the payload's own `sgBelowLimit: 50` and `sgs[].sg` (up to 310)
+  prove the scale, exactly as `isMmolL()` already reasons.
+  `highLimit`/`bgHighLimit`/`bgLowLimit` are supported; the scalars are absent
+  from both captures, so they are a fallback only.
+  **Not** written to the Nightscout `profile` collection: `lib/server/profile.js`
+  `create()` inserts, and `last()` — behind `GET /api/v1/profile/current` —
+  returns the newest, so a bridge POST would become the ACTIVE profile with two
+  correct targets and no `sens`/`carb ratio`/`basal`/`dia`, which is strictly
+  worse than leaving it alone.
+- **`relativeOffset` and per-reading `sensorState` are consumed** (#147).
+  Measured against a live payload: `anchor + relativeOffset` agrees with the
+  reading's own ISO `datetime` to within **+1.0 s** (288 of 288 readings, all 25
+  markers) and is **poll-invariant to 0 ms**; the slot-index inference the
+  bridge used as its primary was out by min **+3 s / median +139 s / max +287 s**
+  on the same markers. So `relativeOffset` is now PREFERRED for markers and the
+  slot arithmetic is the fallback; on the reading path the offset is used only
+  when a reading's own time string does not parse, since its +1 s bias would
+  otherwise shift the whole series off the pump's 5-minute grid. Per-slot
+  `sensorState` is summarised on `connect.sensorStateCounts` — 10 of 288 live
+  readings were `NO_DATA_FROM_PUMP`, all with `sg: 0`, so a gap in the graph can
+  now be told apart from a bridge-side skip.
+
 ### Fixed
+
+- **The v13 `display/message` route was unreachable on a live account.** Two
+  independent faults, both measured 2026-11-29 against a real 780G account, both
+  silent — the bridge looked healthy because it fell back to the v6 BLE endpoint
+  on every fetch:
+  - `GET /patient/users/me` returns **no `username` field** (keys: accountId,
+    accountSuspended, country, cpRegistrationStatus, firstName, id, language,
+    lastName, loginDateUTC, mfaEnabled, mfaRequired, needToReconsent, role).
+    `fetchDisplayMessage` threw `returned no username` and never called the
+    route. journald showed one warning per fetch, e.g.
+    `display/message failed, falling back to the legacy data path` →
+    `GET data (BLE) …/carepartner/v6/display/message`. It now falls back to the
+    configured `CARELINK_USERNAME`, which the route accepts.
+  - The `/users/me` role `PATIENT_OUS` is **refused with HTTP 400** by
+    `display/message`. Measured by varying only the body's `role`: `PATIENT` and
+    `patient` → 200 with 288 readings; `PATIENT_OUS` / `patient_ous` → 400
+    `{"message":"Bad Request"}`. `cumulusBodyRole()` maps the PATIENT family to
+    `PATIENT`; care-partner roles pass through unchanged because no care-partner
+    account was available to measure.
+- **The v13 payload's timestamps and zone name were both unresolvable.** The
+  zero-device-offset path (which the v13 shape always takes — it carries no
+  `sMedicalDeviceTime`/`currentServerTime`) returned `NaN` for every reading:
+  - `clientTimeZoneName` is **`"GMT+00:00"`**, a fixed offset, not an IANA name;
+    `Intl.DateTimeFormat` throws on it. `fixedOffsetZoneMs()` now handles the
+    fixed-offset spellings arithmetically before Intl is consulted.
+  - readings arrive as `"2026-11-29T21:00:00"`, and appending `" UTC"` to that is
+    rejected by `Date.parse`. The separator is normalised first, so both the ISO
+    and the legacy spelled-out form resolve.
+- `CareLink reachable` / region / track rows probe the URL built by
+  `buildDiscoveryUrl()`, so moving `DISCOVERY_APP_VERSION` moves doctor with
+  login rather than leaving it on a hardcoded `android/3.6` (the rest of #145).
+
+### Fixed (existing entries below)
+
+- **`clock_drift_minutes` was reporting upload latency as pump clock error.**
+  Two faults compounded, neither visible as an error:
+  - **The preferred clock pair read a field the pump does not send.**
+    `lastConduitUpdateServerDateTime` is a name from xDrip's Java model and is
+    absent from **8 of 8** live payloads, so the conduit pair always fell through
+    to the device pair. The field the wire actually carries is
+    `lastConduitUpdateServerTime` (epoch ms). `lastMedicalDeviceDataUpdateServerTime`
+    is its alias — identical on every capture — and is accepted as a fallback.
+  - **The device pair's server half is CDN-cached.** `currentServerTime` led the
+    request instant by **28–205 s** across five captures, while device→server
+    transit is **1.3–1.6 s**. The residual published as drift was therefore
+    mostly cache age.
+
+  Measured on the same payload: the device pair gave `-206313 ms → -3.4 min`; the
+  conduit pair gives `-502 ms → 0.0 min`. On the live database this had put
+  `clock_drift_minutes` between **0.1 and 4.7** on **226 of 227** devicestatus
+  rows, on a pump whose clock is clean to about a second.
+- **Negative sub-minute drift rendered as `-0`.** A small negative residual — the
+  normal case, since the device clock sits a second behind the server — computed
+  to `-0`, which prints as `-0.0` and fails `Object.is(-0, 0)`. Normalised.
+
+- **Alarm timestamps were the CLEAR time, up to half an hour late.**
+  `lastAlarm.datetime` is the moment an alarm was acknowledged, not the moment it
+  fired — verified live 2026-11-28: it is byte-identical to
+  `notificationHistory.clearedNotifications[].dateTime`, and `lastAlarm` carries
+  no trigger time at all. The real moment exists only in `notificationHistory` as
+  `triggeredDateTime`. Observed lag 3 s to 36 m 27 s (median 133.5 s, n=10), plus
+  a 12-day outlier. A hypo suspend cleared after a long recovery was therefore
+  published as having begun when it ended. `evaluateLastAlarm()` now takes the
+  payload, resolves the trigger by `referenceGUID` (falling back to `instanceId`),
+  publishes that as `datetime`, and preserves the clear time as a new optional
+  `clearedAt` so the lag stays visible. When the alarm has aged out of the ~24 h
+  retention, the clear time is kept rather than invented.
+- **Code 808 rendered as "Unknown alarm code 808".** Observed on a live 780G
+  alongside messageId `BC_SID_MAXIMUM_2_HOUR_SUSPEND_TIME_REACHED_CHECK_BG`, arriving
+  immediately after two low-glucose suspends. ⚠ The vendor alias table maps
+  `808 -> 807` *"Basal Delivery Resumed. Check BG"* — adopting it would describe a
+  two-hour insulin suspension as a reassuring recovery, so the payload is taken as
+  authoritative and the conflict is recorded in situ. Tiered `attention`: visible,
+  without asserting a delivery state the payload cannot confirm.
+- **`lastAlarm` now types the fields the wire actually sends.** `messageId`,
+  `referenceGUID`, `instanceId`, `sg` and `alertSilenced` were being discarded, so
+  "Urgent Low Sensor Glucose" lost the reading that explains it (`sg: 52`).
+  `pumpDeliverySuspendState` is typed but documented as **dead on this generation**
+  — false on every alarm in all eight payloads, including events named
+  `INSULIN_DELIVERY_SUSPENDED`.
+
+- **Readings CareLink backfills were dropped permanently; the recency filter now
+  forwards by a bounded window instead of a high-water mark.** `display/message`
+  returns a fixed 288-slot (~24 h) ring buffer and fills empty slots
+  retrospectively — measured on a live GB 780G + Instinct account on 2026-11-28, a
+  slot absent from the 10:25 poll was present at 10:36. The filter forwarded an
+  item only when `t > mark`, which cannot express "already sent", so any reading
+  published behind an already-forwarded one was discarded for ever. Measured
+  cost over 24 h: **8 of 235 readings (3.4%) never reached Nightscout**, two of
+  them at or below the 4.0 target — with 0 fetch failures and 0
+  restarts, so nothing else was reporting a problem. The same defect explains
+  why backfill appeared to work sometimes: a late arrival passed whenever it
+  happened to still be newer than the mark. `makeRecencyFilter()` now keeps the
+  set of forwarded timestamps and forwards anything not in it that is newer than
+  `now - DEFAULT_FORWARD_WINDOW_MS` (6 h); eviction and the forwardable test use
+  the same bound, so eviction cannot re-post a window. The stall reset now
+  re-anchors that floor, without which a backwards clock jump of more than the
+  window would suppress the feed for ever — the first implementation of this was
+  a no-op and the DST test caught it. A one-hour DST fall-back no longer needs
+  the reset at all. Design: [ADR 0012](./docs/adr/0012-forward-window-not-high-water-mark.md).
+
+- **A mmol/L payload that mislabels itself wrote readings 18× too high, and
+  `sensorDuration*` was being read as age when it is time REMAINING.**
+  Four defects, all observed on a live GB 780G + Instinct account on its first
+  day (evidence: `carelink-api-research`
+  `findings-log/2026-11-27-display-message-field-semantics`).
+  - **Unit declarations are now checked against the payload's own values.**
+    A response declaring `"bgUnits":"MMOL_L"` carried `sgs[].sg` 160/148/145 with
+    `sgBelowLimit: 50` and `limits[].lowLimit: 68` — mg/dL magnitudes. Believing
+    the label multiplied 145 by 18.0182 and published 2613 mg/dL for a true
+    8.05 mmol/L; Nightscout then rendered that 2613 back as 145 mmol/L, an 18×
+    overstatement of a reading already at the top of the range.
+    `unitDeclarationIsImplausible()` treats any declared-mmol payload carrying a
+    value, limit or threshold above 40 as mg/dL wearing the wrong name, and logs
+    the limit that gave it away. `MMOL_PLAUSIBILITY_CEILING = 40`.
+    *(Corrected 2026-11-29 — this entry previously read "multiplied a true
+    8.1 mmol/L into 253", which is not an arithmetic relationship: 8.1 mmol/L is
+    146 mg/dL, and 253 was the value the error produced after division, not
+    before it. Issue #191, and the issue's own correction proposed yet another
+    wrong pair. Every figure above is derived with the code's own
+    `MMOL_L_TO_MGDL = 18.0182`, not 18.)*
+  - **Marker times come from the pump's own `dateTime`, not a slot index.**
+    Index-derived times drifted 166 s between two polls of an unchanged marker,
+    and because `treatmentId()` hashes the timestamp every poll minted a fresh
+    `_id` — one meal became a new treatment row each cycle. `resolveMarkerTime()`
+    prefers `dateTime` and drops markers dated beyond anchor+2 min.
+  - **A zero-amount bolus is no longer indistinguishable from a missing amount.**
+    `INSULIN(zero amount)` (a prime, a cancelled bolus) and `INSULIN(no amount)`
+    (the amount was not where we looked) carried the same counter string, so an
+    insulin loss could be misread as a prime. `statedZero` separates them.
+  - **`sensorDurationHours` / `sensorDurationMinutes` are time REMAINING, not
+    elapsed.** They were documented as "sensor age". Observed: 21163 minutes
+    (352.7 h) about 7.5 h after insertion, against 360 h of 15-day wear — as
+    remaining that places insertion at the right minute. Rendering it as age puts
+    an expiry alarm on a sensor fitted that morning. Also recorded: the pump omits
+    the pair entirely when it loses the sensor while `sensorState` stays
+    `NO_ERROR_MESSAGE`, so a missing value means the LINK is down.
+- **`pump.reservoir_display_override` is emitted** so the pill reads `256U · 85%`
+  instead of a bare `256U` beside an unlabelled battery percentage — two numbers
+  with nothing to say which is which. The raw `reservoir` and `reservoirPercent`
+  are unchanged for anything computing from them.
+- **`AUTO_MODE_STATUS` becomes a Note instead of being discarded.** SmartGuard
+  on/off is the context that makes a 780G trace readable; it was previously
+  filed as unhandled vocabulary.
+
 
 - **CI verified that things were BUILT, not that they WORKED — four gaps closed.**
   Each one was falsified locally (broken on purpose, observed red) before the

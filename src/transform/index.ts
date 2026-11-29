@@ -1,7 +1,9 @@
 import * as logger from '../logger.js';
 import type { CareLinkData } from '../types/carelink.js';
 import { evaluateLastAlarm, logLastAlarm } from '../last-alarm.js';
-import { mapMarkers } from './treatments.js';
+import { mapMarkers, markerTimeOrOffset, quantiseAnchor } from './treatments.js';
+import { resolveBgTargets } from './bg-targets.js';
+import { offsetTime, sensorStateCensus } from './reading-offset.js';
 
 import type { NightscoutSGVEntry, NightscoutDeviceStatus, NightscoutLastAlarmAnnotation, TransformResult } from '../types/nightscout.js';
 import { CARELINK_TREND_TO_NIGHTSCOUT_TREND } from './trend-map.js';
@@ -33,20 +35,112 @@ type DeviceStatusWithDrift = NightscoutDeviceStatus & {
   clock_drift_minutes?: number;
 };
 
-const STALE_DATA_THRESHOLD_MINUTES = 20;
+/**
+ * How old a payload's own device clock may be before `transform()` refuses it.
+ *
+ * Exported for `doctor --deep` (issue #145): the "stale but 200" failure mode is
+ * a decision made HERE, so a pre-flight that used a second, separately-invented
+ * threshold could report healthy data the pipeline would then throw away. One
+ * constant, two readers.
+ */
+export const STALE_DATA_THRESHOLD_MINUTES = 20;
 
 const MMOL_L_TO_MGDL = 18.0182;
 
 /**
- * Detects whether a CareLink payload reports glucose in mmol/L. CareLink has
- * shipped both `bgUnits` and `bgunits` casing historically; we prefer the
- * lower-case one and accept either. Returns true only for the explicit mmol
- * marker — any other/unknown unit is treated as mg/dL (do not silently
- * convert).
+ * Detects whether a CareLink payload reports glucose in mmol/L.
+ *
+ * CareLink has shipped both `bgUnits` and `bgunits` casing historically; we
+ * prefer the lower-case one and accept either. Returns true only for the
+ * explicit mmol marker — any other/unknown unit is treated as mg/dL (do not
+ * silently convert).
+ *
+ * ⚠ THE PAYLOAD CAN LIE ABOUT THIS — do not trust `bgUnits` alone.
+ *
+ * Measured 2026-11-27 against a real 780G (MMT-1885, medicalDeviceFamily NGP,
+ * Instinct sensor): the BLE `display/message` response declared
+ * `"bgUnits":"MMOL_L"` while every `sgs[].sg` in it was mg/dL. Trusting the
+ * declaration multiplied each reading by 18.0182, so Nightscout received
+ * 4559 mg/dL for a true 253 and rendered 253 mmol/L. Both ends of the chain
+ * were "working"; the number was simply nonsense.
+ *
+ * The payload carries its own proof of scale, and it is the proof we use:
+ * `sgBelowLimit` (50) and `limits[].lowLimit` (68) are in the SAME unit as
+ * `sg`. 68 mg/dL is 3.78 mmol/L — exactly the pump's configured low alert —
+ * whereas 68 mmol/L is not a blood glucose at all. A declared-mmol payload
+ * whose own low limit exceeds any survivable mmol/L value is mg/dL wearing
+ * the wrong label.
  */
 function isMmolL(data: CareLinkData): boolean {
   const u = (data.bgunits ?? data.bgUnits ?? '').toUpperCase();
-  return u === 'MMOL_L' || u === 'MMOL/L' || u === 'MMOL';
+  const declaredMmol = u === 'MMOL_L' || u === 'MMOL/L' || u === 'MMOL';
+  if (!declaredMmol) return false;
+  return !unitDeclarationIsImplausible(data);
+}
+
+/** Highest reading that could be a real mmol/L blood glucose. */
+const MMOL_PLAUSIBILITY_CEILING = 40;
+
+/**
+ * Payload shapes already reported as mislabelled, so the warning is emitted
+ * once per distinct evidence rather than once per reading or per fetch.
+ *
+ * The guard runs inside the per-reading conversion, so without this a single
+ * 288-reading payload logs 288 identical warnings — which is how a real signal
+ * becomes noise an operator learns to skip.
+ */
+const mislabelledUnitShapesReported = new Set<string>();
+
+/** Test seam: forget which mislabelled shapes have been reported. */
+export function resetMislabelledUnitWarning(): void {
+  mislabelledUnitShapesReported.clear();
+}
+
+/**
+ * True when a payload declaring mmol/L carries numbers that cannot be mmol/L.
+ *
+ * Checks the scale-bearing fields the payload supplies for itself, in order of
+ * reliability. Any ONE of them being impossible in mmol/L is enough: they all
+ * share the unit of `sg`, so they cannot disagree unless the label is wrong.
+ */
+function unitDeclarationIsImplausible(data: CareLinkData): boolean {
+  const raw = data as unknown as Record<string, unknown>;
+
+  const limits = Array.isArray(raw['limits']) ? (raw['limits'] as Record<string, unknown>[]) : [];
+  const candidates: number[] = [];
+  const push = (v: unknown): void => {
+    const n = typeof v === 'number' ? v : Number(v);
+    // 0 is how this payload spells "no limit configured" — skip it, it is not
+    // evidence either way and would otherwise look like an impossible mmol low.
+    if (Number.isFinite(n) && n > 0) candidates.push(n);
+  };
+
+  push(raw['sgBelowLimit']);
+  push(raw['belowHypoLimit']);
+  push(raw['aboveHyperLimit']);
+  for (const limit of limits) {
+    push(limit['lowLimit']);
+    push(limit['highLimit']);
+  }
+  for (const s of Array.isArray(data.sgs) ? data.sgs : []) push(s?.sg);
+
+  const max = candidates.length ? Math.max(...candidates) : undefined;
+  if (max !== undefined && max > MMOL_PLAUSIBILITY_CEILING) {
+    const lowLimit = raw['sgBelowLimit'] ?? limits[0]?.['lowLimit'] ?? '?';
+    const declared = String(raw['bgUnits'] ?? raw['bgunits']);
+    const shape = `${declared}|max=${max}|low=${String(lowLimit)}`;
+    if (!mislabelledUnitShapesReported.has(shape)) {
+      mislabelledUnitShapesReported.add(shape);
+      logger.warn(
+        `Payload declares ${declared} but carries values up to ${max}, which cannot be ` +
+          `mmol/L. Treating readings as mg/dL. (Low limit ${String(lowLimit)} is the tell.)`,
+        { component: 'transform' },
+      );
+    }
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -131,10 +225,68 @@ function normalizeSgToMgdl(sg: number, data: CareLinkData): number {
  * bucket across a DST boundary; one pass is correct except within an hour of a
  * transition, two settles it.
  */
+/**
+ * Parse a fixed-offset zone NAME into milliseconds, or undefined.
+ *
+ * MEASURED 2026-11-29 against the live v13 `display/message` payload: its
+ * `clientTimeZoneName` is **`"GMT+00:00"`**, not an IANA name. Passing that to
+ * `Intl.DateTimeFormat({timeZone})` throws `RangeError: Invalid time zone
+ * specified`, so `parseInZone` returned NaN for EVERY reading in the payload
+ * whenever the device-offset path was unavailable — and the UTC fallback then
+ * also failed (see `parseWallClockAsUtc`), giving NaN for the whole array.
+ *
+ * The legacy `connect/data` path does carry `sMedicalDeviceTime` +
+ * `currentServerTime`, so a device offset usually rescues it and the bug was
+ * invisible there. The v13 shape deliberately carries neither, which is exactly
+ * the shape `newestReadingTime()` exists for as the `created_at` fallback, and
+ * the shape doctor's newest-SGV check reads. So the zero-offset path is not an
+ * edge case on the route the bridge is being moved to.
+ *
+ * Accepted forms (the vendor's own `GMT±HH:MM` spelling, plus the common
+ * variants): `GMT+00:00`, `GMT-05:00`, `UTC+01:00`, `GMT+0100`, `+02:00`.
+ * Anything else returns undefined and the caller falls through to Intl.
+ */
+export function fixedOffsetZoneMs(zone: string): number | undefined {
+  const m = /^(?:GMT|UTC)?\s*([+-])(\d{2}):?(\d{2})$/.exec(zone.trim().toUpperCase());
+  if (!m) return undefined;
+  const sign = m[1] === '-' ? -1 : 1;
+  const hours = Number(m[2]);
+  const minutes = Number(m[3]);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || minutes > 59) return undefined;
+  return sign * (hours * 60 + minutes) * 60_000;
+}
+
+/**
+ * Bind a zoneless wall-clock string to UTC, accepting BOTH wire formats.
+ *
+ * `Date.parse("2026-11-29 21:00:00 UTC")` works; `"2026-11-29T21:00:00 UTC"` is
+ * NaN — a space-separator with a trailing " UTC" is not ISO 8601, and V8 refuses
+ * the `T` form. The v13 payload sends exactly that `T` form
+ * (`"timestamp": "2026-11-29T21:00:00"`, measured live 2026-11-29), while the
+ * legacy `connect/data` shape sends the spelled-out form. Normalising the
+ * separator before appending the suffix is what keeps one resolver serving both
+ * instead of returning NaN for the newer route.
+ */
+function parseWallClockAsUtc(rawTime: string): number {
+  const normalised = rawTime.trim().replace(/^(\d{4}-\d{2}-\d{2})T/, '$1 ');
+  const parsed = Date.parse(normalised + ' UTC');
+  if (Number.isFinite(parsed)) return parsed;
+  return Date.parse(rawTime.trim());
+}
+
+/**
+ * Bind a wall-clock string to a named zone.
+ *
+ * Fixed-offset names are handled arithmetically (see `fixedOffsetZoneMs`) before
+ * Intl is consulted, because `"GMT+00:00"` is not an IANA zone and Intl throws.
+ */
 function parseInZone(rawTime: string, zone: string): number {
   // Scafold: the reading's components, armed as UTC so the host cannot skew it.
-  const scaffold = Date.parse(rawTime.replace(/\s*$/, '') + ' UTC');
+  const scaffold = parseWallClockAsUtc(rawTime);
   if (!Number.isFinite(scaffold)) return NaN;
+
+  const fixed = fixedOffsetZoneMs(zone);
+  if (fixed !== undefined) return scaffold - fixed;
 
   const fmt = (() => {
     try {
@@ -172,6 +324,25 @@ function resolveReadingTime(
   offsetMilliseconds: number,
   data: CareLinkData,
 ): number {
+  // A string that carries its OWN zone or offset is already unambiguous and
+  // needs no pump clock and no `clientTimeZoneName`.
+  //
+  // This case was unhandled, and it crashed: every path below appends
+  // " UTC" to the string, so `2026-11-29T20:32:01.418-00:00` — the form a live
+  // 780G actually sends for `sMedicalDeviceTime` — parsed to NaN once the
+  // device offset was unavailable. The NaN then reached `timestampAsString()`,
+  // which throws by design, taking down the whole transform. Reached whenever a
+  // payload has no `sMedicalDeviceTime`/`currentServerTime` pair (v13
+  // display/message) yet still carries ISO-formatted readings.
+  //
+  // Checked BEFORE the offset path deliberately: an explicit offset in the
+  // string is a stronger statement than an inferred device clock.
+  const explicit = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(rawTime.trim());
+  if (explicit) {
+    const parsed = Date.parse(rawTime.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+
   const finiteOffset = Number.isFinite(offsetMilliseconds);
   if (finiteOffset) {
     const parsed = parsePumpTime(rawTime, '', offsetMilliseconds);
@@ -210,8 +381,7 @@ function resolveReadingTime(
       '" as UTC. If the patient is not in UTC, set CARELINK_ASSUME_TIMEZONE ' +
       "(e.g. 'Europe/London') or every reading will be offset.",
   );
-  const utc = Date.parse(rawTime.replace(/\s*$/, '') + ' UTC');
-  return Number.isFinite(utc) ? utc : NaN;
+  return parseWallClockAsUtc(rawTime);
 }
 
 /**
@@ -233,6 +403,21 @@ function newestReadingTime(data: CareLinkData): number {
     }
   }
   return newest;
+}
+
+/**
+ * Timestamp (epoch ms) of the newest SGV in a payload, or NaN when none parse.
+ *
+ * Exported for `doctor --deep` (issue #145). The age of the newest reading is
+ * the ONE number that separates "stale but 200" from "fresh": a legacy backend
+ * answering 200 with the last records it ever held looks identical to a healthy
+ * fetch in every status-code or row-count check. Reusing the transform's own
+ * resolver means doctor and the pipeline agree on the zone handling too — a
+ * second implementation would double-report the offset bugs
+ * (`resolveReadingTime` above exists because five of them shipped).
+ */
+export function newestReadingTimeMs(data: CareLinkData): number {
+  return newestReadingTime(data);
 }
 
 function parsePumpTime(
@@ -271,13 +456,46 @@ function deviceBatteryPercent(data: CareLinkData): number {
 }
 
 /**
- * Sensor age / time-to-calibration in HOURS.
+ * Is this byte a "no value" sentinel rather than a measurement?
+ *
+ * The 780G reports several uint8/uint16 counters as **all-ones when unknown**:
+ * measured 2026-11-27, `gstBatteryLevel: 255` and `timeToNextCalibHours: 65535`
+ * (0xFFFF), on a pump whose battery is simultaneously reported as 100% by
+ * `medicalDeviceBatteryLevelPercent`. Passing those through would publish a
+ * 255% battery and a 65535-hour calibration countdown — two numbers that look
+ * like data, are obviously impossible, and would make every future reading of
+ * this record suspect.
+ *
+ * 255 and 65535 are the whole of the vocabulary observed so far; the guard is
+ * a set rather than a `>= 255` test so an unobserved sentinel is not silently
+ * folded into "unknown" without someone noticing it exist.
+ */
+const UNSET_SENTINELS: ReadonlySet<number> = new Set([255, 65535, -1]);
+
+function withoutSentinel(v: number | undefined): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  return UNSET_SENTINELS.has(v) ? undefined : v;
+}
+
+/**
+ * Sensor time-REMAINING / time-to-calibration in HOURS.
+ *
+ * ⚠ NOT "sensor age". The field name carries no direction and this was recorded
+ * backwards once: `sensorDurationHours` / `sensorDurationMinutes` are the time
+ * LEFT, not the time elapsed (VERIFIED live 2026-11-27 on a 780G + Instinct —
+ * 21163 minutes read 7.5 h after insertion, against 360 h of 15-day wear, places
+ * insertion at the right minute; as elapsed it is impossible). Anything that
+ * renders this as age puts an expiry alarm on a sensor fitted that morning.
+ * The pump also OMITS the pair when it loses the sensor, while `sensorState`
+ * stays NO_ERROR_MESSAGE — so a missing value here means the LINK is down, not
+ * that there is no sensor. Detail: carelink-api-research
+ * findings-log/2026-11-27-display-message-field-semantics.
  *
  * The wire has two spellings depending on payload generation (xDrip
  * RecentData.java:112-113 legacy `*Hours`; :146-147 newer `*Minutes`, in the
  * same block as `clientTimeZoneName`). A v13 display/message payload sends the
- * minutes pair, so reading only `*Hours` yields `undefined` for sensor age on
- * exactly the device this bridge is being prepared for.
+ * minutes pair, so reading only `*Hours` yields `undefined` on exactly the
+ * device this bridge is being prepared for.
  *
  * Nightscout's `connect` block is documented in hours (and every value this
  * bridge has ever written there was hours), so minutes are converted rather
@@ -288,9 +506,10 @@ function sensorHours(
   hours: number | undefined,
   minutes: number | undefined,
 ): number | undefined {
-  if (typeof hours === 'number' && Number.isFinite(hours)) return hours;
+  if (typeof hours === 'number' && Number.isFinite(hours)) return withoutSentinel(hours);
   if (typeof minutes === 'number' && Number.isFinite(minutes)) {
-    return minutes / 60;
+    const clean = withoutSentinel(minutes);
+    return clean === undefined ? undefined : clean / 60;
   }
   return undefined;
 }
@@ -502,7 +721,7 @@ function deviceStatusEntry(
   // Compute lastAlarm annotation + side-effect log once per transform call.
   // Both branches (GUARDIAN, pump) attach the same annotation. NEVER
   // publishes to /api/v1/treatments.json — see src/last-alarm.ts.
-  const lastAlarmEval = evaluateLastAlarm(data.lastAlarm);
+  const lastAlarmEval = evaluateLastAlarm(data.lastAlarm, data);
   if (lastAlarmEval) {
     logLastAlarm(lastAlarmEval); // priority-1 codes always warn
   }
@@ -530,6 +749,20 @@ function deviceStatusEntry(
     ? data.lastMedicalDeviceDataUpdateServerTime
     : newestReadingTime(data);
 
+  // `mills` as well as `created_at`, because Nightscout's IOB plugin reads it.
+  //
+  // `lib/plugins/iob.js` (v15.0.9) fromDeviceStatus(), pump branch:
+  //
+  //     iob: iobPump.iob || iobPump.bolusiob,
+  //     mills: devicestatusEntry.mills
+  //
+  // It takes the timestamp from the TOP-LEVEL `mills`, not from
+  // `pump.iob.timestamp` — so without this field the plugin computes
+  // `time - undefined` = NaN and discards the whole IOB figure, however
+  // correct the number inside `pump.iob` is. Measured: Nightscout reported
+  // `iob_u: null` for a devicestatus row carrying `pump.iob.bolusiob: 0`.
+  const mills = deviceUpdateAt;
+
   // A stable 24-hex `_id`, because without one Nightscout appends on every poll.
   //
   // `lib/server/devicestatus.js` (v15.0.9) only skips a record whose `_id` is a
@@ -549,6 +782,7 @@ function deviceStatusEntry(
     return {
       _id: statusId,
       created_at: timestampAsString(deviceUpdateAt),
+      mills,
       device: deviceName(data),
       uploader: {
         battery: deviceBatteryPercent(data),
@@ -575,6 +809,7 @@ function deviceStatusEntry(
   return {
     _id: statusId,
     created_at: timestampAsString(deviceUpdateAt),
+    mills,
     device: deviceName(data),
     uploader: {
       battery: data.conduitBatteryLevel,
@@ -593,12 +828,40 @@ function deviceStatusEntry(
       // published separately so the value is not silently lost.
       reservoir: reservoirUnits(data),
       ...(pct !== undefined ? { reservoirPercent: pct } : {}),
-      iob: {
-        timestamp: timestampAsString(deviceUpdateAt),
-        bolusiob: data.activeInsulin?.amount != null && data.activeInsulin.amount >= 0
-          ? data.activeInsulin.amount
-          : undefined,
-      },
+      // Nightscout renders `256U` on its own, which sat next to an unlabelled
+      // battery percentage as two numbers with no way to tell which was which.
+      // Name both quantities by their units instead. Only the DISPLAY is
+      // overridden — `reservoir` and `reservoirPercent` above still carry the
+      // raw values for anything that computes from them.
+      ...(() => {
+        const units = reservoirUnits(data);
+        if (units === undefined) return {};
+        const rounded = Math.round(units);
+        return {
+          reservoir_display_override:
+            pct !== undefined
+              ? `${rounded}U · ${pct}%`
+              : `${rounded}U`,
+        };
+      })(),
+      iob: (() => {
+        const amount = data.activeInsulin?.amount;
+        // `iob` AND `bolusiob`, deliberately both.
+        //
+        // Nightscout's plugin does `iobPump.iob || iobPump.bolusiob`. With only
+        // `bolusiob: 0` that expression is `undefined || 0`, which is 0 and
+        // fine — but a genuine 0 must not be mistaken for "absent", and more
+        // importantly the MM Connect convention is `iob`, so emitting only the
+        // alias relies on the fallback working. Write the value to both keys:
+        // `0 || 0` is 0, and any consumer reading either name gets the truth.
+        const value = typeof amount === 'number' && Number.isFinite(amount) && amount >= 0
+          ? amount
+          : undefined;
+        return {
+          timestamp: timestampAsString(deviceUpdateAt),
+          ...(value !== undefined ? { iob: value, bolusiob: value } : {}),
+        };
+      })(),
       // The pump clock is what this field reports. When the payload carries no
       // device time (v13 display/message), the newest reading is the best
       // available statement about "when this device last spoke", and is
@@ -625,9 +888,143 @@ function deviceStatusEntry(
       // total, not a delivery flag — and inventing one would put a fabricated
       // state on the pump pill.
       ...(suspendStatus(data, autoMode) ?? {}),
+      /**
+       * Rows for the pump pill's info panel.
+       *
+       * Nightscout's pump plugin renders every key/value here as a labelled
+       * row when the pill is opened (`lib/plugins/pump.js`, the `extended`
+       * branch). It has no native slot for any of the 780G-specific facts
+       * below, so without this they are visible only in the raw API — which is
+       * not "in Nightscout" in any sense Jack can use.
+       *
+       * Kept to facts that CHANGE a decision, and flat strings: a nested object
+       * renders as `[object Object]`.
+       */
+      extended: (() => {
+        const rows: Record<string, string | number> = {};
+        const info = data.medicalDeviceInformation;
+
+        // The recall check, on screen. FDA Class 2 Z-2698-2026 covers 6.62
+        // paired with the Instinct sensor; 6.63 is the fix.
+        if (info?.softwareRevision) rows['Pump software'] = String(info.softwareRevision);
+        if (info?.modelNumber) rows['Pump model'] = String(info.modelNumber);
+
+        // What basal is actually programmed. The BASAL pill shows the
+        // Nightscout PROFILE's rate, which is a different number and was
+        // 2.08 against the pump's 1.2 until 2026-11-27.
+        const rate = data.basal?.basalRate;
+        if (typeof rate === 'number' && Number.isFinite(rate)) {
+          rows['Pump basal'] = `${rate} U/hr (${data.basal?.activeBasalPattern ?? 'profile'})`;
+        }
+
+        // SmartGuard. `FEATURE_OFF` until Monday, then AUTO_BASAL.
+        const shield = autoMode?.shieldState;
+        if (shield) rows['SmartGuard'] = String(shield);
+        if (autoMode?.plgmState) rows['Low suspend'] = String(autoMode.plgmState);
+
+        // Reservoir as the pump's own percent — the units figure is on the pill
+        // already; the percent is what the 780G actually reports.
+        const level = data.reservoirLevelPercent;
+        if (typeof level === 'number') rows['Reservoir level'] = `${level}%`;
+
+        // Sensor time REMAINING and calibration, in the units clinicians read.
+        //
+        // `sensorDurationHours`/`Minutes` are time LEFT, not elapsed — verified
+        // live on 2026-11-27: 21,163 min (352.7 h) reported ~7.5 h after
+        // insertion on a 15-day Instinct, i.e. 360 h wear minus 7.3 h elapsed.
+        // Labelling it "Sensor age" printed a nearly-new sensor as nearly
+        // expired on the pump pill. See sensorHours() and types/carelink.ts.
+        const sensorH = sensorHours(data.sensorDurationHours, data.sensorDurationMinutes);
+        if (sensorH !== undefined) rows['Sensor remaining'] = `${Math.round(sensorH)} h`;
+        const calibH = sensorHours(data.timeToNextCalibHours, data.timeToNextCalibrationMinutes);
+        if (calibH !== undefined) rows['Next calibration'] = `${Math.round(calibH)} h`;
+
+        if (data.conduitBatteryStatus) rows['Phone link'] = String(data.conduitBatteryStatus);
+        if (data.sensorState && data.sensorState !== 'NO_ERROR_MESSAGE') {
+          rows['Sensor state'] = String(data.sensorState);
+        }
+        if (data.systemStatusMessage && data.systemStatusMessage !== 'NO_ERROR_MESSAGE') {
+          rows['Pump message'] = String(data.systemStatusMessage);
+        }
+
+        return rows;
+      })(),
     },
+    /**
+     * Pump identity and the settings that qualify the numbers above.
+     *
+     * Everything here is on the wire and was previously discarded. Two fields
+     * are load-bearing rather than decorative:
+     *
+     *  - `softwareRevision` answers the FDA Class 2 recall check (Z-2698-2026:
+     *    6.62 + Instinct stops delivery). The pump in use reports 6.63V, so
+     *    the fix is present — a fact nothing else in Nightscout records.
+     *  - `basalRate` is the only record of what basal was running. In MANUAL
+     *    mode it IS the delivered rate; under SmartGuard the algorithm sets
+     *    delivery and this is the underlying profile, which is why it is
+     *    nested under `pump.basal` rather than presented as `pump.basal` at
+     *    top level where it would read as an enacted rate.
+     *
+     * Emitted only when the payload carries something: a CGM-only account must
+     * not gain a phantom pump block, same rule as `autoMode`.
+     */
+    ...(() => {
+      const info = data.medicalDeviceInformation;
+      const basal = data.basal;
+      const hardware: Record<string, unknown> = {};
+      if (info?.manufacturer !== undefined) hardware.manufacturer = info.manufacturer;
+      if (info?.modelNumber !== undefined) hardware.model = info.modelNumber;
+      if (info?.hardwareRevision !== undefined) hardware.hardwareRevision = info.hardwareRevision;
+      if (info?.firmwareRevision !== undefined) hardware.firmwareRevision = info.firmwareRevision;
+      if (info?.softwareRevision !== undefined) hardware.softwareRevision = info.softwareRevision;
+
+      const basalBlock: Record<string, unknown> = {};
+      if (basal?.activeBasalPattern !== undefined) basalBlock.pattern = basal.activeBasalPattern;
+      if (typeof basal?.basalRate === 'number' && Number.isFinite(basal.basalRate)) {
+        basalBlock.rate = basal.basalRate;
+        // U/hr is the pump's unit; state it so a consumer cannot read the
+        // number as a daily total.
+        basalBlock.units = 'U/hr';
+      }
+
+      const limits: Record<string, unknown> = {};
+      if (typeof data.maxAutoBasalRate === 'number') limits.maxBasalRate = data.maxAutoBasalRate;
+      if (typeof data.maxBolusAmount === 'number') limits.maxBolus = data.maxBolusAmount;
+
+      // The BG target range the pump is configured with (issue #148).
+      //
+      // Lives HERE, next to `pump.limits` (the PUMP's delivery ceilings), and
+      // not in the Nightscout `profile` collection — see `resolveBgTargets()`
+      // for the measured evidence and the reason a profile POST would be
+      // destructive. The two are named apart on purpose: `limits` is what the
+      // pump will accept, `bgTargets` is what it is aimed at.
+      const bgTargets = resolveBgTargets(data, isMmolL(data));
+
+      const block: Record<string, unknown> = {};
+      if (Object.keys(hardware).length) block.hardware = hardware;
+      if (Object.keys(basalBlock).length) block.basal = basalBlock;
+      if (Object.keys(limits).length) block.limits = limits;
+      if (bgTargets) block.bgTargets = bgTargets;
+      if (data.systemStatusMessage !== undefined) block.statusMessage = data.systemStatusMessage;
+      return Object.keys(block).length ? { carelink: block } : {};
+    })(),
     connect: {
       sensorState: data.sensorState,
+      /**
+       * Per-slot sensor-state census (issue #147).
+       *
+       * `sgs[].sensorState` is present on 288 of 288 readings on a live 780G
+       * (2026-11-29) and carries information the single top-level
+       * `sensorState` cannot: 10 of those readings were `NO_DATA_FROM_PUMP`,
+       * all of them with `sg: 0`, i.e. slots the pump had nothing for. Those
+       * slots are dropped by `sgvEntries()`, so without this census a gap in
+       * the Nightscout graph is indistinguishable from a bridge that skipped
+       * readings. Only emitted when at least one reading carries the field.
+       */
+      ...(() => {
+        const census = sensorStateCensus(data.sgs);
+        return census ? { sensorStateCounts: census } : {};
+      })(),
       calibStatus: data.calibStatus,
       sensorDurationHours: sensorHours(data.sensorDurationHours, data.sensorDurationMinutes),
       timeToNextCalibHours: sensorHours(data.timeToNextCalibHours, data.timeToNextCalibrationMinutes),
@@ -708,9 +1105,34 @@ function sgvEntries(
     // dropped, not stamped "now": a dropped reading is a visible gap in the
     // graph, whereas a reading stamped "now" silently corrupts the series
     // (Nightscout accepts it and plots a flat line at the fetch time).
-    const timestamp = rawTime
+    //
+    // FALLBACK: `relativeOffset`, measured on a live 780G 2026-11-29 to agree
+    // with the same reading's ISO `datetime` to within +1.0 s (288 of 288
+    // readings in one payload; across two polls the derivation did not move at
+    // all). That is far more useful than dropping a reading whose time string
+    // is missing or malformed — but it is a FALLBACK and not the preference,
+    // because `datetime` places a reading on the pump's exact 5-minute grid
+    // (:00 s) while `anchor + relativeOffset` carries the anchor's own
+    // sub-second residue (:01.02). Advancing that would shift the whole series
+    // by a second for no gain. Same rule, same reason as the marker path.
+    let timestamp = rawTime
       ? resolveReadingTime(rawTime, offsetMilliseconds, data)
       : NaN;
+    if (!Number.isFinite(timestamp)) {
+      const byOffset = offsetTime(
+        sgv.relativeOffset,
+        Number.isFinite(data.lastMedicalDeviceDataUpdateServerTime)
+          ? (data.lastMedicalDeviceDataUpdateServerTime as number)
+          : NaN,
+      );
+      if (byOffset !== undefined) {
+        logger.log(
+          'Reading has no parseable time; dated from relativeOffset ' +
+            String(sgv.relativeOffset) + 's before the payload anchor',
+        );
+        timestamp = byOffset;
+      }
+    }
     if (!Number.isFinite(timestamp)) {
       logger.log('Dropping SGV with unparseable time: ' + JSON.stringify(rawTime));
       continue;
@@ -782,19 +1204,79 @@ function sgvEntries(
   return sgvs;
 }
 
-export function transform(data: CareLinkData, sgvLimit?: number): TransformResult {
-  // The staleness gate needs BOTH device timestamps. v13 display/message sends
-  // neither, so the check is skipped rather than computed from `undefined`
-  // (which yields `NaN > threshold` === false and would silently pass anyway).
-  // Skipping is the honest behaviour: without a device clock there is nothing
-  // to measure staleness against, and refusing the payload outright would
-  // discard good glucose data.
+export interface TransformOptions {
+  /**
+   * The pump's low-glucose-suspend level as observed on the PREVIOUS payload.
+   *
+   * `LOW_GLUCOSE_SUSPENDED` markers are a level re-asserted on every fetch, so
+   * one payload cannot tell an onset from a continuation. Carrying it here is
+   * what turns ~74 notes into the 5 real episodes they describe (measured
+   * 2026-11-29). Null/absent means "no previous observation".
+   */
+  suspendedPreviously?: boolean | null;
+}
+
+export interface TransformResultWithSuspend extends TransformResult {
+  /**
+   * The suspend level after this payload, for the caller to feed back in next
+   * time. Null when the payload carried no LGS marker — the caller must keep
+   * its previous value rather than reading null as "not suspended".
+   */
+  suspendLevel?: boolean | null;
+}
+
+export function transform(
+  data: CareLinkData,
+  sgvLimit?: number,
+  opts?: TransformOptions,
+): TransformResultWithSuspend {
+  // The staleness gate asks ONE question: how old is this data RELATIVE TO NOW.
+  // "Now" therefore has to come from a clock that is actually current, and the
+  // candidate fields are not interchangeable.
+  //
+  // MEASURED 2026-11-29 against a live 780G, three fetches seconds apart:
+  //
+  //   currentServerTime − request end   −96, −82, −92 ms
+  //   (earlier capture)                  −81 ms
+  //
+  // So `currentServerTime` is the server's real clock, accurate to ~100 ms — it
+  // sits INSIDE the request window, which a cached value could not do across
+  // three consecutive requests. Issue #194 measured it leading by 28–205 s; the
+  // field is honest now and the guard simply did not re-run.
+  //
+  // ⚠ `lastConduitUpdateServerTime` CANNOT be used here, and using it made this
+  // gate a no-op. It is the instant the CONDUIT last uploaded — the DATA's own
+  // timestamp — and on an offline pump it is identical to
+  // `lastMedicalDeviceDataUpdateServerTime`, so the difference below is ~0 and a
+  // payload two hours old passed a 20-minute refusal. Verified by construction:
+  // a payload with both conduit fields two hours old and an accurate
+  // `currentServerTime` was accepted, not refused.
+  //
+  // That is the exact failure mode the watchdog exists to catch ("stale but
+  // 200"), so the permissive direction was the wrong one to get wrong.
+  //
+  // `currentServerTime` is the only field that answers "what time is it", and it
+  // is measured accurate to ~100 ms (above). If it is ABSENT the age cannot be
+  // measured at all, and this gate must then skip rather than assume:
+  //
+  //  - falling back to `lastConduitUpdateServerTime` compared the payload to
+  //    ITSELF (the no-op above);
+  //  - falling back to `Date.now()` makes every historical fixture and every
+  //    replay read as "decades stale", which is a false positive on the exact
+  //    check an operator relies on to mean something.
+  //
+  // Skipping is the honest state: "not measurable" is reported as such, never as
+  // fresh and never as stale.
+  const serverNow =
+    typeof data.currentServerTime === 'number' && Number.isFinite(data.currentServerTime)
+      ? data.currentServerTime
+      : undefined;
   if (
-    typeof data.currentServerTime === 'number' &&
+    typeof serverNow === 'number' &&
     typeof data.lastMedicalDeviceDataUpdateServerTime === 'number'
   ) {
     const recency =
-      (data.currentServerTime - data.lastMedicalDeviceDataUpdateServerTime) / (60 * 1000);
+      (serverNow - data.lastMedicalDeviceDataUpdateServerTime) / (60 * 1000);
 
     if (recency > STALE_DATA_THRESHOLD_MINUTES) {
       // WARN, not log. At the default CARELINK_QUIET=true, logger.log emits
@@ -831,7 +1313,65 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
   const markerAnchor = Number.isFinite(data.lastMedicalDeviceDataUpdateServerTime)
     ? (data.lastMedicalDeviceDataUpdateServerTime as number)
     : newestReadingTime(data);
-  const markers = mapMarkers(data.markers, markerAnchor);
+
+  // Date markers from the pump's own `dateTime` string, NOT from the slot index.
+  //
+  // The slot index is measured against a different clock than the anchor
+  // (`lastMedicalDeviceDataUpdateServerTime`), so the derived time slides between
+  // fetches — measured 166 s of drift on an unchanged meal marker across two
+  // polls 2 h 40 m apart, and the quantised value flipped between :15, :20 and
+  // :25 on the hour. `treatmentId()` hashes that time, so each poll minted a new
+  // `_id` and Nightscout appended a duplicate. Measured consequence: **three**
+  // rows for the 34 g meal and **three** for the 12 g, so COB read 15.1 g on a
+  // dashboard where the pump reported 46 g of carbs absorbed hours earlier.
+  //
+  // `dateTime` did not move at all across the same polls, and it is the pump's
+  // own statement of when the event happened.
+  //
+  // The fallback still has to be deterministic, so it uses the QUANTISED anchor
+  // — the same value `emit()` passes as `alignedAnchor`, and the same one
+  // `quantiseAnchor` exists to pin. Passing the raw anchor here re-introduced
+  // the sub-slot jitter that function was written to remove, which the
+  // idempotence test caught immediately.
+  const alignedMarkerAnchor = quantiseAnchor(markerAnchor);
+
+  const resolveMarkerTime = (marker: { dateTime?: string; index?: number }):
+    number | null => {
+    if (typeof marker.dateTime === 'string' && marker.dateTime.trim() !== '') {
+      // A marker `dateTime` is a FULL ISO string carrying its own offset
+      // (`2026-11-27T12:23:03.000-00:00`), so it needs no pump clock to
+      // resolve. `parsePumpTime` subtracts `offsetMilliseconds`, and that value
+      // is NaN whenever the payload has no `sMedicalDeviceTime` — which made
+      // the whole branch fall through to the unstable slot path exactly when
+      // the payload was least complete. Use the string directly when there is
+      // no offset to apply.
+      const parsed = Number.isFinite(offsetMilliseconds)
+        ? parsePumpTime(marker.dateTime, '', offsetMilliseconds)
+        : Date.parse(marker.dateTime);
+      if (Number.isFinite(parsed)) {
+        // Allow a couple of minutes of pump/server skew before calling it
+        // future-dated; a genuinely future marker is the defect corrected for
+        // elsewhere and must not be emitted.
+        if (parsed <= markerAnchor + 2 * 60_000) return parsed;
+        logger.warn(
+          'Dropping future-dated marker: ' + marker.dateTime + ' is after the payload anchor',
+        );
+        return null;
+      }
+    }
+    return markerTimeOrOffset(marker, alignedMarkerAnchor);
+  };
+
+  const markers = mapMarkers(data.markers, markerAnchor, resolveMarkerTime, {
+    // The GUARDED answer, not the payload's declaration: `isMmolL()` applies
+    // the plausibility check, because a live 780G payload declared MMOL_L while
+    // every `sgs[].sg` in it was mg/dL. Passing the declaration alone would
+    // repeat that 18× error on the marker path (#201).
+    mmolL: isMmolL(data),
+    // Level, not edge: seeded from the previous payload so a still-suspended
+    // pump does not write a note per poll (#204).
+    suspendedPreviously: opts?.suspendedPreviously ?? null,
+  });
   if (markers.undatable > 0) {
     // Loud, because the alternative reading is "this fetch had no meals" when
     // in fact it had some that could not be placed in time.
@@ -852,5 +1392,9 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
     devicestatus: [deviceStatusEntry(data, offset, offsetMilliseconds)],
     entries: sgvEntries(data, offset, offsetMilliseconds).slice(-limit),
     treatments: markers.treatments,
+    // Carried out so main.ts can feed it back on the next poll. Passed through
+    // even when null, because the caller's rule is "null means I learned
+    // nothing", not "null means not suspended".
+    suspendLevel: markers.suspendLevel,
   };
 }
