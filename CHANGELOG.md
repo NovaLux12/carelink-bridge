@@ -190,10 +190,18 @@ record, not reconstructed.
   - **Unit declarations are now checked against the payload's own values.**
     A response declaring `"bgUnits":"MMOL_L"` carried `sgs[].sg` 160/148/145 with
     `sgBelowLimit: 50` and `limits[].lowLimit: 68` — mg/dL magnitudes. Believing
-    the label multiplied a true 8.1 mmol/L into 253. `unitDeclarationIsImplausible()`
-    treats any declared-mmol payload carrying a value, limit or threshold above 40
-    as mg/dL wearing the wrong name, and logs the limit that gave it away.
-    `MMOL_PLAUSIBILITY_CEILING = 40`.
+    the label multiplied 145 by 18.0182 and published 2613 mg/dL for a true
+    8.05 mmol/L; Nightscout then rendered that 2613 back as 145 mmol/L, an 18×
+    overstatement of a reading already at the top of the range.
+    `unitDeclarationIsImplausible()` treats any declared-mmol payload carrying a
+    value, limit or threshold above 40 as mg/dL wearing the wrong name, and logs
+    the limit that gave it away. `MMOL_PLAUSIBILITY_CEILING = 40`.
+    *(Corrected 2026-11-29 — this entry previously read "multiplied a true
+    8.1 mmol/L into 253", which is not an arithmetic relationship: 8.1 mmol/L is
+    146 mg/dL, and 253 was the value the error produced after division, not
+    before it. Issue #191, and the issue's own correction proposed yet another
+    wrong pair. Every figure above is derived with the code's own
+    `MMOL_L_TO_MGDL = 18.0182`, not 18.)*
   - **Marker times come from the pump's own `dateTime`, not a slot index.**
     Index-derived times drifted 166 s between two polls of an unchanged marker,
     and because `treatmentId()` hashes the timestamp every poll minted a fresh
