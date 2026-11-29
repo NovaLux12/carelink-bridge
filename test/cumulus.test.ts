@@ -5,6 +5,8 @@ import {
   unwrapDisplayMessage,
   fetchDisplayMessage,
   CumulusHttpError,
+  CumulusUpgradeRequiredError,
+  cumulusBodyRole,
 } from '../src/carelink/cumulus.js';
 import type { DiscoverResponse, CareLinkData } from '../src/types/carelink.js';
 
@@ -250,5 +252,154 @@ describe('deterministic sgs ordering', () => {
     const first = unwrapDisplayMessage(flatPayload({ sgs }), 200).sgs.map((s) => s.sg);
     const second = unwrapDisplayMessage(flatPayload({ sgs }), 200).sgs.map((s) => s.sg);
     expect(second).toEqual(first);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 206 is a NAMED error (issue #145).
+//
+// Before this, `206 {"message":"Upgrade application"}` was thrown as the generic
+// "rejected the request", so the one listed failure whose cause sits in this
+// repo's own config (CARELINK_APP_VERSION below the server's 3.7 floor) could
+// not be grepped apart from a transient vendor rejection. Doctor's deep data row
+// relies on this class existing, which is why it is pinned here.
+// ---------------------------------------------------------------------------
+describe('CumulusUpgradeRequiredError', () => {
+  it('throws the NAMED error on 206 Upgrade application', () => {
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.6.9');
+      throw new Error('expected a throw');
+    } catch (e) {
+      expect(e).toBeInstanceOf(CumulusUpgradeRequiredError);
+      expect(e).toBeInstanceOf(CumulusHttpError); // callers catching the parent still catch it
+      expect((e as Error).name).toBe('CumulusUpgradeRequiredError');
+    }
+  });
+
+  it('names the appVersion that was sent, so a vendor-side floor move is distinguishable', () => {
+    // A sent value already >= 3.7 means the vendor raised the floor; a value
+    // below it means this box's .env is stale. The message has to carry the
+    // value to tell those apart.
+    expect(() => unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.6.9'))
+      .toThrow(/appVersion="3\.6\.9"/);
+  });
+
+  it('tells the operator how to fix it', () => {
+    expect(() => unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.6.9'))
+      .toThrow(/CARELINK_APP_VERSION/);
+  });
+
+  it('leaves a non-upgrade rejection as the generic CumulusHttpError', () => {
+    try {
+      unwrapDisplayMessage({ message: 'Patient not found' }, 400);
+      throw new Error('expected a throw');
+    } catch (e) {
+      expect(e).toBeInstanceOf(CumulusHttpError);
+      expect(e).not.toBeInstanceOf(CumulusUpgradeRequiredError);
+    }
+  });
+
+  it('still explains 204 as the empty-response case', () => {
+    try {
+      unwrapDisplayMessage(undefined, 204);
+      throw new Error('expected a throw');
+    } catch (e) {
+      expect(e).not.toBeInstanceOf(CumulusUpgradeRequiredError);
+      expect((e as Error).message).toMatch(/204/);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Two live measurements from 2026-11-29 that made the v13 route unreachable in
+// production while the bridge looked healthy on its v6 fallback.
+//
+// journald, one warning per fetch, for days:
+//   display/message failed, falling back to the legacy data path:
+//     display/message: /users/me returned no username
+//   GET data (BLE) https://clcloud.minimed.eu/connect/carepartner/v6/display/message
+//
+// 1. `GET /patient/users/me` on a real 780G account returns NO `username` key.
+//    fetchDisplayMessage threw on that and display/message was never called.
+// 2. Passing the `/users/me` role straight through (`PATIENT_OUS`) is refused
+//    with HTTP 400. The route wants the family token (`PATIENT`).
+// ---------------------------------------------------------------------------
+describe('v13 identity body (measured live 2026-11-29)', () => {
+  const post = () => vi.fn().mockResolvedValue({ status: 200, data: flatPayload() });
+  const http = (p: ReturnType<typeof vi.fn>) => ({ post: p }) as unknown as AxiosInstance;
+
+  it('falls back to the configured username when /users/me carries none', async () => {
+    const p = post();
+    await fetchDisplayMessage({
+      http: http(p),
+      baseUrlCumulus: 'https://x/v13',
+      // The real shape: no `username` key at all.
+      getUser: async () => ({ id: '52352821', role: 'PATIENT_OUS', country: 'GB' }) as never,
+      fallbackUsername: 'me@example.com',
+    });
+    expect(p.mock.calls[0][1]).toMatchObject({ username: 'me@example.com', role: 'PATIENT' });
+  });
+
+  it('maps PATIENT_OUS to PATIENT, the token the route accepts', async () => {
+    const p = post();
+    await fetchDisplayMessage({
+      http: http(p),
+      baseUrlCumulus: 'https://x/v13',
+      getUser: async () => ({ role: 'PATIENT_OUS' }) as never,
+      fallbackUsername: 'u',
+    });
+    // PATIENT_OUS -> HTTP 400 {"message":"Bad Request"}; PATIENT -> 200 + data.
+    expect(p.mock.calls[0][1].role).toBe('PATIENT');
+  });
+
+  it('leaves a care-partner role unchanged, because no account was measured', async () => {
+    const p = post();
+    await fetchDisplayMessage({
+      http: http(p),
+      baseUrlCumulus: 'https://x/v13',
+      getUser: async () => ({ role: 'CARE_PARTNER_OUS' }) as never,
+      fallbackUsername: 'carer@example.com',
+      getLinkedPatients: async () => [{ username: 'p' }],
+    });
+    expect(p.mock.calls[0][1]).toMatchObject({ role: 'CARE_PARTNER_OUS', username: 'carer@example.com' });
+  });
+
+  it('still prefers a username that /users/me DOES report', async () => {
+    const p = post();
+    await fetchDisplayMessage({
+      http: http(p),
+      baseUrlCumulus: 'https://x/v13',
+      getUser: async () => ({ username: 'server-name', role: 'PATIENT' }) as never,
+      fallbackUsername: 'configured@example.com',
+    });
+    expect(p.mock.calls[0][1].username).toBe('server-name');
+  });
+
+  it('refuses when neither source has a username', async () => {
+    const p = vi.fn();
+    await expect(fetchDisplayMessage({
+      http: http(p),
+      baseUrlCumulus: 'https://x/v13',
+      getUser: async () => ({ role: 'PATIENT' }) as never,
+    })).rejects.toThrow(/no username/);
+    expect(p).not.toHaveBeenCalled();
+  });
+});
+
+describe('cumulusBodyRole()', () => {
+  it('maps the PATIENT family onto the accepted token', () => {
+    expect(cumulusBodyRole('PATIENT')).toBe('PATIENT');
+    expect(cumulusBodyRole('patient')).toBe('PATIENT');
+    expect(cumulusBodyRole('PATIENT_OUS')).toBe('PATIENT');
+    expect(cumulusBodyRole('PATIENT_US')).toBe('PATIENT');
+  });
+
+  it('passes care-partner roles through untouched', () => {
+    expect(cumulusBodyRole('CARE_PARTNER_OUS')).toBe('CARE_PARTNER_OUS');
+  });
+
+  it('returns undefined for a missing role so callers can refuse', () => {
+    expect(cumulusBodyRole(undefined)).toBeUndefined();
+    expect(cumulusBodyRole('')).toBeUndefined();
   });
 });

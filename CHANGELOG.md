@@ -12,7 +12,80 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Added
+
+- **`doctor --deep`: an authenticated pre-flight that can diagnose the five
+  failures the project lists** (issue #145). The default run still needs no
+  account, no token and no network beyond discovery; `--deep` is opt-in and adds
+  four rows after the unauthenticated ones:
+  - `CareLink token (deep)` — a missing/unrecoverable token is a `✗`. MFA is
+    explicitly reported as *not attemptable* (a pre-flight that posted
+    credentials would risk tripping CAPTCHA), never claimed as a pass.
+  - `CareLink account (/users/me)` — the account's **role**, and whether the
+    account's own country (token claim + `/users/me`) is served by the region
+    `MMCONNECT_SERVER` selects. This is the per-account question the
+    unauthenticated region row cannot answer.
+  - `CareLink data (display/message)` — a real data call. Names `204` (wrong
+    role/patientId), `206 Upgrade application` (app version below the floor), a
+    401/403 (region/track), and reports **which endpoint generation answered**
+    from the URL actually called.
+  - `CareLink newest SGV` — the reading's age, compared against the same
+    `STALE_DATA_THRESHOLD_MINUTES` constant `transform()` refuses on. The only
+    check that can see **stale but 200**.
+- **`--deep --write-test`** writes ONE throwaway Nightscout `devicestatus` row,
+  reads it back, deletes it by `_id` filter and verifies it is gone. Off unless
+  asked; never touches a treatment or entry. Nightscout semantics were measured,
+  not assumed (see the `_id` note under Fixed).
+
+### Changed
+
+- **A missing or undecodable `logindata.json` is now a `✗`, not a `!`** — and
+  therefore exits non-zero. `deploy/README.md` advertised doctor as a pre-start
+  gate, but the check most likely to be wrong (no token at all) reported a
+  warning and exited 0, so the gate passed on a box that could not
+  authenticate. An expired-but-refreshable access token stays a `!`: that is the
+  normal between-fetches state and failing it would make doctor red on a working
+  install. `deploy/README.md` and `USER-GUIDE.md` are updated.
+- `206 {"message":"Upgrade application"}` now raises the named
+  `CumulusUpgradeRequiredError` (a `CumulusHttpError` subclass, so existing
+  handlers still catch it) instead of the generic "rejected the request". It
+  names the `appVersion` that was sent, which is what distinguishes a stale
+  `CARELINK_APP_VERSION` from the vendor raising its floor.
+
 ### Fixed
+
+- **The v13 `display/message` route was unreachable on a live account.** Two
+  independent faults, both measured 2026-11-29 against a real 780G account, both
+  silent — the bridge looked healthy because it fell back to the v6 BLE endpoint
+  on every fetch:
+  - `GET /patient/users/me` returns **no `username` field** (keys: accountId,
+    accountSuspended, country, cpRegistrationStatus, firstName, id, language,
+    lastName, loginDateUTC, mfaEnabled, mfaRequired, needToReconsent, role).
+    `fetchDisplayMessage` threw `returned no username` and never called the
+    route. journald showed one warning per fetch, e.g.
+    `display/message failed, falling back to the legacy data path` →
+    `GET data (BLE) …/carepartner/v6/display/message`. It now falls back to the
+    configured `CARELINK_USERNAME`, which the route accepts.
+  - The `/users/me` role `PATIENT_OUS` is **refused with HTTP 400** by
+    `display/message`. Measured by varying only the body's `role`: `PATIENT` and
+    `patient` → 200 with 288 readings; `PATIENT_OUS` / `patient_ous` → 400
+    `{"message":"Bad Request"}`. `cumulusBodyRole()` maps the PATIENT family to
+    `PATIENT`; care-partner roles pass through unchanged because no care-partner
+    account was available to measure.
+- **The v13 payload's timestamps and zone name were both unresolvable.** The
+  zero-device-offset path (which the v13 shape always takes — it carries no
+  `sMedicalDeviceTime`/`currentServerTime`) returned `NaN` for every reading:
+  - `clientTimeZoneName` is **`"GMT+00:00"`**, a fixed offset, not an IANA name;
+    `Intl.DateTimeFormat` throws on it. `fixedOffsetZoneMs()` now handles the
+    fixed-offset spellings arithmetically before Intl is consulted.
+  - readings arrive as `"2026-11-29T21:00:00"`, and appending `" UTC"` to that is
+    rejected by `Date.parse`. The separator is normalised first, so both the ISO
+    and the legacy spelled-out form resolve.
+- `CareLink reachable` / region / track rows probe the URL built by
+  `buildDiscoveryUrl()`, so moving `DISCOVERY_APP_VERSION` moves doctor with
+  login rather than leaving it on a hardcoded `android/3.6` (the rest of #145).
+
+### Fixed (existing entries below)
 
 - **`clock_drift_minutes` was reporting upload latency as pump clock error.**
   Two faults compounded, neither visible as an error:
