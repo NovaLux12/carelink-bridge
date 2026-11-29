@@ -79,7 +79,10 @@ src/
 │
 ├── transform/               # CareLinkData → Nightscout entries + devicestatus + treatments
 │   ├── index.ts             # Main transform: SGVs, devicestatus, mmol/L detection, trend mapping, marker hand-off
-│   ├── treatments.ts        # markers[] → Nightscout treatments (Meal Bolus / Correction / BG Check)
+│   ├── treatments.ts        # markers[] → Nightscout treatments (Meal Bolus / Combo / Correction / BG Check)
+│   ├── markers.ts           # Marker normalisation: the v13 wrapper vs the legacy flat shape
+│   ├── reading-offset.ts    # relativeOffset → marker time; per-slot sensorState census
+│   ├── bg-targets.ts        # limits[] → devicestatus.carelink.bgTargets
 │   ├── pump-offset.ts       # Quarter-hour pump-clock offset guess
 │   └── trend-map.ts         # CareLink trend string → Nightscout trend number
 │
@@ -104,7 +107,9 @@ src/
    / `fetchBleDeviceData` / `fetchConnectData` are the data-fetch
    branches (four, counting the legacy `connect/data` fallback).
 3. `src/transform/index.ts` — the **data model transformation**.
-   `transform(data, sgvLimit)` is the main export; the module also
+   `transform(data, sgvLimit?, opts?)` is the main export — `opts` carries
+   `suspendedPreviously`, and the result adds `suspendLevel` so `main.ts` can
+   persist the low-glucose-suspend level across restarts; the module also
    exports `describeAutoMode(therapy)` and the `AutoModeSnapshot`
    interface it returns, plus `deviceStatusId()` (the deterministic
    devicestatus `_id`) and `suspendStatus()` (`pump.status.suspended`).
@@ -144,7 +149,7 @@ sequenceDiagram
       Client->>CL: retry request
     end
     Client-->>Main: CareLinkData
-    Main->>Trans: transform(data, sgvLimit)
+    Main->>Trans: transform(data, sgvLimit, opts)
     Trans-->>Main: { entries, devicestatus, treatments }
     Main->>Main: filter out already-uploaded (recency filter)
     Main->>NS: POST /api/v1/entries.json
@@ -182,7 +187,8 @@ at most one duplicate upload, not duplicate entries in Nightscout.
 must return a **stable** value for the same real-world item across
 polls. A timestamp recomputed from a drifting anchor would give one
 reading a new identity every poll and re-send it. That is already
-mandatory for markers (dated from `dateTime`, never slot arithmetic) for
+mandatory for markers (dated from `dateTime`, then `relativeOffset`, then
+slot arithmetic as a last resort) for
 the same reason, and the filter now shares it.
 
 ### The CareLink fetch branches
@@ -769,7 +775,24 @@ The full mapping is in `src/transform/index.ts`. Notable details:
 If the most recent SGV in the CareLink payload is older than that,
 the data is not uploaded — Nightscout would otherwise show a flat
 "last reading 45 minutes ago" trace that isn't useful for looping
-decisions. The threshold is a constant, not a config var, because
+decisions.
+
+**Age is measured as `currentServerTime − lastMedicalDeviceDataUpdateServerTime`.**
+That distinction is load-bearing and was wrong once: `currentServerTime` is the
+only field that answers "what time is it now", and it is honest to roughly
+100 ms (measured against three consecutive fetches on a live 780G, 2026-11-29).
+`lastConduitUpdateServerTime` cannot be used for it — that is the moment the
+conduit last uploaded, i.e. the DATA's own timestamp, so on an offline pump the
+difference is ~0 and every payload looks maximally fresh. Measured before the
+fix: a payload two hours old was accepted against a 20-minute threshold.
+
+**When `currentServerTime` is absent the check is SKIPPED**, and `stale` is left
+`undefined` rather than `false`. Both available substitutes are worse than
+admitting the age is unknown: the conduit pair is the no-op above, and the local
+clock makes every historical fixture and replayed capture read as decades stale.
+"Not measurable" is reported as such, never as fresh and never as stale.
+
+The threshold is a constant, not a config var, because
 changing it is a behaviour change that should go through code
 review.
 
@@ -873,12 +896,14 @@ Two non-obvious loaders in `src/config.ts`:
 
 ## Test architecture
 
-The suite is **49 files** in `test/`, one per source module plus the
+The suite is **55 files** in `test/`, one per source module plus the
 cross-module files (`client-circuit.test.ts`, `stale-data.test.ts`,
 `integration.test.ts`) that pin behaviour which only exists in the
 wiring. The test runner is `vitest run` (CI's `ci` job runs the matrix on
 Node 22 and 24 — Node 20 was dropped on 2026-11-13; see
-[ADR 0007](./adr/0007-node-20-plus-only.md)).
+[ADR 0007](./adr/0007-node-20-plus-only.md)). A separate `macos` job builds the
+artefact and runs `scripts/verify-dist.mjs` plus `test/atomic-write.test.ts` on
+a non-Linux host, because the atomic-write bugs were platform-specific.
 
 | Test file | What it covers |
 |-----------|----------------|
@@ -902,7 +927,7 @@ Node 22 and 24 — Node 20 was dropped on 2026-11-13; see
 | `doctor.test.ts` | `npm run doctor`: config, discovery pin, region cross-check, cumulus track, Nightscout reachability/secret, and `--deep`'s authenticated rows — token, `/users/me` role + account country, real `display/message` (names 204/206 and the answered generation), newest-SGV age, and the throwaway Nightscout write/read/delete cycle |
 | `dst-drift.test.ts` | DST behaviour of the pump-clock offset: a ±60 min shift rounds exactly, never to :30 |
 | `endpoint-candidates.test.ts` | Carepartner data endpoint version list |
-| `filter.test.ts` | Recency filter (only-newest-kept) |
+| `filter.test.ts` | Recency filter (forwards a whole window, not a high-water mark — ADR 0012) |
 | `force-refresh.test.ts` | `authenticate()` return value + successive-401 regression |
 | `integration.test.ts` | 429 + `Retry-After`, 404 fail-fast wiring |
 | `last-alarm.test.ts` | Severity mapping, "never silent drop", and the scoped absence guard on alarms reaching treatments |
@@ -973,7 +998,8 @@ from the vendor's own client parser, so they are covered by
 `treatments.test.ts`, `auto-mode-diagnostics.test.ts` and
 `payload-census.test.ts` against *modelled* payloads, not captured ones.
 Still genuinely uncovered and tracked in [ROADMAP.md](../ROADMAP.md):
-the `limits[]` BG-target schedule and multi-patient fan-out. The NGP-tier alarm
+multi-patient fan-out. (The `limits[]` BG-target schedule shipped in v0.5.0 as
+`devicestatus.carelink.bgTargets`, covered by `test/bg-targets.test.ts`.) The NGP-tier alarm
 **display strings** were listed here as *"blocked on a token, not a pump"* —
 **corrected 2026-11-13: they were never token-gated.** They are one
 unauthenticated `GET` of `{base.uri}/ocl/{version}/i18n/ui/app/en.json`

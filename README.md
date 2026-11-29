@@ -16,7 +16,7 @@ uploading what it gets.
 |---|---|---|
 | `entries` | `sgs[]`, `lastSG` | The CGM trace |
 | `devicestatus` | reservoir, battery, IOB, `lastAlarm`, `therapyAlgorithmState` | Pump state, **SmartGuard auto-mode**, last alarm |
-| `treatments` | `markers[]` | **Meals, boluses, fingersticks** |
+| `treatments` | `markers[]` | **Meals, boluses, glucose checks** (`Combo Bolus` for extended doses; pump clock changes and low-glucose-suspend onsets as `Note`) |
 
 That third row is the one that matters if you have a pump: CareLink
 records every meal, bolus and fingerstick in `markers[]`, and a bridge

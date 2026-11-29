@@ -52,7 +52,7 @@ Dockerfile, because a health status that nothing acts on is a lie in the UI.
 If the bridge stops, the app shows as stopped and that is the whole of the
 signal. **Nightscout going stale is the real symptom** — watch that, not this
 page. The reasoning is in
-[ADR 0010](https://github.com/NovaLux12/carelink-bridge/blob/main/docs/adr/0010-home-assistant-add-on-is-packaging-only.md).
+[ADR 0011](https://github.com/NovaLux12/carelink-bridge/blob/main/docs/adr/0011-home-assistant-add-on-is-packaging-only.md).
 
 ---
 
@@ -83,11 +83,11 @@ no entrypoint, runs as `USER node`, pins its token to `/app/logindata.json`, and
 cannot write a root-owned `/data` (measured: `EACCES`). So pointing `image:` at
 it would produce an app that starts and then fails on both counts.
 
-The Dockerfile here is `FROM ghcr.io/novalux12/carelink-bridge:0.4.2` plus an
+The Dockerfile here is `FROM ghcr.io/novalux12/carelink-bridge:0.5.2` plus an
 entrypoint script. No bridge code is rebuilt; the version pin is the `FROM` line.
 The follow-up that removes this wrinkle is a separately-published app image at
 its own path, tagged with the same semver — see
-[ADR 0010](https://github.com/NovaLux12/carelink-bridge/blob/main/docs/adr/0010-home-assistant-add-on-is-packaging-only.md).
+[ADR 0011](https://github.com/NovaLux12/carelink-bridge/blob/main/docs/adr/0011-home-assistant-add-on-is-packaging-only.md).
 
 ---
 
@@ -155,7 +155,7 @@ volume mount, then copy the file out. **Do not mount a host directory over
 ```bash
 # On a laptop or any Docker host, once:
 docker run -it --name carelink-login \
-  ghcr.io/novalux12/carelink-bridge:0.4.2 \
+  ghcr.io/novalux12/carelink-bridge:0.5.2 \
   node dist/login.js
 
 # It prints a URL. Open it in a browser, log in, copy the redirect URL with the
@@ -278,7 +278,7 @@ Being precise about this matters more than the feature list.
 
 - Both YAML files parse. `config.yaml` defaults satisfy their own schema, and
   the only keys without defaults are the four required credentials.
-- `ghcr.io/novalux12/carelink-bridge:0.4.2` exists as a **multi-arch** manifest
+- `ghcr.io/novalux12/carelink-bridge:0.5.2` exists as a **multi-arch** manifest
   with exactly two platforms: `linux/amd64`, `linux/arm64`. There is **no
   armv7**, which is why `arch` here lists only `aarch64` and `amd64`.
 - The published image runs as `USER node` (uid 1000), `WORKDIR /app`,
