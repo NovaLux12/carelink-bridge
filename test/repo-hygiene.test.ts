@@ -74,33 +74,45 @@ describe('repo hygiene', () => {
 
   it('does not track a symlink that points outside the repository', () => {
     if (!files) return;
-    // A tracked symlink to an absolute path is the exact shape that shipped.
-    // Relative links inside the repo are fine; absolute ones leak a machine's
-    // layout and break on every other host.
-    const bad: string[] = [];
-    for (const f of files) {
-      let target: string;
+    // ONE `ls-tree -r`, not one git call per file. The first version spawned two
+    // processes per tracked file (~200 of them) and timed out at 5 s on the
+    // macOS runner while passing on Linux — a test whose cost scales with the
+    // repository is a test that will eventually fail for the wrong reason.
+    let listing: string;
+    try {
+      listing = execFileSync('git', ['ls-tree', '-r', 'HEAD'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch {
+      return; // no HEAD, or no git — nothing to interrogate
+    }
+
+    const entries = listing.split('\n').filter((l) => l.startsWith('120000'));
+    const offenders: string[] = [];
+    for (const line of entries) {
+      // Format: `<mode> blob <sha>\t<path>`
+      const tab = line.indexOf('\t');
+      if (tab < 0) continue;
+      const filePath = line.slice(tab + 1);
+      const sha = line.slice(0, tab).split(/\s+/)[2];
+      let target = '';
       try {
-        target = execFileSync('git', ['cat-file', '-p', `HEAD:${f}`], {
+        target = execFileSync('git', ['cat-file', 'blob', sha], {
           cwd: ROOT,
           encoding: 'utf8',
-        });
+        }).trim();
       } catch {
         continue;
       }
-      // `git ls-tree` is the reliable way to see the mode; a blob that happens
-      // to look like a path is not a symlink.
-      const entry = execFileSync('git', ['ls-tree', 'HEAD', '--', f], {
-        cwd: ROOT,
-        encoding: 'utf8',
-      });
-      if (entry.startsWith('120000')) {
-        const t = target.trim();
-        if (path.isAbsolute(t)) bad.push(`${f} -> ${t}`);
-      }
+      // Absolute links leak a machine's layout and break on every other host.
+      // Relative links inside the repo are fine.
+      if (path.isAbsolute(target)) offenders.push(`${filePath} -> ${target}`);
     }
-    expect(bad, `absolute tracked symlinks: ${bad.join(', ')}`).toEqual([]);
-  });
+
+    expect(offenders, `absolute tracked symlinks: ${offenders.join(', ')}`).toEqual([]);
+  }, 30_000);
 
   it('keeps .env and its backups ignored, so git add -A cannot stage one', () => {
     // The ignore rule is what makes the previous test a guard rather than a
