@@ -44,11 +44,48 @@ import type { CareLinkMarker } from '../types/carelink.js';
  * `'BG READING'` (with a space) is a third spelling documented in
  * `findings-log/medtronic-carelink-2026-07-21/03-data-model-and-gaps.md` §P1.1
  * for paradigm-era payloads, and is the spelling the 2015 sample actually
- * carries. All three mean one thing — a fingerstick — so they share a branch.
+ * carries. All three mean one thing — a glucose value entered as a BG — so
+ * they share a branch.
+ *
+ * ⚠ CALIBRATION IS NOT A MEMBER, and it used to be (issue #205).
+ *
+ * A calibration is a sensor adjustment, not a capillary measurement, and on a
+ * factory-calibrated sensor it is not a measurement at all. Merging it into
+ * this set made the distinction unrepresentable: the handler below is
+ * undifferentiated, so the split has to happen at the type level.
+ *
+ * Measured 2026-11-29 on a live 780G + Instinct, one payload, 25 markers:
+ * **every glucose marker in the array was a `CALIBRATION`** — 7 of them, and
+ * zero `BG_READING`/`BG`/`BG READING`. That also retires #200's premise: the
+ * Bolus Wizard flow that Jack described ("I go to bolus wiz and select BG and
+ * it pulls it from cgm") produces a CALIBRATION marker carrying
+ * `calibrationSuccess: true`, not a `BG_READING`. So the population that #200
+ * was written for is, on this device, the calibration population — which is
+ * why the two issues are one fix.
  */
 const MEAL_TYPES = new Set(['MEAL']);
 const INSULIN_TYPES = new Set(['INSULIN']);
-const BG_TYPES = new Set(['BG_READING', 'BG', 'BG READING', 'CALIBRATION']);
+const BG_TYPES = new Set(['BG_READING', 'BG', 'BG READING']);
+/**
+ * A calibration: a glucose value associated with adjusting the sensor.
+ *
+ * Emitted as a `BG Check` so it still renders on the glucose track — the value
+ * is real and comes from the pump — but with **no `glucoseType`**, because the
+ * bridge has no evidence which method produced it. See the emit site.
+ */
+const CALIBRATION_TYPES = new Set(['CALIBRATION']);
+
+/**
+ * Highest value that could be a real blood glucose in mmol/L.
+ *
+ * 40 mmol/L ≈ 720 mg/dL: survivable but extreme, and well below anything an
+ * mg/dL value would look like after a mistaken conversion. Used to decide
+ * whether a marker value is in the unit the payload declared.
+ */
+const MMOL_CEILING = 40;
+
+/** mg/dL → mmol/L divisor, the exact same constant the SGV path uses. */
+const MMOL_L_TO_MGDL = 18.0182;
 
 /** CareLink's slot width: 287 slots of 5 minutes ≈ 24 h. */
 export const MARKER_SLOT_MS = 300_000;
@@ -170,7 +207,7 @@ export function treatmentId(
    * Nightscout's `_id` dedup silently discards the second. That is the same
    * lost-insulin defect as the Map overwrite, arriving by a different route.
    */
-  occurrence = 0,
+  occurrence = 0
 ): string {
   const digest = createHash('sha1')
     .update(`${createdMs}|${eventType}|${carbs ?? ''}|${insulin ?? ''}|${occurrence}`)
@@ -303,6 +340,78 @@ export interface MarkerMappingResult {
 }
 
 /**
+ * Everything about the enclosing payload that a marker needs but does not
+ * carry.
+ *
+ * WHY A CONTEXT OBJECT. A BG marker's `value` has no unit field of its own
+ * (measured 2026-11-29: a CALIBRATION marker's key set is
+ * `calibrationSuccess, dateTime, index, kind, relativeOffset, type, value,
+ * version`). The only unit statement is the payload's, so the unit can only be
+ * resolved by something that can see the payload. Before this existed the
+ * marker path hardcoded `units: 'mg/dL'` and applied no conversion, which on a
+ * mmol/L account is an 18× understatement of a value people dose from (#201).
+ */
+export interface MarkerContext {
+  /**
+   * True when the payload reports glucose in mmol/L, as decided by
+   * `isMmolL()` — which is not the same as "the payload declares mmol/L": the
+   * declaration is known to lie (measured 2026-11-27, `bgUnits: "MMOL_L"` with
+   * mg/dL readings throughout), so the caller passes the *guarded* answer.
+   */
+  mmolL?: boolean;
+}
+
+/**
+ * Reject a marker value that cannot be a glucose reading.
+ *
+ * `num()` deliberately lets `0` through because a delivered 0 U is a real
+ * statement (a prime, a cancelled bolus). A glucose of 0 is not a statement
+ * anyone made — it is the vendor's "no reading at this slot" sentinel, which
+ * the SGV path already skips explicitly (`if (sgv.sg === 0) continue`). The
+ * two paths disagreeing about what 0 means is issue #206: publishing
+ * `glucose: 0` writes a severe, fabricated hypo into a record people dose
+ * from, and can drive low-glucose logic downstream.
+ *
+ * Counted separately from "no value" so the sentinel's presence stays visible:
+ * folding it into `no value` would hide the one piece of evidence that would
+ * tell an operator whether the marker path uses the same convention as `sgs[]`.
+ */
+function glucoseValue(m: CareLinkMarker): { value?: number; problem?: string } {
+  const raw = m.value ?? m.amount;
+  const n = num(raw);
+  if (n === undefined) return { problem: amountProblem(raw) ?? 'no value' };
+  if (n === 0) return { problem: 'zero value' };
+  return { value: n };
+}
+
+/**
+ * Express a marker glucose in mg/dL, the unit Nightscout stores.
+ *
+ * Nightscout's treatment schema declares `units` as "mg/dl or mmol/l" and
+ * *recommends* filling it in, but its API, its IOB/COB plugin and the
+ * glucose-track rendering all treat `glucose` as the account's own display
+ * unit; publishing a converted value with a truthful `units: 'mg/dL'` is what
+ * this bridge's SGV path already does, and what #201 asks for.
+ *
+ * The marker carries no unit of its own, so on a plausibly-mmol/L payload the
+ * value's OWN magnitude decides, exactly as `unitDeclarationIsImplausible()`
+ * does for `sgs[]`: no blood glucose exceeds 40 mmol/L, so a value above that
+ * is mg/dL wearing the payload's label. This is a heuristic, and it is stated
+ * as one — but both directions of the alternative are worse. Trusting the
+ * declaration blindly is the 18×-understatement bug (#201); ignoring it
+ * entirely is the 18×-overstatement bug that shipped on 2026-11-27 and put
+ * 4559 mg/dL into Nightscout.
+ */
+export function markerGlucoseToMgdl(
+  value: number,
+  ctx: MarkerContext | undefined,
+): { glucose: number; converted: boolean } {
+  if (!ctx?.mmolL) return { glucose: round(value), converted: false };
+  if (value > MMOL_CEILING) return { glucose: round(value), converted: false };
+  return { glucose: Math.round(value * MMOL_L_TO_MGDL), converted: true };
+}
+
+/**
  * Map a CareLink marker array to Nightscout treatments.
  *
  * PAIRING. A meal and its bolus arrive as two markers sharing one `index`.
@@ -329,6 +438,13 @@ export function mapMarkers(
    */
   resolveTime: (marker: CareLinkMarker) => number | null =
     (marker) => markerTimeOrOffset(marker, anchorMs),
+  /**
+   * Payload-level facts a marker cannot state about itself — currently just
+   * the glucose unit. Optional so existing callers and tests keep working, but
+   * the production caller passes it: without it a mmol/L account gets mg/dL
+   * assumed, which is #201.
+   */
+  ctx?: MarkerContext,
 ): MarkerMappingResult {
   const out: MarkerMappingResult = {
     treatments: [],
@@ -364,7 +480,9 @@ export function mapMarkers(
   const meals: CareLinkMarker[] = [];
   const others: CareLinkMarker[] = [];
 
-  const MAPPER_TYPES = new Set([...MEAL_TYPES, ...INSULIN_TYPES, ...BG_TYPES]);
+  const MAPPER_TYPES = new Set([
+    ...MEAL_TYPES, ...INSULIN_TYPES, ...BG_TYPES, ...CALIBRATION_TYPES,
+  ]);
 
   for (const raw of markers) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -543,10 +661,15 @@ export function mapMarkers(
 
   for (const m of others) {
     const t = String(m.type);
-    if (BG_TYPES.has(t)) {
-      const glucose = num(m.value) ?? num(m.amount);
+    const isCalibration = CALIBRATION_TYPES.has(t);
+    if (BG_TYPES.has(t) || isCalibration) {
+      const { value: glucose, problem } = glucoseValue(m);
       if (glucose === undefined) {
-        countUnmapped(`${t}(${amountProblem(m.value ?? m.amount) ?? 'no value'})`);
+        // `zero value` is counted under its own key on purpose: it is the
+        // vendor's no-reading sentinel, and its presence is the evidence an
+        // operator needs to decide whether the marker path shares `sgs[]`'s
+        // convention (issue #206).
+        countUnmapped(`${t}(${problem ?? 'no value'})`);
         continue;
       }
       // Attach the glucose to the treatment emit() RETURNED — never to
@@ -554,16 +677,37 @@ export function mapMarkers(
       // event whenever this marker could not be dated.
       const treatment = emit(m, 'BG Check');
       if (treatment) {
-        treatment.glucose = round(glucose);
-        treatment.glucoseType = 'Finger';
-        // `units` because Loop requires it. `BGCheckNightscoutTreatment
+        const { glucose: mgdl, converted } = markerGlucoseToMgdl(glucose, ctx);
+        treatment.glucose = mgdl;
+        // `units` because Loop requires it: `BGCheckNightscoutTreatment
         // .fromServer` reads `entry["units"] as String` and is failable, so
-        // without this Loop discards every fingerstick as well as every carb
-        // event. The value is what the bridge actually published: `glucose` has
-        // already been normalised to mg/dL by `round(glucose)` off the raw
-        // marker, which for a BG marker is always mg/dL in CareLink's own
-        // vocabulary — a mmol/L account is converted on the SGV path, not here.
+        // without this Loop discards every glucose event. The value is what was
+        // actually published — mg/dL, converted above when the payload said
+        // mmol/L — so this is now a statement about the value rather than a
+        // hardcoded claim about the wire (#201).
         treatment.units = 'mg/dL';
+        if (converted) treatment.note = `${glucose} mmol/L`;
+
+        // `glucoseType` is a claim about PROVENANCE, and the bridge only has
+        // evidence for one of the two cases.
+        //
+        // A calibration is a sensor adjustment. Nothing on the wire says
+        // whether the number came from a meter, and on a factory-calibrated
+        // sensor (`calFreeSensor: true` on the live payload, measured
+        // 2026-11-29) there is no fingerstick in the workflow at all. Loop's
+        // parser makes the field REQUIRED, so leaving it off costs Loop the
+        // row — but asserting "Finger" costs every consumer the truth, and
+        // makes any fingerstick-vs-CGM agreement analysis circular. Omission is
+        // the honest direction: Nightscout's own schema lists it as optional
+        // and its glucose column renders a bare value without it (issues #200,
+        // #205).
+        if (BG_TYPES.has(t)) {
+          treatment.glucoseType = 'Finger';
+        } else {
+          treatment.notes = `carelink-marker calibration${
+            m.calibrationSuccess === true ? ' accepted' : ''
+          }`;
+        }
       }
       continue;
     }

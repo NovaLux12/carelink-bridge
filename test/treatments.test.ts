@@ -117,21 +117,120 @@ describe('mapMarkers', () => {
     expect(res.treatments[0].insulin).toBeUndefined();
   });
 
-  it('maps BG readings and calibration to a BG Check with fingerstick glucose', () => {
+  it('maps a BG reading to a BG Check labelled Finger', () => {
     const res = mapMarkers(
       [
         { index: 277, type: 'BG_READING', value: 118 },
         { index: 276, type: 'BG', value: 132 },
-        { index: 275, type: 'CALIBRATION', value: 120 },
       ],
       ANCHOR,
     );
-    expect(res.treatments).toHaveLength(3);
+    expect(res.treatments).toHaveLength(2);
     for (const t of res.treatments) {
       expect(t.eventType).toBe('BG Check');
       expect(t.glucoseType).toBe('Finger');
+      expect(t.units).toBe('mg/dL');
     }
-    expect(res.treatments.map((t) => t.glucose)).toEqual([118, 132, 120]);
+    expect(res.treatments.map((t) => t.glucose)).toEqual([118, 132]);
+  });
+
+  it('does NOT label a CALIBRATION as a fingerstick (#205)', () => {
+    // A calibration is a sensor adjustment, not a capillary measurement. The
+    // old code put CALIBRATION in the same set as the three BG spellings, so
+    // the handler could not tell them apart and hardcoded `Finger`.
+    //
+    // Measured 2026-11-29 on a live 780G + Instinct: every glucose marker in
+    // the payload was a CALIBRATION (7 of 7, zero BG_READING), each carrying
+    // `calibrationSuccess: true`, on a factory-calibrated sensor
+    // (`calFreeSensor: true`). So this is the population the bridge actually
+    // sees, not a hypothetical.
+    const res = mapMarkers(
+      [{ index: 275, type: 'CALIBRATION', value: 120, calibrationSuccess: true }],
+      ANCHOR,
+    );
+    expect(res.treatments).toHaveLength(1);
+    const t = res.treatments[0];
+    // The value is real, so it still renders — but it makes no claim about
+    // provenance.
+    expect(t.eventType).toBe('BG Check');
+    expect(t.glucose).toBe(120);
+    expect(t.units).toBe('mg/dL');
+    expect(t.glucoseType).toBeUndefined();
+    expect(String(t.notes)).toContain('calibration');
+    expect(String(t.notes)).toContain('accepted');
+  });
+
+  it('says nothing about acceptance when the calibration did not succeed', () => {
+    const res = mapMarkers(
+      [{ index: 275, type: 'CALIBRATION', value: 120, calibrationSuccess: false }],
+      ANCHOR,
+    );
+    expect(String(res.treatments[0].notes)).toBe('carelink-marker calibration');
+  });
+
+  it('drops a zero-valued glucose marker instead of publishing a hypo (#206)', () => {
+    // `sg === 0` is the vendor's "no glucose at this slot" sentinel — the SGV
+    // path already skips it. The marker path passed it through, so Nightscout
+    // stored `glucose: 0`, a severe fabricated hypo in a record people dose
+    // from, which can drive low-glucose logic downstream.
+    const zero = mapMarkers(
+      [
+        { index: 280, type: 'BG_READING', value: 0 },
+        { index: 282, type: 'BG', amount: 0 },
+        { index: 283, type: 'CALIBRATION', value: 0 },
+      ],
+      ANCHOR,
+    );
+    expect(zero.treatments).toEqual([]);
+    // Its own key, not folded into "no value": the sentinel's presence is the
+    // evidence that settles whether markers share the sgs[] convention.
+    expect(zero.unmapped).toEqual({
+      'BG_READING(zero value)': 1,
+      'BG(zero value)': 1,
+      'CALIBRATION(zero value)': 1,
+    });
+  });
+
+  it('converts a mmol/L marker glucose to mg/dL rather than writing the raw number (#201)', () => {
+    // 7.2 mmol/L published verbatim as `glucose: 7.2 units: mg/dL` is an 18×
+    // understatement — a value someone can dose from, reading as a
+    // catastrophic low.
+    const res = mapMarkers(
+      [{ index: 280, type: 'CALIBRATION', value: 7.2 }],
+      ANCHOR,
+      undefined,
+      { mmolL: true },
+    );
+    expect(res.treatments[0].glucose).toBe(Math.round(7.2 * 18.0182)); // 130
+    expect(res.treatments[0].units).toBe('mg/dL');
+    // The wire value is preserved in prose so the conversion is auditable.
+    expect(String(res.treatments[0].note)).toContain('7.2 mmol/L');
+  });
+
+  it('does not convert a marker value that cannot be mmol/L, even when the payload says so', () => {
+    // The declaration is known to lie: measured 2026-11-27, `bgUnits: MMOL_L`
+    // with mg/dL readings throughout. 253 × 18.0182 = 4559 mg/dL, which
+    // Nightscout then rendered as 253 mmol/L. The value's own magnitude is the
+    // guard.
+    const res = mapMarkers(
+      [{ index: 280, type: 'CALIBRATION', value: 253 }],
+      ANCHOR,
+      undefined,
+      { mmolL: true },
+    );
+    expect(res.treatments[0].glucose).toBe(253);
+    expect(res.treatments[0].note).toBeUndefined();
+  });
+
+  it('leaves an mg/dL payload untouched', () => {
+    const res = mapMarkers(
+      [{ index: 280, type: 'BG_READING', value: 118 }],
+      ANCHOR,
+      undefined,
+      { mmolL: false },
+    );
+    expect(res.treatments[0].glucose).toBe(118);
+    expect(res.treatments[0].note).toBeUndefined();
   });
 
   it('counts the declared-but-unhandled SmartGuard markers instead of inventing a shape', () => {

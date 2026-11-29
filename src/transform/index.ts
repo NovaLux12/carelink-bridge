@@ -1160,7 +1160,13 @@ export function transform(data: CareLinkData, sgvLimit?: number): TransformResul
     return markerTimeOrOffset(marker, alignedMarkerAnchor);
   };
 
-  const markers = mapMarkers(data.markers, markerAnchor, resolveMarkerTime);
+  const markers = mapMarkers(data.markers, markerAnchor, resolveMarkerTime, {
+    // The GUARDED answer, not the payload's declaration: `isMmolL()` applies
+    // the plausibility check, because a live 780G payload declared MMOL_L while
+    // every `sgs[].sg` in it was mg/dL. Passing the declaration alone would
+    // repeat that 18× error on the marker path (#201).
+    mmolL: isMmolL(data),
+  });
   if (markers.undatable > 0) {
     // Loud, because the alternative reading is "this fetch had no meals" when
     // in fact it had some that could not be placed in time.
