@@ -49,7 +49,7 @@ loopback-only observability server (/healthz + /metrics, src/observe-server.ts).
 src/
 ├── main.ts                  # Entry point: load config, ensure login, fetch loop (wires logger + metrics)
 ├── config.ts                # .env → typed Config (includes LOG_FORMAT)
-├── doctor.ts                # `npm run doctor` — pre-flight self-check
+├── doctor.ts                # `npm run doctor [--deep [--write-test]]` — pre-flight self-check
 ├── discovery.ts             # CareLink discovery app-version pin (ADR 0002)
 ├── login.ts                 # Three-strategy OAuth login flow
 ├── login-errors.ts          # Named error classes for Auth0 / identity-endpoint failures
@@ -157,15 +157,33 @@ sequenceDiagram
 
 `src/filter.ts` exports `makeRecencyFilter<T>(timeFn, options?)` — the
 generic parameter is inferred from the accessor you pass — which returns
-a function that takes an array of items and returns only items
-whose key (date or timestamp) is newer than the highest key
-previously seen. `options` carries `label` (for log lines),
-`now`, `maxFutureMs` (future-dated readings are forwarded once, not
-indefinitely) and `stallResetMs`. This is in-memory state — it does not persist
-across restarts. On restart, the bridge re-uploads the last 24 SGVs
-(`CARELINK_SGV_LIMIT=24` default), and Nightscout de-duplicates by
-date+sgv. So a restart costs at most one duplicate upload, not
-duplicate entries in Nightscout.
+a function that takes an array of items and returns only items that
+have not already been forwarded and are still inside a bounded window
+(`DEFAULT_FORWARD_WINDOW_MS`, 6 h). `options` carries `label` (for log
+lines), `now`, `maxFutureMs` (future-dated readings are forwarded once,
+not indefinitely), `stallResetMs` and `forwardWindowMs`. This is
+in-memory state — it does not persist across restarts.
+
+**It is a set, not a high-water mark, and that distinction is the fix.**
+CareLink fills empty ring-buffer slots retrospectively, so a reading can
+arrive *behind* one already forwarded. A mark (`t > newest`) cannot
+express "already sent" and discarded those for ever — measured at 8 of
+235 readings lost in 24 h (ADR 0012). The set admits them, and the
+window is what stops it growing without bound. Eviction and the
+forwardable test must use the **same** bound; if eviction were tighter,
+the first poll after eviction would re-post a window on every poll.
+
+The consequence for restarts is unchanged in practice: on restart the
+set is empty, so the bridge re-uploads the last `CARELINK_SGV_LIMIT`
+(24) SGVs and Nightscout de-duplicates by `date+sgv`. So a restart costs
+at most one duplicate upload, not duplicate entries in Nightscout.
+
+**The filter holds one assumption it did not hold before:** `timeFn`
+must return a **stable** value for the same real-world item across
+polls. A timestamp recomputed from a drifting anchor would give one
+reading a new identity every poll and re-send it. That is already
+mandatory for markers (dated from `dateTime`, never slot arithmetic) for
+the same reason, and the filter now shares it.
 
 ### The CareLink fetch branches
 
@@ -881,7 +899,7 @@ Node 22 and 24 — Node 20 was dropped on 2026-11-13; see
 | `data-paths.test.ts` | `siblingDataFile()` resolves one path for all four call sites in a compiled build, and keeps the data file beside the `.mjs` in the bundle (never the filesystem root) |
 | `device-family-vocabulary.test.ts` | The published 16-family vocabulary audited family by family; every entry has a stated reason, including the ones `isBleDevice()` deliberately rejects |
 | `discovery.test.ts` | Discovery URL builder + app-version pin; `certificates[]` tripwire |
-| `doctor.test.ts` | `npm run doctor` pre-flight self-check |
+| `doctor.test.ts` | `npm run doctor`: config, discovery pin, region cross-check, cumulus track, Nightscout reachability/secret, and `--deep`'s authenticated rows — token, `/users/me` role + account country, real `display/message` (names 204/206 and the answered generation), newest-SGV age, and the throwaway Nightscout write/read/delete cycle |
 | `dst-drift.test.ts` | DST behaviour of the pump-clock offset: a ±60 min shift rounds exactly, never to :30 |
 | `endpoint-candidates.test.ts` | Carepartner data endpoint version list |
 | `filter.test.ts` | Recency filter (only-newest-kept) |
@@ -901,7 +919,7 @@ Node 22 and 24 — Node 20 was dropped on 2026-11-13; see
 | `pump-offset.test.ts` | Quarter-hour offset rounding (regression for whole-hour skew) |
 | `refresh-failure.test.ts` | Permanent vs recoverable refresh failure classification |
 | `retry-policy.test.ts` | Status-aware retry: fail-fast, `Retry-After`, jittered backoff |
-| `sensor-duration-units.test.ts` | Both wire spellings for sensor age (`*Hours` legacy vs `*Minutes` v13) converted to Nightscout's hours — a 60× error would be a lie in a medical field |
+| `sensor-duration-units.test.ts` | Both wire spellings for sensor time REMAINING (`*Hours` legacy vs `*Minutes` v13) converted to Nightscout's hours — a 60× error would be a lie in a medical field |
 | `stale-data.test.ts` | Stale-data webhook: fires past the threshold, silent within it, once per stale period, recovers on the next successful fetch; graceful-shutdown SIGTERM flag + second-signal force-exit |
 | `stale-gauge-tracks-watchdog.test.ts` | `carelink_stale` moves on the watchdog path (every fetch failing) as well as the stale-payload path, via the real `decideStale()` |
 | `transform.test.ts` | SGV + devicestatus transform, mmol/L conversion, trend mapping |
