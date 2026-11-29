@@ -37,8 +37,39 @@ describe('persistent-state', () => {
       circuitOpenUntil: 0,
       lastRefreshTokenUse: null,
       nextScheduledRefresh: null,
+      // Added for #204: the low-glucose-suspend level has to survive a restart,
+      // or the first poll after one re-emits an onset note for an episode
+      // already in progress.
+      suspended: null,
     });
     expect(defaultState().version).toBe(1);
+  });
+
+  it('reads a state.json written before `suspended` existed', () => {
+    // Additive fields must not invalidate an existing file: `isValidState`
+    // returning false on an upgraded install would silently reset the circuit
+    // breaker and the last-success clock, which is the opposite of what
+    // persistent state is for.
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      lastSuccessTimestamp: 1_700_000_000_000,
+      consecutiveFailures: 2,
+      circuitOpenUntil: 1_700_000_060_000,
+      lastRefreshTokenUse: null,
+      nextScheduledRefresh: null,
+    }));
+    const loaded = loadPersistentState(file);
+    expect(loaded.consecutiveFailures).toBe(2);
+    expect(loaded.lastSuccessTimestamp).toBe(1_700_000_000_000);
+    expect(loaded.suspended).toBeUndefined();
+  });
+
+  it('round-trips the suspend level', () => {
+    const base = defaultState();
+    savePersistentState(file, { ...base, suspended: true });
+    expect(loadPersistentState(file).suspended).toBe(true);
+    savePersistentState(file, { ...base, suspended: false });
+    expect(loadPersistentState(file).suspended).toBe(false);
   });
 
   it('round-trips all four tracked fields', () => {

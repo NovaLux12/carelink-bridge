@@ -141,19 +141,48 @@ reachable with the right API secret — without fetching pump data. Especially
 worth running the first time a new pump is paired; it turns "why is no data
 showing up" into a specific, named failure.
 
-**It is not a deploy gate, and it does not prove the bridge can fetch.** Three
-limits that matter when you read a green result:
+**It is not a deploy gate in the unauthenticated mode, and it does not prove the
+bridge can fetch.** What each mode does and does not establish:
 
-- **Exit code.** Non-zero only for `✗` rows. A missing `logindata.json` is a `!`
-  warning and exits **0** — so the check most likely to be wrong before a first
-  start does not fail the command. Do not wire it into a gate that assumes a
-  zero exit means "logged in".
+- **Exit code.** Non-zero for any `✗` row. A missing or corrupt `logindata.json`
+  is now a `✗` (it used to be a `!` that exited **0**, so the check most likely
+  to be wrong before a first start did not fail the command — issue #145). So
+  `npm run doctor && systemctl --user start` is a defensible gate for
+  *configuration and credentials being present*, which is all it claims.
 - **No login attempt.** It reads and decodes the stored token; it never posts
-  credentials, so an MFA/CAPTCHA wall is invisible to it.
-- **No data call.** It probes the discovery document only. It cannot
-  distinguish `204`, `206 Upgrade application`, or a legacy backend answering
-  `200` with stale records, and it does not touch the cumulus data track that
-  the fetch actually uses.
+  credentials, so an MFA/CAPTCHA wall is invisible to it — and stays invisible
+  even under `--deep`, because attempting a credential login would risk tripping
+  CAPTCHA on the operator's own account. `--deep` says so in its output rather
+  than claiming the check passed.
+- **No data call, unless `--deep`.** The default run probes the discovery
+  document only. `--deep` adds a real `POST display/message`, so it *does*
+  distinguish `204`, `206 Upgrade application`, and a stale-but-200 payload.
+
+### `doctor --deep` — the authenticated pre-flight
+
+`--deep` is opt-in and is the only mode that requires `logindata.json`. It adds
+four rows after the unauthenticated ones:
+
+| Row | Answers |
+|-----|---------|
+| `CareLink token (deep)` | Can this installation authenticate at all? A missing or unrecoverable token is a `✗`. |
+| `CareLink account (/users/me)` | The account's **role**, and whether the account's own country (token claim + `/users/me`) is served by the region `MMCONNECT_SERVER` selects. |
+| `CareLink data (display/message)` | A real data call: names `204` (wrong role/patientId), `206 Upgrade application` (app version below the server's 3.7 floor), a 401/403 (region/track), and reports **which endpoint generation answered**. |
+| `CareLink newest SGV` | The newest reading's age, against the same 20-minute constant `transform()` refuses on — this is the only check that can see **stale but 200**. |
+
+`--deep --write-test` adds `Nightscout write test`: it writes **one** throwaway
+`devicestatus` row (`_id` minted for that run, `device: carelink-bridge-doctor`),
+reads it back, deletes it by `_id` filter, and confirms the row is gone. It never
+touches a treatment or entry, and it is off unless you pass the flag. A failed
+cleanup is reported as a `✗` naming the exact `_id` so you can remove it by hand.
+
+```bash
+npm run doctor -- --deep                # authenticated read-only pre-flight
+npm run doctor -- --deep --write-test   # ...plus one write/read/delete cycle
+```
+
+Both flags are also accepted by the bundle (`carelink-bridge doctor --deep`) and
+by `doctor:dist` in Docker.
 
 One behaviour worth knowing, because it looks like a failure and is not:
 `/api/v1/status.json` is **not public** on a default Nightscout. With

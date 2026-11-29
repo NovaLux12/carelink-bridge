@@ -289,7 +289,9 @@ Before logging in, run:
 npm run doctor
 ```
 
-Expected output on success: a list of rows marked with a `✓`,
+Before you have logged in, expect `✗ CareLink login (logindata.json)` and a
+non-zero exit: that is doctor telling you to do Step 6, not a broken install.
+Once you are logged in, expected output is a list of rows marked with a `✓`,
 ending with `All checks passed — ready to run "npm start".`
 (A `!` marks a warning, `✗` a failure.) This means:
 
@@ -297,18 +299,35 @@ ending with `All checks passed — ready to run "npm start".`
 - CareLink's servers are reachable.
 - Your Nightscout site is reachable and your `API_SECRET` is
   accepted.
+- You hold a token that can authenticate.
 
 If anything fails, the doctor will tell you exactly what.
 
 **What it does not check** (worth knowing before you trust a green result):
-it never attempts a login, so it cannot see an MFA/CAPTCHA failure; and it makes
-no data call, so it cannot distinguish a `204`, a `206 Upgrade application`, or a
-stale-but-200 response. It reads the discovery document and reports the cumulus
-track that document *declares* (`CareLink cumulus track`), but it never fetches
-from that track. A missing `logindata.json` is reported as `!` (warning),
-not `✗`, and does **not** change the exit code — so a green doctor is not proof
-the bridge can fetch. `npm run doctor` proves config, region, the declared track,
-reachability and the Nightscout secret; nothing more.
+without `--deep` it never attempts a login, so it cannot see an MFA/CAPTCHA
+failure, and it makes no data call, so it cannot distinguish a `204`, a
+`206 Upgrade application`, or a stale-but-200 response. It reads the discovery
+document and reports the cumulus track that document *declares*
+(`CareLink cumulus track`), but it never fetches from that track.
+
+**`npm run doctor -- --deep`** closes those gaps. It is opt-in (it needs
+`logindata.json`) and adds four authenticated rows: `CareLink token (deep)`,
+`CareLink account (/users/me)` (role, and whether the account's own country is
+served by the region you configured), `CareLink data (display/message)` (a real
+data call — it names 204, 206 and which endpoint generation answered), and
+`CareLink newest SGV` (the reading's age, against the same 20-minute threshold
+the bridge refuses data on — the only way to see stale-but-200 before it reaches
+your graph). Add `--write-test` to make it write, read back and delete one
+throwaway Nightscout `devicestatus` record; that is off unless you ask.
+
+MFA is the one gap `--deep` cannot close: it would need an interactive login, and
+a pre-flight that posted credentials would risk tripping CAPTCHA on your own
+account. The token row says so explicitly rather than claiming a pass.
+
+A missing `logindata.json` is now `✗` (failure) and exits non-zero. It used to be
+`!` (warning) and exit 0, which meant `npm run doctor && systemctl start` started
+a service that could not authenticate. A green run now means config, region, the
+declared track, reachability, the Nightscout secret **and** a usable token.
 
 ## Step 6: Log into CareLink
 
