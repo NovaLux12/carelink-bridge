@@ -3,6 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # Tags too, so the FULL matrix — including the macOS leg — runs against the
+    # exact commit a release points at. The macOS job is gated to tags only
+    # (see its `if:`); everything else runs everywhere it did before.
+    tags: ['v*.*.*']
   pull_request:
     branches: [main]
 
@@ -17,14 +21,11 @@ permissions:
 #
 # `cancel-in-progress` is scoped to pull requests ONLY, and that distinction is
 # load-bearing rather than tidy. On a PR a superseded run is genuinely wasted
-# work — the newer commit is the one being reviewed. On `main` it is not: the
-# macOS job routinely waits 10-12 minutes just to be ACQUIRED when runner
-# capacity is tight (measured 2026-11-30: two pushes 8 minutes apart each
-# cancelled the other's macOS leg, which had not started), so a blanket
-# cancel-in-progress means the one job that exercises platform-specific
-# syscalls is the one most likely to be killed. And because `macos` is not a
-# required check (branch protection lists ci(22), ci(24) and cross-links), that
-# loss is invisible: the PR goes green and the coverage silently did not run.
+# work — the newer commit is the one being reviewed. On `main` (and on a tag, the
+# one ref where the macOS leg now actually runs) it is not: killing an in-flight
+# run can lose the only execution of the platform-specific syscalls that release
+# will ever get. Measured 2026-11-30, before this scoping: two pushes to main 8
+# minutes apart each cancelled the other's macOS leg, which had not started.
 #
 # RED IF: a push to main cancels an in-flight main run. That is the regression
 # this scoping exists to prevent — the symptom is a `cancelled` macOS job, not
@@ -108,7 +109,37 @@ jobs:
   # point is to exercise platform-specific syscalls, and Node version is
   # orthogonal to that. The suite has explicit win32 guards, so it runs clean
   # here without pretending to cover Windows.
+  #
+  # ── WHY TAG PUSHES ONLY (issue #229) ──────────────────────────────────────
+  #
+  # This job costs the most and is the one that cannot be scheduled. GitHub's
+  # macOS arm64 runners are capacity-constrained: measured 2026-11-30, three
+  # separate attempts across ~54 minutes each executed ZERO steps, ending with
+  # "The job was not acquired by Runner of type hosted even after multiple
+  # attempts". Not a timeout, not a failure — no runner was ever assigned.
+  #
+  # Running it on every PR push therefore bought an hour of red per push and
+  # delivered no coverage. Worse, the red was indistinguishable from a real
+  # failure, and because `macos` is not a required check the PR went green
+  # anyway — so the only effect was noise that trained people to ignore it.
+  #
+  # Tag pushes give what actually matters: the platform-specific syscalls are
+  # exercised against the exact commit a release points at, once, when a runner
+  # exists. Between releases, Linux coverage (ci/22, ci/24, image) runs on every
+  # PR as before.
+  #
+  # TRADE, stated rather than hidden: a macOS-only regression can now merge and
+  # sit on `main` until the next tag. That is acceptable because the class of bug
+  # this catches — hardcoded POSIX constants — is not introduced by routine
+  # changes, and the `atomic-write` tests it runs are stable. If such a
+  # regression does reach a tag, the release is where it surfaces, which is the
+  # correct place to pay for it.
+  #
+  # RED IF: `if:` is dropped (job returns to every push and resumes eating an
+  # hour per PR), or the tag gate is widened to `github.event_name !=
+  # 'pull_request'` (which silently re-includes main pushes).
   macos:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -151,6 +182,11 @@ jobs:
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # `ci.yml` now also triggers on tag pushes so the macOS leg can run there,
+    # and `docker.yml` ALREADY builds and publishes the image on a tag. Without
+    # this guard the tag would build the image twice — once to verify, once to
+    # publish — which is pure waste and two result sources for one artefact.
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v7
       - name: Build the image
@@ -164,6 +200,13 @@ jobs:
     # Every vendor claim in this repo cites NovaLux12/carelink-api-research.
     # Those links float on `main`, so a rename on that side would silently
     # 404 them. This makes the breakage loud at PR time.
+    #
+    # Skipped on tag pushes: a link check is about drift on the OTHER repo, and
+    # making a release contingent on GitHub being reachable and rate-limit-calm
+    # at that second adds a flake to the one run that cannot be retried cheaply
+    # (#197 was exactly a 429 read as a broken link). PR and main runs still
+    # cover it.
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
