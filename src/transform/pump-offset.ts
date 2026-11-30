@@ -55,8 +55,21 @@ export interface PumpClockReading {
    * zone. Do not read drift 0 as "the offset is right".
    */
   driftMinutes: number;
-  /** Which clock pair produced this reading: `conduit` or `device`. */
+  /**
+   * Which clock pair produced this reading: `conduit` or `device`.
+   *
+   * Recorded so the log line can print the fields that ACTUALLY produced the
+   * offset. It used to print `data.sMedicalDeviceTime` unconditionally, which on
+   * the v13 route is undefined while the label correctly read `conduit` — so the
+   * diagnostic said "conduit pair ... pump time: undefined", naming a field from
+   * the pair it did not use. Validation day reads that line to decide whether
+   * the offset is trustworthy; it must name real inputs.
+   */
   label: string;
+  /** The device-side timestamp that produced this reading, as it arrived. */
+  deviceTime: string | number | undefined;
+  /** The server-side timestamp that produced this reading, as it arrived. */
+  serverTime: number | undefined;
 }
 
 /**
@@ -150,7 +163,7 @@ export function pumpClockReading(data: CareLinkData): PumpClockReading | undefin
     // that asserted drift is exactly 0 on a clean pump.
     const driftMinutes = Math.round(((rawMs - offsetMs) / 60_000) * 10) / 10 + 0;
 
-    return { rawMs, offsetMs, driftMinutes, label };
+    return { rawMs, offsetMs, driftMinutes, label, deviceTime, serverTime };
   }
 
   return undefined;
@@ -207,8 +220,8 @@ export function guessPumpOffset(data: CareLinkData): string {
   logger.log(
     'Guessed pump timezone ' + offset +
     ' (' + reading.label + ' pair; drift ' + reading.driftMinutes.toFixed(1) + ' min' +
-    '; pump time: "' + data.sMedicalDeviceTime +
-    '"; server time: ' + new Date(data.currentServerTime ?? 0) + ')'
+    '; pump time: "' + String(reading.deviceTime) +
+    '"; server time: ' + new Date(reading.serverTime ?? 0) + ')'
   );
   return offset;
 }

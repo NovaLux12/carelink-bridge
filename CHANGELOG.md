@@ -14,6 +14,48 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.5] — 2026-11-30
+
+### Fixed
+
+- **The pump-clock diagnostic named the wrong fields, and hid the one that
+  mattered** (#12). `guessPumpOffset()` printed `data.sMedicalDeviceTime` and
+  `data.currentServerTime` unconditionally, while the label beside them
+  correctly read `conduit`. On the v13 `display/message` route
+  `sMedicalDeviceTime` is **absent**, so the line read:
+
+  ```
+  Guessed pump timezone +0000 (conduit pair; drift 0.0 min; pump time: "undefined"; …)
+  ```
+
+  — claiming the conduit pair while printing a field from the pair it did not
+  use. `PumpClockReading` now carries the `deviceTime`/`serverTime` that
+  actually produced the offset, so the log cannot contradict itself. This is
+  the line validation day reads to decide whether the offset is trustworthy.
+
+- **`clientTimeZoneName` was invisible in the payload census.** It never
+  appeared in the logged field list, on exactly the route that depends on it
+  entirely — v13 carries no device clock pair, so every reading's date goes
+  through the zone path. The census now reports a `timeBasis` block:
+  the zone name verbatim, whether it is a constant offset, whether the device
+  clock pair arrived, and whether `CARELINK_ASSUME_TIMEZONE` is configured.
+
+  The `fixedOffset` flag is the load-bearing part. Measured live 2026-11-29,
+  this account's payload sends **`"GMT+00:00"`** — a constant offset, not an
+  IANA zone. It does not follow DST, so the correct date today is an accident of
+  GMT. The census now says so out loud rather than leaving it to be discovered
+  as an hour-shifted graph after a clock change.
+
+### Added
+
+- `test/diagnostic-fidelity.test.ts` — 10 tests. Mutation-checked: blanking the
+  recorded timestamps fails 3 tests, and dropping `timeBasis` from the logged
+  signature fails the log-line test. Both observed red, then restored.
+
+### Changed
+
+- Suite count 942 -> 952 passing (3 skipped).
+
 ## [0.5.4] — 2026-11-30
 
 ### Fixed
