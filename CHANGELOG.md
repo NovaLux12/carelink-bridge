@@ -14,6 +14,56 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.7] — 2026-11-30
+
+### Fixed
+
+- **A constant payload offset could override a configured IANA zone, dating
+  readings an hour wrong through British Summer Time.** The live v13
+  `display/message` payload sends `clientTimeZoneName: "GMT+00:00"` — a
+  **constant**, not a zone. A constant cannot follow DST: it is right in winter,
+  an hour wrong in summer, and it parses **without error**, so the failure is
+  silent.
+
+  Measured with `transform()` under three host timezones, with the conduit clock
+  pair absent so the zone path decides: `GMT+00:00` dated a BST reading an hour
+  late, while `Europe/London` was correct.
+
+  `resolveReadingTime()` now lets a configured `CARELINK_ASSUME_TIMEZONE` win
+  **only** when the payload's zone is a constant. A payload **IANA** zone still
+  wins over the config, because that is real information about the patient's
+  zone and config must not override it. Precedence is unchanged in every other
+  case — constant with no config, and no zone at all, both behave exactly as
+  before.
+
+  This is not "trust config over data": a constant offset is not a zone name at
+  all, so there is nothing to trust. It is a strictly weaker statement than an
+  IANA name, from either source.
+
+### Corrected
+
+- **The DST warning was overstated, and is now measured rather than assumed.**
+  With the conduit clock pair present — which the live payload always has —
+  `parsePumpTime()` binds the zoneless string using the host zone and subtracts
+  a *measured* offset. In BST the host is +1 and the offset is +1, so they
+  cancel, and the zone name never decides. Verified correct under `TZ=UTC`,
+  `Europe/London` and `America/New_York`. The constant only mattered on the
+  no-pair path, which is the path this release fixes.
+
+  The `timeBasis.fixedOffset` flag now carries a note saying it is **not** a
+  problem on its own: read it together with `hasDeviceClockPair`.
+
+### Added
+
+- `test/timezone-precedence.test.ts` — 5 tests pinning both directions, including
+  the negative case (no config = an hour out) so the reason for the rule is
+  recorded rather than assumed. Mutation-checked: disabling the new branch
+  fails the configured-zone test.
+
+### Changed
+
+- Suite count 952 -> 957 passing (3 skipped).
+
 ## [0.5.6] — 2026-11-30
 
 ### Changed
