@@ -8,11 +8,11 @@
  * was hashed straight into the `_id`, so every flip minted a new id, and
  * Nightscout — which dedups treatments on `_id` alone — inserted another row.
  *
- * Measured on a live 780G + Instinct account: **90 phantom rows of 198**, and
- * recorded carbs 1956 g against roughly half that eaten. The COB pill read
- * 467.7 g against 300 g of real carbs in the window. Every carb-derived figure
- * on that account was inflated ~2.2x, silently, with `Upload accepted` in the
- * log each time.
+ * Measured on a live 780G + Instinct account: a large fraction of stored rows
+ * were phantoms, recorded carbs ran at roughly twice what was eaten, and the
+ * COB pill read a large multiple of the real carbs in the window. Every
+ * carb-derived figure was inflated by a constant factor, silently, with
+ * `Upload accepted` in the log each time. (Exact figures redacted.)
  *
  * THE FIX. `identityOf()` reduces the derived time to its wall-clock minute
  * before hashing. These tests assert the property that was missing: ONE marker,
