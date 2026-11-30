@@ -124,6 +124,17 @@ export const NULL_NAME_ALARM_CODES = [
 export const ALARM_CODE_TABLE_SIZE = 73;
 export const ALARM_NAME_KEYS = 19;
 
+/**
+ * A constant-offset timezone name, e.g. `GMT+00:00`, `UTC-05:00`, `GMT+0100`.
+ *
+ * The vendor's v13 payloads send this form rather than an IANA name, and the
+ * distinction is not cosmetic: a constant offset does not follow DST. Same
+ * grammar `fixedOffsetZoneMs()` accepts in the transform — kept as a separate
+ * literal because this module must not import the transform's internals just
+ * to describe one string.
+ */
+const FIXED_OFFSET_ZONE = /^(?:GMT|UTC)?\s*[+-]\d{2}:?\d{2}$/i;
+
 export interface PayloadCensus {
   /** Pump-data fields present in this payload, sorted. */
   present: string[];
@@ -137,6 +148,27 @@ export interface PayloadCensus {
   markers?: { count: number; types: Record<string, number>; unknownTypes: string[] };
   /** Which SGV/trend/unit tokens arrived, so a transform mismatch is visible. */
   readings?: { sgvCount: number; hasTrend: boolean; bgUnits?: string };
+  /**
+   * How readings are being dated, and whether that basis follows DST.
+   *
+   * Emitted when the payload carries a zone name or a device clock pair — i.e.
+   * whenever there is a real time basis to report. Absent means neither
+   * arrived, which is itself worth seeing.
+   */
+  timeBasis?: {
+    /** `clientTimeZoneName` verbatim, e.g. `"GMT+00:00"` or `"Europe/London"`. */
+    clientTimeZoneName?: string;
+    /**
+     * True when the zone name is a CONSTANT offset (`GMT+00:00`) rather than an
+     * IANA zone. A constant offset does not follow DST — readings will be an
+     * hour out after a transition if the pump keeps sending the same value.
+     */
+    fixedOffset: boolean;
+    /** Whether the legacy `sMedicalDeviceTime`/`currentServerTime` pair arrived. */
+    hasDeviceClockPair: boolean;
+    /** Whether `CARELINK_ASSUME_TIMEZONE` is set — the fallback that rescues a bad zone. */
+    assumeTimezoneConfigured: boolean;
+  };
 }
 
 function present(obj: Record<string, unknown>, key: string): boolean {
@@ -211,6 +243,31 @@ export function payloadCensus(data: CareLinkData | undefined): PayloadCensus {
     };
   }
 
+  // The timezone basis for every reading's date, and the one fact that decides
+  // whether a zoneless timestamp means what the code thinks it means.
+  //
+  // WHY IT MATTERS ENOUGH TO CENSUS. v13 `display/message` carries no
+  // `sMedicalDeviceTime`/`currentServerTime` pair, so `guessPumpOffset()` returns
+  // '' and every reading is dated through `resolveReadingTime()`'s zone path:
+  // `clientTimeZoneName` first, then `CARELINK_ASSUME_TIMEZONE`. Measured live
+  // 2026-11-29, that field is `"GMT+00:00"` — a FIXED offset, not an IANA zone,
+  // which is why `fixedOffsetZoneMs()` exists.
+  //
+  // That has a consequence an operator has to be able to see: a fixed-offset
+  // zone does not follow DST. Account for that here rather than discover it as an
+  // hour-shifted graph in March. `fixedOffset: true` means the payload named a
+  // constant offset, so a GMT value will still say GMT in British Summer Time.
+  const zoneName = raw['clientTimeZoneName'];
+  const hasAssumedZone = present(process.env as unknown as Record<string, unknown>, 'CARELINK_ASSUME_TIMEZONE');
+  if (present(raw, 'clientTimeZoneName') || present(raw, 'sMedicalDeviceTime')) {
+    out.timeBasis = {
+      clientTimeZoneName: typeof zoneName === 'string' ? zoneName : undefined,
+      fixedOffset: typeof zoneName === 'string' ? FIXED_OFFSET_ZONE.test(zoneName) : false,
+      hasDeviceClockPair: present(raw, 'sMedicalDeviceTime') && present(raw, 'currentServerTime'),
+      assumeTimezoneConfigured: hasAssumedZone,
+    };
+  }
+
   out.present.sort();
   out.absent.sort();
   return out;
@@ -247,6 +304,7 @@ export function logPayloadCensus(
     unknownMarkerTypes: census.markers?.unknownTypes,
     bgUnits: census.readings?.bgUnits,
     hasTrend: census.readings?.hasTrend,
+    timeBasis: census.timeBasis,
   };
   const signature = `${endpoint}|${JSON.stringify(shape)}`;
   if (signature === lastCensusSignature) return;
