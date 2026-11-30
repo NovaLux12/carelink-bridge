@@ -14,6 +14,38 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.6] — 2026-11-30
+
+### Changed
+
+- **The macOS CI leg runs on tag pushes only** (#229). GitHub's macOS arm64
+  runners could not be acquired: measured on the v0.5.5 commit, three attempts
+  across ~54 minutes each executed **zero steps**, ending "The job was not
+  acquired by Runner of type hosted even after multiple attempts". Not a timeout
+  and not a failure — no runner was ever assigned. Running it on every push
+  bought an hour of red and delivered no coverage, and because `macos` is not a
+  required check the PR went green anyway, so the only effect was noise.
+
+  It is now gated on `startsWith(github.ref, 'refs/tags/v')`, which puts the
+  platform-specific syscalls on the exact commit a release points at. Linux
+  coverage (`ci (22)`, `ci (24)`, `image`) is unchanged on every PR.
+
+  Knock-on effects, handled rather than discovered later: `ci.yml` now triggers
+  on tags so the leg can run there at all; `image` is skipped on tags because
+  `docker.yml` already publishes and smoke-tests the pulled image; `cross-links`
+  is skipped on tags because it measures drift on a different repo and would add
+  a flake to the one run that cannot be retried cheaply.
+
+  **Trade, stated:** a macOS-only regression can now merge and sit on `main`
+  until the next tag. Accepted because the class of bug this catches — hardcoded
+  POSIX constants — is not introduced by routine changes, and it now surfaces at
+  the release rather than never.
+
+### Note
+
+No code change. This release exists to verify the new gate: the run it produces
+should contain `ci` and `macos` only.
+
 ## [0.5.5] — 2026-11-30
 
 ### Fixed
