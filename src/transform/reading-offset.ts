@@ -87,3 +87,85 @@ export function sensorStateCensus(sgs: CareLinkSG[] | undefined): Record<string,
   }
   return seen > 0 ? counts : undefined;
 }
+
+/** A resolved sensor state plus where it came from, and any conflict found. */
+export interface SensorStateProvenance {
+  /** What to publish. Never a claim of health that another field contradicts. */
+  state: string;
+  source: 'lastSG' | 'top-level' | 'reading';
+  /**
+   * Present only when two carriers disagreed on the same payload, e.g.
+   * `{ lastSG: 'NO_DATA_FROM_PUMP', topLevel: 'NO_ERROR_MESSAGE' }`.
+   *
+   * Recorded rather than resolved silently, because which field is correct is
+   * not settled — one capture carried both, in opposite directions.
+   */
+  disagreement?: { lastSG: string; topLevel: string };
+}
+
+/**
+ * Resolve the sensor state for publishing, from the THREE places it appears.
+ *
+ * WHY THIS EXISTS (issue #193). The bridge read `data.sensorState` — the
+ * top-level field — and nothing else. On one live capture that field read
+ * `NO_ERROR_MESSAGE` while `lastSG.sensorState` on the SAME payload read
+ * `NO_DATA_FROM_PUMP`. The bridge published the optimistic one, so a pump that
+ * was not supplying sensor data looked healthy in Nightscout.
+ *
+ * PRECEDENCE, and why it is pessimistic rather than "most specific":
+ *
+ * 1. `lastSG.sensorState` — it describes the newest reading, which is the one a
+ *    reader is looking at, and it is the field that was pessimistic in the
+ *    observed conflict.
+ * 2. `sgs[]` per-slot states, via a pessimistic fold — if ANY slot reports a
+ *    non-OK state, that is the state, because "some slots had no data" is true
+ *    information and "all fine" is not.
+ * 3. `data.sensorState` — the top-level field, last, since it was the one that
+ *    lied.
+ *
+ * `NO_ERROR_MESSAGE` is the vendor's "nothing wrong" token and is the only
+ * value treated as healthy. Anything else, including an unrecognised token, is
+ * surfaced rather than normalised: a token nobody has seen is data.
+ *
+ * Nothing here infers "the sensor is connected" from the presence of
+ * `sensorDurationHours`. That was the third finding in #193 — the pair is
+ * omitted on a session-level loss but PRESENT on a transient gap, so its
+ * presence is not a connection signal and this function does not read it.
+ */
+export function resolveSensorState(
+  topLevel: string | undefined,
+  lastSG: { sensorState?: string } | undefined,
+  sgs: CareLinkSG[] | undefined,
+): SensorStateProvenance | undefined {
+  const HEALTHY = 'NO_ERROR_MESSAGE';
+  const top = typeof topLevel === 'string' && topLevel !== '' ? topLevel : undefined;
+  const newest = typeof lastSG?.sensorState === 'string' && lastSG.sensorState !== ''
+    ? lastSG.sensorState
+    : undefined;
+
+  // The per-slot fold only contributes a NON-healthy token; counting the
+  // healthy ones here would let a 287-to-1 majority outvote a real dropout.
+  const census = sensorStateCensus(sgs);
+  const perSlotUnhealthy = census
+    ? Object.keys(census).filter((k) => k !== HEALTHY).sort()[0]
+    : undefined;
+
+  const disagreement =
+    newest !== undefined && top !== undefined && newest !== top
+      ? { lastSG: newest, topLevel: top }
+      : undefined;
+
+  const candidates: Array<[string | undefined, SensorStateProvenance['source']]> = [
+    [newest, 'lastSG'],
+    [perSlotUnhealthy, 'reading'],
+    [top, 'top-level'],
+  ];
+
+  // First non-healthy wins: the worst observed state is the honest one to
+  // publish, and a healthy carrier must never mask an unhealthy one.
+  const unhealthy = candidates.find(([v]) => v !== undefined && v !== HEALTHY);
+  const chosen = unhealthy ?? candidates.find(([v]) => v !== undefined);
+  if (!chosen || chosen[0] === undefined) return undefined;
+
+  return { state: chosen[0], source: chosen[1], ...(disagreement ? { disagreement } : {}) };
+}

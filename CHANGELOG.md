@@ -14,6 +14,46 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.4] — 2026-11-30
+
+### Fixed
+
+- **Sensor state was published from the one field that could lie about it**
+  (#193). The bridge read `data.sensorState` — the top-level field — and nothing
+  else. One live capture carried `sensorState: "NO_ERROR_MESSAGE"` at the top
+  level while `lastSG.sensorState` on the **same payload** said
+  `NO_DATA_FROM_PUMP`, so a pump that was not supplying sensor data looked
+  healthy in Nightscout. State is now resolved from all three carriers in order
+  of authority — `lastSG.sensorState`, the per-slot `sgs[].sensorState` census,
+  then the top-level field — and **pessimistically**: the worst observed state
+  wins, so 287 healthy slots cannot outvote one real dropout. A disagreement
+  between carriers is logged with both values rather than resolved silently.
+  `connect.sensorState` is now optional, because a payload can carry none of
+  the three; it previously had to promise a string it might not have.
+
+  Not changed here, and stated rather than implied: **`sgs[287]` selection is
+  already correct** — readings are sorted ascending, `sg <= 0` and
+  non-finite values are dropped, and the trend is only attached when the newest
+  slot carries a real reading. And nothing infers "sensor connected" from the
+  presence of `sensorDurationHours`, which the issue's third finding correctly
+  identified as unsafe.
+
+- **The HA app pinned a stale image.** `carelink_bridge/config.yaml` and
+  `config.yaml`'s `FROM` tag both read `0.5.3`, so an app published under this
+  release would have installed the previous version's code — the silent drift
+  ADR 0011 names. Both now `0.5.4`, verified after the image was published.
+
+### Added
+
+- `test/sensor-state-provenance.test.ts` — 10 tests. Mutation-checked: reverting
+  the emit site to `data.sensorState` fails the devicestatus assertion, and
+  reordering the precedence to put the top-level field first fails the
+  agreement test. Both observed red, then restored.
+
+### Changed
+
+- Suite count 932 -> 942 passing (3 skipped).
+
 ## [0.5.3] — 2026-11-29
 
 ### Fixed
