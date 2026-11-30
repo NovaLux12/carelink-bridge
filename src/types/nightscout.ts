@@ -224,7 +224,16 @@ export interface NightscoutDeviceStatus {
     };
   };
   connect: {
-    sensorState: string;
+    /**
+     * The sensor state to publish, resolved by `resolveSensorState()` from
+     * `lastSG.sensorState`, the per-slot `sgs[].sensorState` census and the
+     * top-level `sensorState` — in that order of authority, and pessimistically
+     * (issue #193).
+     *
+     * Optional because a payload can carry none of the three. It was required,
+     * which forced the emit site to promise a string it might not have.
+     */
+    sensorState?: string;
     /**
      * Per-slot `sgs[].sensorState` census (issue #147), e.g.
      * `{ NO_ERROR_MESSAGE: 278, NO_DATA_FROM_PUMP: 10 }`.

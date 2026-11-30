@@ -1,6 +1,6 @@
 {
   "name": "carelink-bridge",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "description": "Bridge that sends Medtronic CareLink pump and CGM data to Nightscout by simulating the CareLink mobile app's OAuth2 authentication and API calls.",
   "type": "module",
@@ -42,13 +42,13 @@
     "axios": "^1.21.1",
     "dotenv": "^18.0.10",
     "qs": "^6.17.1",
-    "puppeteer-core": "^25.18.1"
+    "puppeteer-core": "^25.19.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/qs": "^6.9.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   }
 }

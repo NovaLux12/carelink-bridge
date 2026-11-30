@@ -4,7 +4,7 @@ import { evaluateLastAlarm, logLastAlarm } from '../last-alarm.js';
 import { mapMarkers, markerTimeOrOffset, quantiseAnchor } from './treatments.js';
 import { normaliseMarkers } from './markers.js';
 import { resolveBgTargets } from './bg-targets.js';
-import { offsetTime, sensorStateCensus } from './reading-offset.js';
+import { offsetTime, resolveSensorState, sensorStateCensus } from './reading-offset.js';
 
 import type { NightscoutSGVEntry, NightscoutDeviceStatus, NightscoutLastAlarmAnnotation, TransformResult } from '../types/nightscout.js';
 import { CARELINK_TREND_TO_NIGHTSCOUT_TREND } from './trend-map.js';
@@ -788,6 +788,24 @@ function deviceStatusEntry(
   // the latter would mint a new id on every re-send and defeat the purpose.
   const statusId = deviceStatusId(deviceUpdateAt);
 
+  // Sensor state, resolved from all three carriers rather than trusting the
+  // top-level field (issue #193). Computed once so the GUARDIAN branch and the
+  // pump branch cannot disagree, and so a disagreement between carriers is
+  // logged rather than silently resolved.
+  const sensorState = resolveSensorState(data.sensorState, data.lastSG, data.sgs);
+  if (sensorState?.disagreement) {
+    logger.warn(
+      'sensorState disagrees between carriers; publishing the pessimistic one' +
+        ' — this is the #193 shape and worth reporting upstream',
+      {
+        component: 'transform',
+        published: sensorState.state,
+        from: sensorState.source,
+        ...sensorState.disagreement,
+      },
+    );
+  }
+
   if (family === 'GUARDIAN') {
     return {
       _id: statusId,
@@ -802,7 +820,7 @@ function deviceStatusEntry(
 
 
       connect: {
-        sensorState: data.sensorState,
+        sensorState: sensorState?.state,
         calibStatus: data.calibStatus,
         sensorDurationHours: sensorHours(data.sensorDurationHours, data.sensorDurationMinutes),
         timeToNextCalibHours: sensorHours(data.timeToNextCalibHours, data.timeToNextCalibrationMinutes),
@@ -950,8 +968,10 @@ function deviceStatusEntry(
         if (calibH !== undefined) rows['Next calibration'] = `${Math.round(calibH)} h`;
 
         if (data.conduitBatteryStatus) rows['Phone link'] = String(data.conduitBatteryStatus);
-        if (data.sensorState && data.sensorState !== 'NO_ERROR_MESSAGE') {
-          rows['Sensor state'] = String(data.sensorState);
+        // Same resolved value as `connect.sensorState` (issue #193) — the pill
+        // and the machine-readable field must not disagree about health.
+        if (sensorState && sensorState.state !== 'NO_ERROR_MESSAGE') {
+          rows['Sensor state'] = String(sensorState.state);
         }
         if (data.systemStatusMessage && data.systemStatusMessage !== 'NO_ERROR_MESSAGE') {
           rows['Pump message'] = String(data.systemStatusMessage);
@@ -1019,7 +1039,7 @@ function deviceStatusEntry(
       return Object.keys(block).length ? { carelink: block } : {};
     })(),
     connect: {
-      sensorState: data.sensorState,
+      sensorState: sensorState?.state,
       /**
        * Per-slot sensor-state census (issue #147).
        *
