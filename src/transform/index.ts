@@ -363,7 +363,39 @@ function resolveReadingTime(
   // the wall-clock string is expressed in, so bind it to THAT zone — never to
   // the host's. Falling back to the host zone is the bug this avoids: it makes
   // the same payload mean different instants on different machines.
+  //
+  // ⚠ A CONSTANT OFFSET LOSES TO A CONFIGURED IANA ZONE (measured 2026-11-30).
+  //
+  // The live v13 payload sends `clientTimeZoneName: "GMT+00:00"` — a constant,
+  // not a zone. A constant cannot follow DST: it is right in winter and an hour
+  // wrong in summer, and it parses WITHOUT error, so the failure is silent.
+  // Verified with transform() under three host zones: with the conduit clock
+  // pair absent, `GMT+00:00` dated a BST reading an hour late while
+  // `Europe/London` was correct.
+  //
+  // So when the payload names a constant and the operator has told us the real
+  // zone, the operator wins. Precedence is unchanged in every other case —
+  // payload IANA zone, payload constant with no config, and no zone at all all
+  // behave exactly as before. This is not "trust config over data": a constant
+  // offset is not a zone name at all, so there is nothing to trust; it is a
+  // strictly weaker statement than an IANA name, from either source.
   const zone = data.clientTimeZoneName;
+  const assumed = process.env['CARELINK_ASSUME_TIMEZONE']?.trim();
+  const zoneIsConstant = zone !== undefined && fixedOffsetZoneMs(zone) !== undefined;
+
+  if (zone && zoneIsConstant && assumed) {
+    const configured = parseInZone(rawTime, assumed);
+    if (Number.isFinite(configured)) {
+      logger.log(
+        'Payload zone "' + zone + '" is a constant offset, which cannot follow DST; ' +
+          'using CARELINK_ASSUME_TIMEZONE=' + assumed + ' instead.',
+      );
+      return configured;
+    }
+    // The configured zone did not resolve — fall through to the payload's
+    // constant rather than dropping the reading.
+  }
+
   if (zone) {
     const zoned = parseInZone(rawTime, zone);
     if (Number.isFinite(zoned)) return zoned;
@@ -380,7 +412,6 @@ function resolveReadingTime(
   // An operator who knows the patient's zone can pin it with
   // CARELINK_ASSUME_TIMEZONE, which is the honest way to supply the missing
   // fact rather than inferring it from the server's locale.
-  const assumed = process.env['CARELINK_ASSUME_TIMEZONE']?.trim();
   if (assumed) {
     const zoned = parseInZone(rawTime, assumed);
     if (Number.isFinite(zoned)) return zoned;

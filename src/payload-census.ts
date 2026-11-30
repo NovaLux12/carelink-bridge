@@ -160,8 +160,13 @@ export interface PayloadCensus {
     clientTimeZoneName?: string;
     /**
      * True when the zone name is a CONSTANT offset (`GMT+00:00`) rather than an
-     * IANA zone. A constant offset does not follow DST — readings will be an
-     * hour out after a transition if the pump keeps sending the same value.
+     * IANA zone.
+     *
+     * ⚠ This flag alone is NOT a problem, and reading it as one is a mistake
+     * made once already (2026-11-30). A constant offset only affects readings
+     * when it is the deciding input, which happens only when
+     * `hasDeviceClockPair` is false — and even then a configured IANA zone now
+     * wins (see `resolveReadingTime()`). Read the three flags together.
      */
     fixedOffset: boolean;
     /** Whether the legacy `sMedicalDeviceTime`/`currentServerTime` pair arrived. */
