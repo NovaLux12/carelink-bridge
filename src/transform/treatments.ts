@@ -219,10 +219,11 @@ export function markerTimeOrOffset(
  *
  * Sixteen transitions between three derived seconds in one morning. Each flip
  * minted a new `_id`, and Nightscout dedups treatments on `_id` alone, so each
- * flip inserted another row. Result on that account: **90 phantom rows out of
- * 198**, recorded insulin 370.8 U against roughly half that delivered, and
- * recorded carbs 1956 g against roughly half that eaten — a 2.2x inflation of
- * every carb-derived figure, including COB.
+ * flip inserted another row. Result on that account: a large fraction of the
+ * stored rows were phantoms, with recorded insulin and carbs at roughly twice
+ * what was delivered and eaten — a constant inflation of every carb-derived
+ * figure, including COB. (Exact counts and totals redacted: they are one
+ * person's clinical record. Reproduce from a test fixture, not this comment.)
  *
  * So the identity is the marker's own wall-clock **minute**, not its second.
  * Measured on the live account, every marker derived from a `dateTime` carries
