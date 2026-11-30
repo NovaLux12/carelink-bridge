@@ -200,6 +200,73 @@ export function markerTimeOrOffset(
 }
 
 /**
+ * The identity of a marker, as a string, for hashing into a stable `_id`.
+ *
+ * ⚠ THIS EXISTS BECAUSE THE DERIVED MILLISECOND IS NOT AN IDENTITY (#223).
+ *
+ * `treatmentId()` hashed `createdMs` verbatim. That is sound for every marker
+ * whose time comes from a `dateTime` string, because that string is a full ISO
+ * value the pump does not restate. It is NOT sound on the v13 `display/message`
+ * route, which carries no `dateTime` and no `relativeOffset` — only a zoneless
+ * `timestamp` at SECOND resolution that the pump re-states with a ±1 s wobble
+ * for a marker it has not touched since it was created.
+ *
+ * Measured on a real 780G + Instinct account, one 30 g breakfast marker:
+ *
+ *   poll 09:24:51  created_at 09:19:19  _id …ea150bf6
+ *   poll 09:25:52  created_at 09:19:20  _id …0642f239
+ *   poll 11:03:32  created_at 09:19:18  _id …9d2ea9e2
+ *
+ * Sixteen transitions between three derived seconds in one morning. Each flip
+ * minted a new `_id`, and Nightscout dedups treatments on `_id` alone, so each
+ * flip inserted another row. Result on that account: **90 phantom rows out of
+ * 198**, recorded insulin 370.8 U against roughly half that delivered, and
+ * recorded carbs 1956 g against roughly half that eaten — a 2.2x inflation of
+ * every carb-derived figure, including COB.
+ *
+ * So the identity is the marker's own wall-clock **minute**, not its second.
+ * Measured on the live account, every marker derived from a `dateTime` carries
+ * a second-of-minute of **0** (632 readings, 271 more at :01 — the pump records
+ * on the minute). A boundary at :30 is therefore as far from any real marker as
+ * a boundary can be, and the ±1 s wobble moves 09:19:19/20/18 to 09:19:19 or
+ * 09:19:20 — one bucket either way — while two genuinely distinct events stay
+ * distinct.
+ *
+ * ROUND, not floor. Flooring splits :59.9→:00 across two buckets while the
+ * pump's own jitter sits at exactly the minute, which would resurrect the very
+ * defect this removes. Rounding keeps every value within ±1 s of a :00 on the
+ * same side of the boundary.
+ *
+ * WHY NOT THE 5-MINUTE SLOT (the issue's option 1): a slot is derived from
+ * `index`, and on v13 there is no `index` at all. Where an index does exist the
+ * slot path is already measurably unstable — one 12 g meal came back with index
+ * 228 then 196 while `dateTime` never moved — so slot-quantising would import
+ * exactly the instability this is removing.
+ *
+ * WHY NOT REMEMBER THE FIRST ID IN `state.json` (option 3): the process is
+ * stateless by design and a restart would then mint a fresh family of ids for
+ * events still inside CareLink's 24 h window, which is the same duplicate
+ * arriving by a slower route. A pure function of the payload cannot do that.
+ *
+ * COST: up to 30 s of timestamp accuracy on the id only. `created_at` keeps the
+ * pump's own second, so nothing a human reads gets coarser — and on this route
+ * the second was never trustworthy to better than ±1 s anyway.
+ *
+ * A marker with no resolvable time at all returns the caller's fallback, and
+ * `emit()` has already refused those before reaching here.
+ */
+export function identityOf(marker: CareLinkMarker, resolvedMs?: number): string {
+  const ms = resolvedMs ?? markerTimeOrOffset(marker, NaN, NaN);
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) {
+    // No time: the marker is undatable and `emit()` never gets here. Return a
+    // value that cannot collide with a real minute so a caller that ignores
+    // that contract still gets a distinct id rather than a silent merge.
+    return 'undatable';
+  }
+  return String(Math.round(ms / 60_000));
+}
+
+/**
  * A stable `_id` so a re-post UPDATES rather than inserts.
  *
  * Nightscout dedups entries on (sysTime, type) but treatments only on `_id`,
@@ -231,7 +298,14 @@ export function markerTimeOrOffset(
  * at a given slot does not change between re-sends.
  */
 export function treatmentId(
-  createdMs: number,
+  /** The marker's identity — a string from `identityOf()`, NOT a raw ms.
+   *
+   * It was `createdMs: number` until #223. Hashing the derived millisecond made
+   * the id depend on a value the pump re-states with ±1 s jitter on the v13
+   * route, so each wobble minted a new id and Nightscout appended a row. A
+   * string keeps this a pure identity: callers can no longer pass a number by
+   * accident and quietly reintroduce that. */
+  identity: string,
   eventType: string,
   carbs: number | undefined,
   /** Kept in the signature: callers and tests pass it, and it documents that a
@@ -247,7 +321,7 @@ export function treatmentId(
   occurrence = 0
 ): string {
   const digest = createHash('sha1')
-    .update(`${createdMs}|${eventType}|${carbs ?? ''}|${occurrence}`)
+    .update(`${identity}|${eventType}|${carbs ?? ''}|${occurrence}`)
     .digest('hex');
   return `carelink-marker-${digest.slice(0, 24)}`;
 }
@@ -598,6 +672,17 @@ export function mapMarkers(
   // Keyed by slot index (legacy) OR resolved millisecond (v13, which has no
   // index) — see the bucket comment in the marker loop.
   const insulinByIndex = new Map<number, CareLinkMarker[]>();
+  /**
+   * Boluses bucketed by minute identity, for markers that carry NO slot index.
+   *
+   * The v13 route has no `index`, so the only available pairing key is the
+   * resolved time — and a millisecond key misses whenever the pump restates the
+   * meal's second differently from its bolus's (measured: meal :20, bolus :19).
+   * Keeping a second map keyed on the same minute tolerance as `identityOf()`
+   * pairs them; `insulinByIndex` still handles every index-carrying marker
+   * exactly as before.
+   */
+  const insulinByMinute = new Map<string, CareLinkMarker[]>();
   const meals: CareLinkMarker[] = [];
   const others: CareLinkMarker[] = [];
 
@@ -675,6 +760,16 @@ export function mapMarkers(
       const bucket = insulinByIndex.get(key);
       if (bucket) bucket.push(m);
       else insulinByIndex.set(key, [m]);
+      // Index-less markers ALSO go into the minute bucket, so the meal loop can
+      // pair them tolerantly. Index-carrying markers do not: their exact slot is
+      // the better key, and adding them here would let a bolus be consumed by a
+      // meal in a neighbouring minute.
+      if (!hasIndex) {
+        const minuteKey = identityOf(m, resolvedForBucket as number);
+        const mBucket = insulinByMinute.get(minuteKey);
+        if (mBucket) mBucket.push(m);
+        else insulinByMinute.set(minuteKey, [m]);
+      }
     } else if (MEAL_TYPES.has(t)) {
       meals.push(m);
     } else {
@@ -715,11 +810,14 @@ export function mapMarkers(
     // That is the lost-insulin defect this counter exists to prevent,
     // reintroduced by a mismatch between two hash inputs that are supposed to
     // describe the same tuple.
-    const key = `${created}|${eventType}|${carbs ?? ''}`;
+    //
+    // Which is why both now go through `identityOf()` — see the note there for
+    // why the key is no longer the bare millisecond (#223).
+    const key = identityOf(m, created);
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
     const t: Record<string, unknown> = {
-      _id: treatmentId(created, eventType, carbs, insulin, occurrence),
+      _id: treatmentId(key, eventType, carbs, insulin, occurrence),
       eventType,
       created_at: new Date(created).toISOString(),
       // `timestamp` as well as `created_at`, because Loop requires it.
@@ -758,7 +856,24 @@ export function mapMarkers(
       const v = bolusDelivered(b);
       return v !== undefined && v > 0;
     });
-    return i < 0 ? undefined : bucket.splice(i, 1)[0];
+    if (i < 0) return undefined;
+    const taken = bucket.splice(i, 1)[0];
+    // The bolus is now spoken for. Drop it from the OTHER bucket as well, or the
+    // leftover pass still sees it and emits it a second time as a
+    // `Correction Bolus` beside the meal it was just paired with.
+    //
+    // Before this the two maps did not exist — there was one — so a consumed
+    // bolus disappeared from the only place it was held. With a second index on
+    // the same objects, consuming has to be a delete from both.
+    for (const [k, list] of insulinByIndex) {
+      const j = list.indexOf(taken);
+      if (j >= 0) { list.splice(j, 1); if (list.length === 0) insulinByIndex.delete(k); break; }
+    }
+    for (const [k, list] of insulinByMinute) {
+      const j = list.indexOf(taken);
+      if (j >= 0) { list.splice(j, 1); if (list.length === 0) insulinByMinute.delete(k); break; }
+    }
+    return taken;
   };
 
   /**
@@ -823,17 +938,30 @@ export function mapMarkers(
   };
 
   for (const meal of meals) {
-    const datable = resolveTime(meal) !== null;
+    const mealResolved = resolveTime(meal);
+    const datable = mealResolved !== null;
     // Same key the marker loop bucketed the boluses under: the slot index when
     // the wire supplies one, otherwise the resolved time. Looking up
     // `meal.index` unconditionally meant a v13 meal never found its bolus and
     // published as a bare Carb Correction beside an unrelated Correction Bolus.
-    const mealKey = typeof meal.index === 'number' ? meal.index : resolveTime(meal);
-    // Only consume a bolus for a meal that actually reaches the output.
-    // Otherwise an undatable meal swallowed a datable bolus and the insulin
-    // vanished with no count anywhere.
+    const mealKey = typeof meal.index === 'number' ? meal.index : mealResolved;
+    // A millisecond key does not pair a meal with its bolus on the v13 route.
+    //
+    // With no `index`, both are bucketed by resolved time, and the pump restates
+    // each marker's second INDEPENDENTLY: measured live, one breakfast came back
+    // as meal `…09:19:20` with its bolus at `…09:19:19`. The keys differ by
+    // 1000 ms, `takeBolus()` misses, and the event publishes as a bare
+    // `Carb Correction` beside a `Correction Bolus` — doubling COB for that meal
+    // because Nightscout counts both. Both shapes are in this account's data.
+    //
+    // So when there is no index, the bolus bucket is keyed on the marker's
+    // MINUTE (`identityOf`), which is the same tolerance the `_id` now uses for
+    // the same reason. Where an index exists this never runs and the exact slot
+    // pairing is unchanged.
     const bolus = datable && mealKey !== null
-      ? takeBolus(insulinByIndex.get(mealKey as number))
+      ? (typeof meal.index === 'number'
+          ? takeBolus(insulinByIndex.get(mealKey as number))
+          : takeBolus(insulinByMinute.get(identityOf(meal, mealResolved as number))))
       : undefined;
     // `amount` is carbs on a MEAL and units on an INSULIN; the vendor's own
     // mapping reads them from the same field name (`docs` §P1.1).
