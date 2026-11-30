@@ -14,9 +14,24 @@ permissions:
 
 # One run per ref. Without this, every push to a PR branch started a full
 # duplicate 2-node matrix (v0.3.1's branch ran three times in twelve minutes).
+#
+# `cancel-in-progress` is scoped to pull requests ONLY, and that distinction is
+# load-bearing rather than tidy. On a PR a superseded run is genuinely wasted
+# work — the newer commit is the one being reviewed. On `main` it is not: the
+# macOS job routinely waits 10-12 minutes just to be ACQUIRED when runner
+# capacity is tight (measured 2026-11-30: two pushes 8 minutes apart each
+# cancelled the other's macOS leg, which had not started), so a blanket
+# cancel-in-progress means the one job that exercises platform-specific
+# syscalls is the one most likely to be killed. And because `macos` is not a
+# required check (branch protection lists ci(22), ci(24) and cross-links), that
+# loss is invisible: the PR goes green and the coverage silently did not run.
+#
+# RED IF: a push to main cancels an in-flight main run. That is the regression
+# this scoping exists to prevent — the symptom is a `cancelled` macOS job, not
+# a failure, so nothing else reports it.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
