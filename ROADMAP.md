@@ -56,6 +56,7 @@ on `devicestatus.carelink.bgTargets` (#148), `relativeOffset` consumed (#147), a
 | v0.5.1 | ✅ | **v0.5.1** (2026-11-29) | Patch: untracked a `node_modules` symlink that leaked an absolute home path into every clone, closed the `.env`-backup gap, and extended the macOS leg's coverage to the second atomic write. |
 | v0.5.2 | ✅ | **v0.5.2** (2026-11-29) | The v13 marker wrapper, and the bolus-to-meal pairing it broke. Treatments had stopped publishing on the v13 route the moment v0.5.0 made that route reachable. 15 treatments from a live payload where the release produced 0. |
 | v0.5.3 | ✅ | **v0.5.3** (2026-11-29) | Five defects a second review session filed against v0.5.2: silent batch loss on a failed upload (#212), unvalidated `sgv` values (#213), the bundle dropping `doctor --deep` (#218), Combo Bolus IOB shape (#219), and a slot-floored anchor reintroducing duplicate `_id`s (#220). 925-test suite. |
+| v0.5.4 | ✅ | **v0.5.4** (2026-11-30) | Sensor state read from all three carriers and resolved pessimistically, so a healthy top-level field can no longer mask a real dropout (#193). Plus the HA app pin, which had stayed at 0.5.3 and would have installed the previous version's code. 942-test suite. |
 | v0.6.0 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
 `Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle
 (#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining:
