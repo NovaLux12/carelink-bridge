@@ -31,6 +31,19 @@ export interface BgTargets extends BgTargetRange {
 const MMOL_L_TO_MGDL = 18.0182;
 
 /**
+ * Convert one BG number to whole mg/dL.
+ *
+ * `readingsAreMmolL` is the caller's GUARDED unit decision (`isMmolL()` in
+ * `src/transform/index.ts`) — never the payload's `bgUnits` declaration, which
+ * is known to lie (see `isMmolL()`'s comment). Both the `limits[]` path and the
+ * scalar path go through this one function so a target cannot be converted on
+ * one basis and not the other, which is exactly defect #254.
+ */
+function toMgdl(v: number, readingsAreMmolL: boolean): number {
+  return readingsAreMmolL ? Math.round(v * MMOL_L_TO_MGDL) : Math.round(v);
+}
+
+/**
  * Read a limit that may arrive as a number or a numeric string.
  *
  * Returns `undefined` for anything that is not a POSITIVE finite number.
@@ -50,30 +63,49 @@ function positive(v: unknown): number | undefined {
 }
 
 /**
- * Normalise one `limits[]` entry.
+ * Normalise one `limits[]` entry, converting on the caller's unit decision.
  *
- * ⚠ `limits[]` IS ALWAYS mg/dL, whatever `bgUnits` claims — this is MEASURED,
- * not assumed, and it is the reason no unit conversion is applied here.
+ * ⚠ THE ENTRY'S UNIT IS NOT A PROPERTY OF THE ARRAY — it is a property of the
+ * payload, and the payload is what the caller has already judged.
  *
- * Live 780G + Instinct, EU account, 2026-11-29 (two captures ~5 min apart):
+ * The measured live shape (780G + Instinct, EU account, 2026-11-29, two
+ * captures ~5 min apart) declares `bgUnits: "MMOL_L"` while carrying mg/dL
+ * throughout:
  *
  *   bgUnits            "MMOL_L"          <- declaration
  *   sgBelowLimit       50                <- mg/dL
  *   limits[].lowLimit  68                <- mg/dL (68 mg/dL = 3.8 mmol/L,
- *   sgs[].sg           0..310               the pump's own low alert;
- *                                            68 mmol/L is not a blood glucose)
+ *   sgs[].sg           0..310               the pump's own low alert)
  *
- * The same payload's `sgs[].sg` values (up to 310) settle the scale: they are
- * mg/dL on an account that declares mmol/L, which is the mislabelled-unit trap
- * `isMmolL()` already guards. Converting a limit here would therefore multiply
- * an already-mg/dL 68 by 18.0182 and publish a 1225 mg/dL low target.
+ * For that payload `isMmolL()` returns FALSE — the readings above the 40 mmol/L
+ * ceiling disprove the declaration — so the flag arrives false and 68 is passed
+ * through. That is the correct outcome, and it was the only case the original
+ * spike tested. It was then generalised, in a comment, to "`limits[]` IS ALWAYS
+ * mg/dL, whatever `bgUnits` claims", which is false: it is always in the
+ * payload's REAL unit, and on a genuine mmol/L account that unit is mmol/L.
+ *
+ * Issue #254 is the counter-example, measured on a payload whose readings really
+ * are mmol/L (8.1 mmol/L → 146 mg/dL through the SGV path):
+ *
+ *   lowLimit 3.9, highLimit 10   -> limits[] published `{low: 3.9, high: 10}`
+ *                                   labelled `units: 'mg/dL'`
+ *   bgLowLimit 3.9/highLimit 10  -> published `{low: 70, high: 180}`
+ *
+ * So a 3.9–10.0 mmol/L target range went out as a 3.9 mg/dL low target under a
+ * POSITIVE unit claim. Nightscout only renders `bgTargets` (it does not drive
+ * dosing), which is why this is medium severity rather than high — but a wrong
+ * number wearing a confident unit label is worse than an unlabelled one,
+ * because a reader has no cue to distrust it.
+ *
+ * Rounding matches the scalar path (`Math.round`), and ALL entries are
+ * converted, so `ranges` cannot mix converted and unconverted pairs.
  */
-function rangeFromLimit(entry: Record<string, unknown>): BgTargetRange {
+function rangeFromLimit(entry: Record<string, unknown>, readingsAreMmolL: boolean): BgTargetRange {
   const low = positive(entry['lowLimit']);
   const high = positive(entry['highLimit']);
   return {
-    ...(low !== undefined ? { low } : {}),
-    ...(high !== undefined ? { high } : {}),
+    ...(low !== undefined ? { low: toMgdl(low, readingsAreMmolL) } : {}),
+    ...(high !== undefined ? { high: toMgdl(high, readingsAreMmolL) } : {}),
   };
 }
 
@@ -119,11 +151,18 @@ function sameRange(a: BgTargetRange, b: BgTargetRange): boolean {
  * (research repo area DP, chunk byte 78,875). They are ABSENT from both live
  * captures — so their unit and their relationship to `limits[]` are
  * UNOBSERVED, and this function prefers `limits[]` whenever it carries a usable
- * value. When only the scalars are present they are converted with the SAME
- * unit decision the readings use (`readingsAreMmolL`), because they are BG
- * numbers on the same payload as `sgs[].sg` and the bridge has exactly one rule
- * for what unit a BG number on a payload is in. Stated as an assumption, not as
- * a measurement: no observation exists yet.
+ * value. Both paths convert with the SAME unit decision the readings use
+ * (`readingsAreMmolL`), because they are BG numbers on the same payload as
+ * `sgs[].sg` and the bridge has exactly one rule for what unit a BG number on a
+ * payload is in. Issue #254 is what happens when that rule is applied to only
+ * one of the two paths: on a genuine mmol/L payload the scalars published
+ * 3.9/10 mmol as 70/180 mg/dL while `limits[]` published the same numbers as
+ * `{low: 3.9, high: 10}` under `units: 'mg/dL'`.
+ *
+ * For the scalars, the conversion is stated as an assumption rather than a
+ * measurement: no observation exists yet. For `limits[]` the mg/dL readings are
+ * measured (above) and the mmol/L readings are now measured too (#254); the
+ * guarded flag distinguishes the two payload populations.
  *
  * ## Why not the Nightscout `profile` collection
  *
@@ -160,7 +199,7 @@ export function resolveBgTargets(
   const ranges: BgTargetRange[] = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
-    const r = rangeFromLimit(entry as Record<string, unknown>);
+    const r = rangeFromLimit(entry as Record<string, unknown>, readingsAreMmolL);
     if (!hasAnyValue(r)) continue;
     if (!ranges.some((seen) => sameRange(seen, r))) ranges.push(r);
   }
@@ -184,7 +223,7 @@ export function resolveBgTargets(
   if (lowRaw === undefined && highRaw === undefined) return undefined;
 
   const convert = (v: number | undefined): number | undefined =>
-    v === undefined ? undefined : readingsAreMmolL ? Math.round(v * MMOL_L_TO_MGDL) : Math.round(v);
+    v === undefined ? undefined : toMgdl(v, readingsAreMmolL);
 
   return {
     units: 'mg/dL',

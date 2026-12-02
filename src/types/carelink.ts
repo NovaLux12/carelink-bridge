@@ -276,10 +276,14 @@ export interface CareLinkData {
    *   {index: 0,  highLimit: 0, lowLimit: 68, kind: "Limits", version: 1}
    *   {index: 37, highLimit: 0, lowLimit: 68, kind: "Limits", version: 1}
    *
-   * ⚠ ALWAYS mg/dL, whatever `bgUnits` declares. The same payload declared
-   * `MMOL_L` and carried `sgs[].sg` up to 310, so its own numbers prove the
-   * scale: 68 mg/dL is 3.8 mmol/L, the pump's low alert. `resolveBgTargets()`
-   * in `src/transform/bg-targets.ts` therefore converts nothing.
+   * ⚠ The values are in the payload's REAL BG unit, not necessarily mg/dL. The
+   * capture above declared `MMOL_L` and carried `sgs[].sg` up to 310, so its own
+   * numbers prove the scale: 68 mg/dL is 3.8 mmol/L, the pump's low alert —
+   * `isMmolL()` rejects that declaration and nothing is converted. On a GENUINE
+   * mmol/L payload the limits really are mmol/L (issue #254: `lowLimit: 3.9`
+   * beside a 8.1 mmol/L reading), and `resolveBgTargets()` in
+   * `src/transform/bg-targets.ts` converts both `limits[]` and the scalars on
+   * the same guarded flag the readings use.
    *
    * ⚠ `index` is a SLOT in the same rolling 288-slot window as `markers[]` and
    * it MOVES between polls for an unchanged target (0/41 in one capture, 0/37
