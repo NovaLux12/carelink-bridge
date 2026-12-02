@@ -13,9 +13,9 @@ record, not reconstructed.
 ## [Unreleased]
 
 A full audit of the data, duplication, reliability, observability, security and
-test surfaces found 24 defects. The fixes below are merged; the ones that are
-**not** are listed under [Known issues](#known-issues) with the reason, so a
-green changelog is never mistaken for a clean codebase.
+test surfaces raised 24 issues; **17 are fixed below** and the rest are listed
+under [Known issues](#known-issues) with the reason, so a green changelog is
+never mistaken for a clean codebase.
 
 ### Fixed
 
@@ -98,6 +98,15 @@ The remainder are reliability and hygiene:
 - **One unparseable `sMedicalDeviceTime` threw the whole transform**, losing the
   entries, treatments and devicestatus from every poll while the field stayed
   garbled. (#252, PR #274)
+- **The stall-reset path recorded forwarded timestamps before the upload**, so a
+  failed POST after a clock-jump resync lost those readings permanently — the
+  one path that exists to stop losing data was the one losing it. (#257, PR #275)
+- **`limits[]` BG targets kept their mmol values under a confident
+  `units: 'mg/dL'` label**, publishing a 3.9 mmol low target as 3.9 mg/dL while
+  the scalar limits on the same payload correctly became 70. (#254, PR #277)
+- **A wrapped `{metadata, patientData}` envelope was reported as "empty or
+  invalid data"**, sending a reader after a dead vendor endpoint when the real
+  condition was an unwrap missing on that route. (#260, PR #278)
 
 ### Known issues
 
@@ -126,9 +135,19 @@ Raised, substantiated, and deliberately **not** fixed. Each has a reason.
   splits one meal into a Carb Correction plus a Correction Bolus, so the bolus is
   counted twice. Same migration constraint as above.
 
-- **#245–#260, the remainder** — upload back-off, dead certificate pinning,
-  wrapped-envelope detection, and several test gaps where the code itself is
-  correct. Each is described on its issue.
+- **Upload back-off (#246-era class)** — a Nightscout outage can still spend
+  up to 3 × 30 s of timeout per poll and re-POST a growing uncommitted window at
+  full rate. Not fixed; the correct fix reuses `decideRetry`'s backoff, which
+  needs a design decision about whether uploads share the fetch's failure budget.
+
+- **Dead certificate pinning (#259)** — `checkDiscoveryCertificates()` is
+  exported and called by nothing in `src/`, while `login.ts` posts credentials to
+  a hostname taken from an unvalidated response. Requires care: the fix should
+  fail closed, and a wrong pin would break every user's login.
+
+- **Test gaps where the code is correct (#250, #258)** — the `/healthz`
+  reading-age branch has no test, and three tests assert properties that cannot
+  fail. Cheap and worth taking next; no behaviour is wrong today.
 
 ### Documentation
 
