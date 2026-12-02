@@ -16,6 +16,7 @@ import { isUsablePayload } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
 import { describeStale, shouldClearStaleFlag } from './stale-message.js';
+import { fireStaleWebhook } from './stale-webhook.js';
 import { advanceDataAge } from './data-age.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
@@ -96,25 +97,9 @@ function persistState(): void {
   }
 }
 
-async function fireStaleWebhook(since: number): Promise<void> {
-  if (!config.staleWebhookUrl) return;
-  try {
-    const res = await fetch(config.staleWebhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bridge: 'stale',
-        since: new Date(since).toISOString(),
-        threshold_ms: config.staleThresholdMs,
-      }),
-    });
-    if (!res.ok) {
-      logger.error(`Stale webhook returned ${res.status}`, { component: 'bridge', status: res.status });
-    }
-  } catch (err) {
-    logger.error('Stale webhook failed', { component: 'bridge', error: (err as Error).message });
-  }
-}
+// The stale webhook lives in ./stale-webhook.ts so its PAYLOAD — the contract a
+// consumer alerts on — is exercised by a test instead of being asserted nowhere
+// (#249). `main.ts` is unimportable, so it cannot test it here.
 
 function checkStale(): void {
   // Pass the newest reading as well as the last fetch. Without it the watchdog
@@ -152,7 +137,9 @@ function checkStale(): void {
       // `since` is dated from the binding constraint, not always from the last
       // successful fetch. Sending the fetch time on a reading-age stall told a
       // webhook consumer the outage began seconds ago.
-      if (msg.sinceMs !== null) void fireStaleWebhook(msg.sinceMs);
+      if (msg.sinceMs !== null) {
+        void fireStaleWebhook(config.staleWebhookUrl, msg.sinceMs, config.staleThresholdMs);
+      }
     }
   } else if (staleNotified && shouldClearStaleFlag(decision)) {
     // Recovered — the FEED recovered, which on a reading-age stall means a new
