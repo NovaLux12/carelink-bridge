@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import axios, { type AxiosInstance } from 'axios';
 import * as logger from '../logger.js';
 import { loadLoginData, writeLoginDataAtomic, isTokenExpired, refreshToken, decodeTokenPayload } from './token.js';
+import type { LoginData } from '../types/carelink.js';
 import { CircuitBreaker, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_COOLDOWN_MS } from '../circuit-breaker.js';
 import { isPermanentRefreshFailure } from '../refresh-failure.js';
 import { decideRetry } from '../retry-policy.js';
@@ -48,6 +49,16 @@ export class CareLinkClient {
   private requestCount = 0;
   private circuitBreaker: CircuitBreaker;
   private lastRefreshAt: number | null = null;
+  /**
+   * A token set this process obtained by refreshing but could not write to
+   * disk (#243).
+   *
+   * Deliberately memory-only: the whole point is that the file on disk is
+   * STALE, and reading it back would re-send a refresh token Auth0 has already
+   * consumed. Cleared as soon as a write succeeds.
+   */
+  private unpersistedLoginData: LoginData | null = null;
+  private tokenNotPersisted = false;
   private nextScheduledRefresh: number | null = null;
 
   constructor(options: CareLinkClientOptions) {
@@ -155,7 +166,12 @@ export class CareLinkClient {
   // 401 immediately after a successful refresh+401 must still trigger
   // another refresh.
   private async authenticate(forceRefresh = false): Promise<boolean> {
-    let loginData = loadLoginData(this.loginDataPath);
+    // Prefer a token this process refreshed but could not persist (#243).
+    // Reading the file here would hand back the OLD refresh token — the one the
+    // successful refresh already consumed — and re-sending it is what turns a
+    // disk error into a revoked credential family.
+    let loginData = this.tokenNotPersisted ? this.unpersistedLoginData : null;
+    loginData ??= loadLoginData(this.loginDataPath);
     if (!loginData) {
       throw new Error(
         'No logindata.json found. Run "npm run login" first to authenticate with CareLink.',
@@ -196,13 +212,36 @@ export class CareLinkClient {
       }
       try {
         writeLoginDataAtomic(this.loginDataPath, loginData);
+        // The write landed: this copy is now on disk, so stop preferring it.
+        this.tokenNotPersisted = false;
       } catch (e) {
-        // Local disk failure (EACCES, ENOSPC, ENOENT) — refresh succeeded
-        // but the new tokens can't be persisted. NEVER delete the file
-        // here: the prior tokens are still good and a retry of
-        // writeLoginDataAtomic on the next fetch may succeed. Rethrow
-        // so the operator sees the real error.
-        throw e;
+        // ⚠ A REFRESH THAT SUCCEEDED BUT COULD NOT BE SAVED MUST NOT BE RETRIED
+        // WITH THE OLD TOKEN (#243).
+        //
+        // The old code rethrew the raw error, whose `EACCES`/`ENOSPC`/`ENOENT`
+        // code `decideRetry` classifies as "transport" — i.e. retryable. The
+        // retry re-reads `logindata.json` from disk, gets the OLD tokens, and
+        // re-sends the refresh token that Auth0 has ALREADY consumed. Auth0
+        // rotates refresh tokens and revokes the whole family on reuse, so that
+        // second attempt is answered `invalid_grant`, `isPermanentRefreshFailure`
+        // says permanent, and the bridge DELETES logindata.json.
+        //
+        // A transient disk condition therefore escalated into a revoked
+        // credential and a manual re-login.
+        //
+        // Keep the refreshed tokens in memory and carry on: the access token is
+        // valid for its full `expires_in`, so the bridge keeps delivering data
+        // while the disk problem persists. The next successful write re-arms the
+        // file. Deleting the file here would be far worse — it is the only copy
+        // of a refresh token this one already replaced.
+        this.tokenNotPersisted = true;
+        this.unpersistedLoginData = loginData;
+        logger.error(
+          'Refreshed token could not be written to logindata.json — continuing on the ' +
+            'in-memory token. The new refresh token will be LOST on restart, so fix ' +
+            'the disk problem before then.',
+          { component: 'token', error: (e as Error).message, path: this.loginDataPath },
+        );
       }
       this.axiosInstance.defaults.headers.common['Authorization'] = 'Bearer ' + loginData.access_token;
       logger.info('Using token-based auth from logindata.json', { component: 'token' });
