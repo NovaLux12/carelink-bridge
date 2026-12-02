@@ -671,3 +671,57 @@ describe('transform()', () => {
     });
   });
 });
+
+/**
+ * A marker `dateTime` carries its own offset, so it is already an absolute
+ * instant. Subtracting an inferred pump delta from it moved a correct time
+ * (#251), while the reading beside it — which goes through
+ * `resolveReadingTime()` and checks for an explicit offset first — was right.
+ */
+describe('marker dateTime is an absolute instant (#251)', () => {
+  const withFastPumpClock = () =>
+    data({
+      bgunits: 'MMOL_L',
+      // Pump says 12:55 when the server says 11:55, i.e. the pump is 1 h fast.
+      sMedicalDeviceTime: 'Dec 2, 2026 12:55:00',
+      currentServerTime: Date.parse('2026-12-02T11:55:00Z'),
+      lastMedicalDeviceDataUpdateServerTime: Date.parse('2026-12-02T12:10:00Z'),
+      sgs: [makeSG(6.5, '2026-12-02T12:05:00.000Z')],
+      markers: [
+        {
+          type: 'MEAL',
+          amount: 45,
+          // Full ISO with an explicit Z: 12:00Z is 12:00Z, whatever the pump thinks.
+          dateTime: '2026-12-02T12:00:00.000Z',
+          index: 280,
+        } as never,
+      ],
+    });
+
+  it('dates a Z-suffixed marker at its own instant, not offset-shifted', () => {
+    const r = transform(withFastPumpClock());
+    // A meal with no paired bolus is still a meal: it emits Carb Correction.
+    const meal = r.treatments.find((t) => t.eventType === 'Carb Correction');
+    expect(meal).toBeDefined();
+    expect(meal?.created_at).toBe('2026-12-02T12:00:00.000Z');
+  });
+
+  it('still applies the offset to a marker with no offset of its own', () => {
+    // Same 1 h fast pump, but a zoneless wall-clock string: the offset is the
+    // only thing that can place this in time, and it must still be applied.
+    const d = data({
+      bgunits: 'MMOL_L',
+      sMedicalDeviceTime: 'Dec 2, 2026 12:55:00',
+      currentServerTime: Date.parse('2026-12-02T11:55:00Z'),
+      lastMedicalDeviceDataUpdateServerTime: Date.parse('2026-12-02T12:10:00Z'),
+      sgs: [makeSG(6.5, '2026-12-02T12:05:00.000Z')],
+      markers: [
+        { type: 'MEAL', amount: 45, dateTime: 'Dec 2, 2026 12:00:00', index: 280 } as never,
+      ],
+    });
+    const meal = transform(d).treatments.find((t) => t.eventType === 'Carb Correction');
+    expect(meal).toBeDefined();
+    // Zoneless 12:00 on a pump an hour fast is 11:00 UTC.
+    expect(meal?.created_at).toBe('2026-12-02T11:00:00.000Z');
+  });
+});
