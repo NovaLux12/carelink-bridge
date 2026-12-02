@@ -9,7 +9,7 @@ import { CircuitBreaker, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_COOLDOWN_MS 
 import { isPermanentRefreshFailure } from '../refresh-failure.js';
 import { decideRetry } from '../retry-policy.js';
 import { resolveServerName, buildUrls, type CareLinkUrls } from './urls.js';
-import { isUsablePayload } from '../payload-shape.js';
+import { classifyPayloadShape } from '../payload-shape.js';
 import { cumulusBaseUrlFrom, fetchDisplayMessage } from './cumulus.js';
 import { buildDiscoveryUrl, DISCOVERY_APP_VERSION } from '../discovery.js';
 import { incTokenRefresh } from '../metrics.js';
@@ -702,14 +702,25 @@ export class CareLinkClient {
         //
         // during a total data outage, with polling continuing at full rate and
         // no backoff. "HTTP succeeded" is not "the fetch achieved anything".
-        if (!isUsablePayload(data)) {
+        const shape = classifyPayloadShape(data);
+        if (shape !== 'ok') {
           const opened = this.circuitBreaker.recordFailure();
           if (opened) {
             logger.warn('Circuit breaker opened — CareLink is answering 200 with no usable data');
           }
-          logger.info('CareLink answered 200 with an unusable payload — counted as a failure', {
-            component: 'fetch',
-          });
+          // A wrapped {metadata, patientData} envelope is valid JSON that this
+          // route did not unwrap, not an empty response. Naming it here is the
+          // difference between "vendor outage" and "one unwrap missing" (#260).
+          if (shape === 'wrapped-envelope') {
+            logger.info(
+              'CareLink answered 200 with an unrecognised {metadata, patientData} envelope — no unwrap on this route; counted as a failure',
+              { component: 'fetch', shape },
+            );
+          } else {
+            logger.info('CareLink answered 200 with an unusable payload — counted as a failure', {
+              component: 'fetch',
+            });
+          }
           return data;
         }
         const closedCircuit = this.circuitBreaker.recordSuccess();
@@ -892,6 +903,12 @@ export function logDeviceIdentity(
  * HTML/plain-text body or a JSON scalar is not CareLink data, and accepting
  * it would hand a non-object to `transform()` — so non-object bodies are
  * payload-less here, not just empty ones.
+ *
+ * Deliberately shallow, and it stays that way: a wrapped v12/v13
+ * `{metadata, patientData}` envelope IS a non-empty object, so this passes it
+ * and the shape gate downstream names it (#260). Teaching this function to
+ * understand envelope shapes would duplicate `classifyPayloadShape` and start
+ * silently accepting bodies the fallback loop was built to reject.
  */
 function hasPayload(data: unknown): boolean {
   if (typeof data === 'object' && data !== null) return Object.keys(data).length > 0;

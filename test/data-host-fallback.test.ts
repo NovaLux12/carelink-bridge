@@ -48,6 +48,7 @@ vi.mock('../src/carelink/token.js', () => ({
 }));
 
 import { CareLinkClient } from '../src/carelink/client.js';
+import * as logger from '../src/logger.js';
 import type { CareLinkData } from '../src/types/carelink.js';
 
 /** A monitor payload with no BLE family and too few keys to be data. */
@@ -516,5 +517,30 @@ describe('isBleDevice() call sites in the fetch paths', () => {
    * cannot coexist in a single reachable state. Recorded rather than
    * disguised as coverage.
    */
+
+  it('names a wrapped {metadata, patientData} envelope instead of calling it empty (#260)', async () => {
+    // The reported outage: this route does not unwrap, hasPayload() accepts
+    // the non-empty object, and the shape gate used to reduce every failure to
+    // "unusable payload". The envelope is still refused — nothing here
+    // unwraps it — but the log must say WHICH condition it is.
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    const wrapped = {
+      metadata: { version: 13, generatedAt: '2026-12-02T10:00:00Z' },
+      patientData: { sgs: [{ sg: 7.2, timestamp: 'Dec 2, 2026 09:55:00' }] },
+    };
+    stubConnect({
+      'carelink.minimed.eu': () => ({ status: 200, data: wrapped }),
+      'clcloud.minimed.eu': () => emptyOk(),
+    });
+
+    // Returned, not thrown: the return contract of fetch() is unchanged.
+    await expect(euClient().fetch()).resolves.toEqual(wrapped);
+
+    const messages = infoSpy.mock.calls.map(([msg]) => String(msg));
+    expect(
+      messages.some((m) => m.includes('unrecognised {metadata, patientData} envelope')),
+    ).toBe(true);
+    expect(messages.some((m) => m === 'CareLink answered 200 with an unusable payload — counted as a failure')).toBe(false);
+  });
 
 });
