@@ -14,6 +14,7 @@ import { makeRecencyFilter } from './filter.js';
 import { upload } from './nightscout/upload.js';
 import { isUsablePayload } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
+import { sleep } from './sleep.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
@@ -208,20 +209,8 @@ process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 
 // --- Core loop ---
-function sleep(ms: number, abortSignal?: { aborted: boolean }): Promise<void> {
-  return new Promise(resolve => {
-    const timer = setTimeout(resolve, ms);
-    if (abortSignal) {
-      const interval = setInterval(() => {
-        if (abortSignal.aborted) {
-          clearTimeout(timer);
-          clearInterval(interval);
-          resolve();
-        }
-      }, 500);
-    }
-  });
-}
+// `sleep()` lives in ./sleep.ts so it can be tested; importing this file starts
+// the loop, which is why nothing here is unit-testable directly.
 
 async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean> {
   if (items.length === 0) {
