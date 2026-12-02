@@ -70,7 +70,7 @@ The service loads `~/carelink-bridge/.env` (via `EnvironmentFile=`; the unit use
 | `MMCONNECT_COUNTRYCODE` | no | `gb` | `gb`, `us`, `de`, etc. |
 | `MMCONNECT_LANGCODE` | no | `en` | |
 | `CARELINK_INTERVAL` | no | `300` | Fetch interval in **seconds** (5 min) |
-| `CARELINK_SGV_LIMIT` | no | `24` | SGV entries to upload per fetch |
+| `CARELINK_SGV_LIMIT` | no | `288` | SGV entries to upload per fetch (288 = a full 24 h of 5-minute slots, i.e. CareLink's whole rolling window). Lowering it caps how far back the bridge can recover after an outage, because the limit is applied before de-duplication. |
 | `CARELINK_QUIET` | no | `true` | `false` turns on `info`-level logs. **Warnings and errors are logged either way** — see [Logs](#logs) |
 | `LOG_FORMAT` | no | `pretty` | `pretty` or `json` (one JSON object per line, for Loki / `journalctl -o json`). Anything other than `json` falls back to `pretty` |
 | `CARELINK_PATIENT` | no | blank | Only if your care-partner account has multiple patients |
