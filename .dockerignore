@@ -5,8 +5,17 @@ dist/
 # Secrets — provided at runtime via --env-file / read-only mount, never baked in.
 logindata.json
 state.json
+# Same sidecar problem as .gitignore: the atomic writer's `.tmp` sibling holds
+# the full token set, and matching only the destination misses it.
+*.json.tmp
+.pkce-verifier
 .env
 *.env
+# `.gitignore`'s own note explains why `*.env` is not enough: a backup named
+# `.env.backup` or `prod.env.bak` carries the same secrets and matches neither
+# rule above. This file never got the same fix.
+.env.*
+*.env.*
 # Local-only investigation notes and editor droppings (see .gitignore).
 research/
 AGENTS.md
