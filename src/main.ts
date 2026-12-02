@@ -16,6 +16,7 @@ import { isUsablePayload } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
 import { describeStale, shouldClearStaleFlag } from './stale-message.js';
+import { advanceDataAge } from './data-age.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
@@ -342,15 +343,6 @@ async function requestLoop(): Promise<void> {
         lastSuccessTimestamp = Date.now();
         staleNotified = false;
         metrics.setStale(false);
-        // Age of the DATA, not of the fetch. A successful fetch of an hour-old
-        // payload looks identical to a fresh one in every other counter, which
-        // is exactly the "stale but 200" case the legacy backend produces.
-        // transform() already refused the stale case above, so any reading here
-        // is one the bridge considers fresh — this exposes how fresh.
-        const newest = transformed.entries[transformed.entries.length - 1];
-        if (newest && Number.isFinite(newest.date)) {
-          metrics.setNewestReading(newest.date);
-        }
         persistState();
 
         logger.info('Fetch succeeded', {
@@ -373,7 +365,21 @@ async function requestLoop(): Promise<void> {
         // they were suppressed until they aged out of the window entirely.
         // Nightscout upserts, so a re-send is an update, not a duplicate — the
         // early commit bought nothing and cost the data.
-        if (await uploadIfNew(newSgvs, entriesUrl)) filterSgvs.commit(newSgvs);
+        if (await uploadIfNew(newSgvs, entriesUrl)) {
+          filterSgvs.commit(newSgvs);
+          // ⚠ Advance the data-age clock ONLY now, and only for readings the
+          // transport ACCEPTED (#244). See src/data-age.ts for why: setting it
+          // before the upload made a Nightscout rejecting every write read as a
+          // perfectly fresh feed.
+          const nextAge = advanceDataAge(
+            { newestAcceptedReadingMs: metrics.getSnapshot().newestReadingTimestampMs },
+            newSgvs,
+            true,
+          );
+          if (nextAge.newestAcceptedReadingMs !== null) {
+            metrics.setNewestReading(nextAge.newestAcceptedReadingMs);
+          }
+        }
         if (await uploadIfNew(newDeviceStatuses, devicestatusUrl)) {
           filterDeviceStatus.commit(newDeviceStatuses);
         }
