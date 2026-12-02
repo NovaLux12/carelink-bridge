@@ -375,15 +375,25 @@ export function makeRecencyFilter<T>(
     for (const item of items) {
       const t = timeFn(item);
       if (!Number.isFinite(t) || t > horizon) continue;
-      // Skip what is already known so a resync does not re-post the window on
-      // the poll after this one, then RECORD what is forwarded — without the
-      // record, the resumed item looks new again on every subsequent poll.
+      // Skip what is already known, so a resync does not re-post the window on
+      // the poll after this one. NOT recorded here: the caller commits after the
+      // transport accepts the batch, exactly as on the normal path (#212/#257).
+      //
+      // Recorded here, a failed POST lost the batch for good — and on this path
+      // worse than on the normal one. `resyncedFloor` has just been moved up to
+      // the source's newest timestamp, so the suppressed readings are also
+      // behind `< floor` and are dropped as tooOld until the floor decays, up to
+      // a full forward window. The recovery path that exists to stop losing
+      // data would have been the one losing it permanently.
+      //
+      // The old worry — "without the record the resumed item looks new again on
+      // every poll" — is what `commit` answers: it records the batch on upload
+      // success, so the item is re-offered only while delivery keeps failing,
+      // which is the intended retry.
       if (t > nowMs) {
         if (forwardedFuture.has(t)) continue;
-        forwardedFuture.add(t);
       } else {
         if (forwarded.has(t)) continue;
-        forwarded.add(t);
       }
       resumed.push(item);
     }
