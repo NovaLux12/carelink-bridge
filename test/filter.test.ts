@@ -297,6 +297,56 @@ describe('makeRecencyFilter() — backwards clock jump', () => {
     expect(send(filter, [sgv(rewound + 15 * MIN)])).toHaveLength(1);
   });
 
+  it('does not record a resumed batch until the caller commits it (#257)', () => {
+    // The recovery path used to add the resumed timestamps to `forwarded` while
+    // SELECTING them, which is the exact defect #212 removed from the normal
+    // path. The failure mode is worse here: `resyncedFloor` has just been moved
+    // up to the source's newest timestamp, so a failed POST leaves those
+    // readings both suppressed AND behind `< floor` — dropped as tooOld until
+    // the floor decays, up to a full forward window. Permanent loss on the path
+    // that only exists to stop losing data.
+    //
+    // This test therefore must NOT use send(): it commits immediately, which is
+    // precisely what hides the difference. The caller here models a FAILED
+    // upload — select, never commit — and the batch must come back.
+    let now = Date.now();
+    const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, {
+      now: () => now,
+      stallResetMs: 30 * MIN,
+    });
+    const base = now - 2 * H;
+
+    expect(send(filter, [sgv(base + 10 * MIN)])).toHaveLength(1);
+
+    // Operator corrects a pump clock backwards by eight hours: every timestamp
+    // the source now publishes is behind the window.
+    const rewound = now - 9 * H;
+    for (let i = 0; i < 3; i++) {
+      now += 5 * MIN;
+      expect(send(filter, [sgv(rewound), sgv(rewound + 5 * MIN)])).toHaveLength(0);
+    }
+
+    // Past the stall window the filter resynchronises and resumes the window.
+    now += 30 * MIN;
+    const resumed = filter([sgv(rewound + 10 * MIN)]);
+    expect(resumed).toHaveLength(1);
+
+    // The POST failed, so commit() is never called. The next poll must offer
+    // the same reading again — under the old behaviour it returned [] and the
+    // reading was never uploadable again.
+    now += 5 * MIN;
+    const retried = filter([sgv(rewound + 10 * MIN)]);
+    expect(retried).toHaveLength(1);
+    expect(retried[0].someDateKey).toBe(rewound + 10 * MIN);
+
+    // Once the transport accepts it, commit() suppresses it as usual — the
+    // record has to live somewhere, and the caller is the only party that knows
+    // the upload worked.
+    filter.commit(retried);
+    now += 5 * MIN;
+    expect(filter([sgv(rewound + 10 * MIN)])).toHaveLength(0);
+  });
+
   it('absorbs a one-hour DST fall-back without needing the reset at all', () => {
     // A consequence worth pinning: the forward window removes the DST case from
     // protection 3's job. Readings an hour behind are inside the window, so they
