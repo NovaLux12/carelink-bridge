@@ -167,7 +167,21 @@ export async function refreshToken(loginData: LoginData): Promise<LoginData> {
         client_id: loginData.client_id,
         refresh_token: loginData.refresh_token,
       }),
-      { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
+      { headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        // ⚠ WITHOUT THIS the refresh has NO timeout (#241).
+        //
+        // `axios.post` here is the GLOBAL axios, whose `timeout` defaults to 0
+        // (no limit) — the client instance's 15 s and the upload's 30 s do not
+        // apply to it. This call runs inside authenticate() -> fetch() -> the
+        // poll loop, so a token endpoint (or a proxy in front of it) that
+        // accepts the connection and never answers blocks `requestLoop()`
+        // indefinitely: no polls, no watchdog, no circuit trip, and
+        // `systemctl is-active` stays green the whole time.
+        //
+        // 15 s matches `client.ts`, so the existing `decideRetry` classifies the
+        // resulting ECONNABORTED as transport and the normal failure path runs.
+        timeout: 15_000,
+      },
     );
     data = resp.data;
   } catch (e) {
