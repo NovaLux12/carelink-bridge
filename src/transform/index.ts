@@ -1503,7 +1503,20 @@ export function transform(
       // the whole branch fall through to the unstable slot path exactly when
       // the payload was least complete. Use the string directly when there is
       // no offset to apply.
-      const parsed = Number.isFinite(offsetMilliseconds)
+      //
+      // AND use the string directly when it carries its OWN offset, even if one
+      // IS available (#251). `2026-12-02T12:00:00.000Z` is an absolute instant
+      // already; subtracting an inferred device delta from it moves a correct
+      // time. Measured with a pump running 1 h fast: the reading beside it was
+      // dated 11:55Z correctly while the marker landed at 11:00Z — an hour
+      // early, and IOB/COB then decay from the wrong start.
+      //
+      // This is the same precedence `resolveReadingTime()` already applies —
+      // "an explicit offset in the string is a stronger statement than an
+      // inferred device clock" — so the two paths now treat identical
+      // provenance identically.
+      const hasOwnOffset = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(marker.dateTime.trim());
+      const parsed = !hasOwnOffset && Number.isFinite(offsetMilliseconds)
         ? parsePumpTime(marker.dateTime, '', offsetMilliseconds)
         : Date.parse(marker.dateTime);
       if (Number.isFinite(parsed)) {
