@@ -621,9 +621,16 @@ CareLink / Nightscout, wrong API secret) in one command.
   `CARELINK_QUIET=false npm start` to see the actual
   errors. The retry policy is documented in
   [ADR 0001](./docs/adr/0001-status-aware-retry-policy.md).
+- **The bridge is running but nothing is arriving** — this is not
+  usually a "fetch failed". Read
+  [docs/OPERATIONS.md](./docs/OPERATIONS.md); it covers the failure
+  modes where every request succeeds and the data still does not
+  move, which is the harder case and the common one.
 
 ### Where to get more help
 
+- Read [docs/OPERATIONS.md](./docs/OPERATIONS.md) first if data is
+  missing — it is a checklist, not a story.
 - Read [ARCHITECTURE.md](./docs/ARCHITECTURE.md) for a deeper
   look at how the bridge works.
 - Check [CHANGELOG.md](./CHANGELOG.md) — what version

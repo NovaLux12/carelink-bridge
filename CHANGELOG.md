@@ -12,7 +12,97 @@ record, not reconstructed.
 
 ## [Unreleased]
 
-_Nothing yet._
+A full audit of the data, duplication, reliability, observability, security and
+test surfaces found 24 defects. The fixes below are merged; the ones that are
+**not** are listed under [Known issues](#known-issues) with the reason, so a
+green changelog is never mistaken for a clean codebase.
+
+### Fixed
+
+- **One unset-sentinel slot re-labelled a whole mmol/L payload as mg/dL, so
+  every reading was published 18x too low.** The unit decision asked whether the
+  single LARGEST value in a payload exceeded 40, and re-labelled the entire
+  payload on that answer. A payload containing one `sg: 255` unset slot — a
+  value the vendor is documented to emit — therefore published 6.5 and 7.2 where
+  the truth was 117 and 130: a flat line of lethal hypos, acted on by any
+  low-glucose logic downstream. The decision is now a strict majority of the
+  payload's values, and the unset sentinels are excluded from the evidence
+  before any aggregate. (#238, [#261](https://github.com/NovaLux12/carelink-bridge/pull/261))
+
+- **A marker `dateTime` carrying its own offset had the pump offset subtracted
+  from it, dating meals up to an hour early.** That field is a full ISO string
+  with its own offset, so it is already an exact instant. The reading path has
+  always checked for an explicit offset first; the marker path never did, so
+  identical provenance was treated two ways and IOB/COB decayed from the wrong
+  start whenever the pump clock was off. (#251, [#262](https://github.com/NovaLux12/carelink-bridge/pull/262))
+
+- **A refresh-token failure logged the upstream body verbatim when it was a
+  string, leaking a live token into journald.** Redaction matches on key names
+  and returns strings unchanged, so an object body was redacted while a string
+  body went out intact at error level. The request sends `refresh_token=…` as a
+  form body, so any non-JSON 4xx that echoes it exposed the credential — and
+  Auth0 revokes the whole token family on reuse. Only the shape and the vendor's
+  `error` code are logged now. (#242, [#263](https://github.com/NovaLux12/carelink-bridge/pull/263))
+
+- **The atomic writers' `.tmp` sidecars were not gitignored.** They carry the
+  full token set while they exist, so a crash between `openSync` and
+  `renameSync` — the exact case ADR 0003 exists for — left a live-token file at
+  a stageable path. Mode 0600 is no defence against `git add -A` running as the
+  owner. `.dockerignore` also finally gets the `.env.*` / `*.env.*` rules
+  `.gitignore` has documented for months. (#245)
+
+- **The `255` unset sentinel was applied to sensor MINUTES, dropping the "Sensor
+  remaining" pill when 4h15m was left.** 255 is sound for hours, where a 15-day
+  sensor has 360 h of wear; in minutes it is an ordinary reading. The sentinel
+  now travels with the unit. (#244)
+
+- **`CARELINK_SGV_LIMIT` defaulted to 24 (2 hours) while the deployment needs
+  288.** The limit is applied before the de-duplication filter, so anything it
+  discards is unrecoverable — a fresh deploy or a restored backup that lost
+  `.env` silently capped the bridge to the newest 2 h and lost 22 of every 24
+  hours after any outage. Test and deploy docs asserted the old value. (#247)
+
+- **`sleep()` leaked a 500 ms timer on every poll.** It cleared its abort
+  watcher only from inside the callback, and nothing ever sets the abort flag, so
+  every ordinary poll leaked one interval for the life of the process — ~4,300 a
+  day on the deployed interval. `sleep()` moved to `src/sleep.ts` so it can be
+  tested at all; the watcher is now cleared on both paths and `unref()`d.
+  (#248)
+
+### Known issues
+
+Raised, substantiated, and deliberately **not** fixed yet. Each has a reason,
+and none is "ran out of time".
+
+- **#237, #239, #240 — the treatment identity scheme.** Three separate
+  mechanisms can still mint a second `_id` for an event already stored, or
+  depend on a dedupe key the receiving Nightscout discards. They are not fixed
+  because **any change to the id derivation re-inserts every historically stored
+  treatment as a new row** — the id *is* the dedupe key. A naive fix corrupts
+  the record on upgrade. These need a migration plan or a dual-id bridge first.
+  See the analysis on #237.
+- **#241 — no timeout on the token-refresh POST.** A hung token endpoint stops
+  the poll loop indefinitely. Straightforward to fix, queued behind CI capacity
+  during a GitHub Actions outage.
+- **#243, #244 — stale-watchdog messaging and the data-age clock.** The
+  watchdog can re-arm per poll and name the wrong cause, and the age gauge
+  advances before the upload. Both are real; #243's fix needs a decision about
+  which age bound the message should assert.
+- **#245-#260 — the rest.** Each is described on its issue. Several are test
+  gaps where the code is correct: they are cheap and worth taking next.
+
+### Documentation
+
+- **Added `docs/OPERATIONS.md`** — the failure modes this audit found, what the
+  logs look like when they occur, and how to tell a healthy bridge from a
+  stalled one. It exists because a session spent real hours on `newSgvCount: 0`,
+  a log line that is truthful and indistinguishable from "nothing to do".
+- **Added `scripts/ci-local.sh`** — runs the exact steps `ci.yml` runs. A green
+  `npm test` is not the claim CI makes: CI also builds `dist/`, proves the
+  entrypoints resolve and load, builds and *executes* the single-file bundle, and
+  checks the lockfile agrees.
+- README, USER-GUIDE and ARCHITECTURE now point at the operations doc.
+
 
 ## [0.5.7] — 2026-11-30
 

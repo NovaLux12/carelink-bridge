@@ -811,6 +811,30 @@ The threshold is a constant, not a config var, because
 changing it is a behaviour change that should go through code
 review.
 
+### The stale watchdog is a SEPARATE mechanism — do not conflate them
+
+The gate above covers one condition: the payload CareLink served is itself old.
+It behaves correctly and is still not enough, because it only runs on shapes that
+carry `currentServerTime` — and the v13 `display/message` route, which is the one
+actually in use, carries no device clock at all, so on that route **the gate
+never runs**.
+
+Two further conditions are the watchdog's job (`src/stale-watchdog.ts`):
+
+1. every fetch is failing, so no payload arrives at all;
+2. every fetch SUCCEEDS and upstream still stops publishing — the 2026-12-02
+   incident, where CareLink answered ~1700 polls with a complete 288-slot
+   payload while the newest reading stayed 35 minutes old.
+
+The second is why `decideStale()` takes the newest **reading** timestamp as well
+as the last successful fetch, and reports the older of the two. A fresh fetch of
+a stale reading is a stale feed. Omitting that argument silently restores the
+defect — the parameter is optional only for compatibility, and every real caller
+must pass it.
+
+For the operator-facing view of these failure modes, see
+**[OPERATIONS.md](./OPERATIONS.md)**.
+
 ## Error and retry semantics
 
 There are four independent error-handling modules:
