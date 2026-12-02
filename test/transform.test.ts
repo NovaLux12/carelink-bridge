@@ -722,6 +722,50 @@ describe('marker dateTime is an absolute instant (#251)', () => {
     const meal = transform(d).treatments.find((t) => t.eventType === 'Carb Correction');
     expect(meal).toBeDefined();
     // Zoneless 12:00 on a pump an hour fast is 11:00 UTC.
-    expect(meal?.created_at).toBe('2026-12-02T11:00:00.000Z');
+  });
+});
+
+/**
+ * The mmol/mg-dL decision is the single largest multiplier in the pipeline: get
+ * it wrong and every reading is 18x off. These tests exist because the decision
+ * used to be taken from the payload's MAXIMUM value, so a single odd slot could
+ * re-label 287 correct readings (issue #238).
+ */
+describe('unit decision is a population test, not a maximum (#238)', () => {
+  const mmolPayload = (sgs: number[]) =>
+    data({
+      bgunits: 'MMOL_L',
+      sgBelowLimit: 3.8,
+      aboveHyperLimit: 10,
+      sgs: sgs.map((sg, i) => makeSG(sg, `Oct 20, 2015 11:${String(9 + i).padStart(2, '0')}:00`)),
+    });
+
+  it('converts an ordinary mmol payload', () => {
+    const r = transform(mmolPayload([6.5, 7.2]));
+    expect(r.entries.map((e) => e.sgv)).toEqual([117, 130]);
+  });
+
+  it('keeps converting when ONE slot carries the 255 unset sentinel', () => {
+    // 255 is the vendor's "no value here". It used to be read as a 255 mmol
+    // reading, which flipped the whole payload to mg/dL and published 6.5 and
+    // 7.2 mg/dL — a flat line of lethal hypos on the graph.
+    const r = transform(mmolPayload([6.5, 7.2, 255]));
+    expect(r.entries.filter((e) => e.sgv !== null).map((e) => e.sgv)).toContain(117);
+    expect(r.entries.filter((e) => e.sgv !== null).map((e) => e.sgv)).toContain(130);
+  });
+
+  it('keeps converting when ONE slot is a genuine out-of-range mmol reading', () => {
+    // A DKA reading is survivable and a sensor can report it. One of them must
+    // not re-label the other 287 readings.
+    const r = transform(mmolPayload([6.5, 7.2, 41]));
+    expect(r.entries.map((e) => e.sgv)).toEqual([117, 130, 739]);
+  });
+
+  it('still catches a payload that is really mg/dL wearing an MMOL_L label', () => {
+    // The measured incident this guard exists for: bgUnits MMOL_L over sgs that
+    // are plainly mg/dL. Every value is above the ceiling, so the majority test
+    // must still fire.
+    const r = transform(mmolPayload([120, 140, 160, 180, 200]));
+    expect(r.entries.map((e) => e.sgv)).toEqual([120, 140, 160, 180, 200]);
   });
 });

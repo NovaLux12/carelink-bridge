@@ -107,22 +107,51 @@ export function resetMislabelledUnitWarning(): void {
 }
 
 /**
- * True when a payload declaring mmol/L carries numbers that cannot be mmol/L.
+ * Values the vendor uses to mean "there is no value here".
  *
- * Checks the scale-bearing fields the payload supplies for itself, in order of
- * reliability. Any ONE of them being impossible in mmol/L is enough: they all
- * share the unit of `sg`, so they cannot disagree unless the label is wrong.
+ * These must NEVER be evidence about units. `sg: 255` is an unset slot, not a
+ * reading of 255 of anything — and it is emitted on real payloads (the same
+ * vocabulary `UNSET_SENTINELS` in this file documents for battery and
+ * calibration fields). Counting one as a reading is what let a single empty
+ * slot re-label a whole payload: measured 2026-12-02, a mmol payload of
+ * [6.5, 7.2] with one `sg: 255` slot published 6.5 and 7.2 as mg/dL — every
+ * reading 18x too low, i.e. a flat line of lethal hypos.
+ */
+const UNIT_EVIDENCE_SENTINELS: ReadonlySet<number> = new Set([255, 65535, -1]);
+
+/**
+ * True when a payload declaring mmol/L carries a POPULATION that cannot be
+ * mmol/L.
+ *
+ * ⚠ THE DECISION IS A MAJORITY, NOT A MAXIMUM.
+ *
+ * It used to be `Math.max(candidates) > 40`, which let one bad value override
+ * 287 good ones. The premise behind that — "they all share the unit of `sg`, so
+ * they cannot disagree unless the label is wrong" — is true of the *unit* but
+ * false of the *values*: a payload can legitimately contain one out-of-range
+ * entry, or one unset sentinel, without the label being wrong at all.
+ *
+ * The two populations are not close, so a majority test separates them with
+ * enormous margin:
+ *
+ *    genuinely mmol/L   every real value < 30        -> ~0% above 40
+ *    genuinely mg/dL    every real value > ~50      -> ~100% above 40
+ *
+ * A mislabelled payload (the measured incident: `MMOL_L` over `sgs` up to 310)
+ * is ~100% above the ceiling and is still caught. A correct payload with one
+ * DKA reading, or one sentinel, is a fraction of a percent and is not.
  */
 function unitDeclarationIsImplausible(data: CareLinkData): boolean {
   const raw = data as unknown as Record<string, unknown>;
 
   const limits = Array.isArray(raw['limits']) ? (raw['limits'] as Record<string, unknown>[]) : [];
-  const candidates: number[] = [];
+  const readings: number[] = [];
   const push = (v: unknown): void => {
     const n = typeof v === 'number' ? v : Number(v);
-    // 0 is how this payload spells "no limit configured" — skip it, it is not
-    // evidence either way and would otherwise look like an impossible mmol low.
-    if (Number.isFinite(n) && n > 0) candidates.push(n);
+    // 0 is how this payload spells "no limit configured" and is not evidence
+    // either way; the sentinels are the vendor saying "no value here".
+    if (!Number.isFinite(n) || n <= 0 || UNIT_EVIDENCE_SENTINELS.has(n)) return;
+    readings.push(n);
   };
 
   push(raw['sgBelowLimit']);
@@ -134,23 +163,27 @@ function unitDeclarationIsImplausible(data: CareLinkData): boolean {
   }
   for (const s of Array.isArray(data.sgs) ? data.sgs : []) push(s?.sg);
 
-  const max = candidates.length ? Math.max(...candidates) : undefined;
-  if (max !== undefined && max > MMOL_PLAUSIBILITY_CEILING) {
-    const lowLimit = raw['sgBelowLimit'] ?? limits[0]?.['lowLimit'] ?? '?';
-    const declared = String(raw['bgUnits'] ?? raw['bgunits']);
-    const shape = `${declared}|max=${max}|low=${String(lowLimit)}`;
-    if (!mislabelledUnitShapesReported.has(shape)) {
-      mislabelledUnitShapesReported.add(shape);
-      logger.warn(
-        `Payload declares ${declared} but carries values up to ${max}, which cannot be ` +
-          `mmol/L. Treating readings as mg/dL. (Low limit ${String(lowLimit)} is the tell.)`,
-        { component: 'transform' },
-      );
-    }
-    return true;
-  }
+  if (readings.length === 0) return false;
 
-  return false;
+  const above = readings.filter((v) => v > MMOL_PLAUSIBILITY_CEILING).length;
+  // Strict majority: half is not enough evidence to re-label a payload, and a
+  // tie must fall on the side of believing the declaration.
+  if (above * 2 <= readings.length) return false;
+
+  const max = Math.max(...readings);
+  const lowLimit = raw['sgBelowLimit'] ?? limits[0]?.['lowLimit'] ?? '?';
+  const declared = String(raw['bgUnits'] ?? raw['bgunits']);
+  const shape = `${declared}|max=${max}|above=${above}/${readings.length}|low=${String(lowLimit)}`;
+  if (!mislabelledUnitShapesReported.has(shape)) {
+    mislabelledUnitShapesReported.add(shape);
+    logger.warn(
+      `Payload declares ${declared} but ${above} of ${readings.length} values exceed ` +
+        `${MMOL_PLAUSIBILITY_CEILING}, which cannot be mmol/L. Treating readings as mg/dL. ` +
+        `(Low limit ${String(lowLimit)} is the tell.)`,
+      { component: 'transform', declared, above, total: readings.length },
+    );
+  }
+  return true;
 }
 
 /**
