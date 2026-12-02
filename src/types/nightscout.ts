@@ -144,7 +144,14 @@ export interface NightscoutDeviceStatus {
       iob?: number;
       bolusiob?: number;
     };
-    clock: string;
+    /**
+     * The pump's own clock, as an ISO string.
+     *
+     * OPTIONAL because it is omitted when the value cannot be resolved (#252).
+     * It used to be mandatory, and the only way to satisfy that was to throw —
+     * which took down the whole transform for one cosmetic field.
+     */
+    clock?: string;
     /**
      * Free-form key/value rows rendered inside the pump pill's info panel.
      *

@@ -600,7 +600,19 @@ export function markerGlucoseToMgdl(
   ctx: MarkerContext | undefined,
 ): { glucose: number; converted: boolean } {
   if (!ctx?.mmolL) return { glucose: round(value), converted: false };
-  if (value > MMOL_CEILING) return { glucose: round(value), converted: false };
+  // ⚠ NO PER-VALUE CEILING ONCE THE UNIT IS DECIDED (#253).
+  //
+  // There used to be `if (value > MMOL_CEILING) return not converted`, which was
+  // the same shape as the payload-level defect in #238 but INVERTED: on a
+  // payload already resolved as mmol/L it published the HIGHEST values — the
+  // DKA fingersticks where the number matters most — raw, as mg/dL. Measured:
+  // 39.9 mmol → 719 mg/dL, but 41 mmol → 41 mg/dL.
+  //
+  // A fingerstick of 41 mmol/L is 738 mg/dL: survivable, and exactly the reading
+  // that must not become a fabricated severe hypo. The ceiling's only job was to
+  // detect a mislabelled payload, and that decision has already been made
+  // upstream by `isMmolL()` — which now uses a majority of the payload's values,
+  // so it cannot be flipped by this one either.
   return { glucose: Math.round(value * MMOL_L_TO_MGDL), converted: true };
 }
 

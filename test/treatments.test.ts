@@ -207,19 +207,46 @@ describe('mapMarkers', () => {
     expect(String(res.treatments[0].note)).toContain('7.2 mmol/L');
   });
 
-  it('does not convert a marker value that cannot be mmol/L, even when the payload says so', () => {
-    // The declaration is known to lie: measured 2026-11-27, `bgUnits: MMOL_L`
-    // with mg/dL readings throughout. 253 × 18.0182 = 4559 mg/dL, which
-    // Nightscout then rendered as 253 mmol/L. The value's own magnitude is the
-    // guard.
+  it('CONVERTS a marker above the mmol ceiling on a payload already resolved as mmol/L', () => {
+    // This used to assert the OPPOSITE, and that was wrong (#253).
+    //
+    // The old guard was `if (value > MMOL_CEILING) don't convert`, justified by
+    // a measured payload that declared `MMOL_L` over mg/dL readings. But
+    // `markerGlucoseToMgdl` only reaches the mmol branch when `ctx.mmolL` is
+    // true, and `ctx.mmolL` is the *guarded* answer from `isMmolL()` — which has
+    // ALREADY rejected a payload whose values are impossible in mmol/L. So a
+    // value above the ceiling here is not evidence of mislabelling at all: the
+    // mislabelling case never gets this far.
+    //
+    // What it actually caught was the DKA fingerstick — the reading where the
+    // number matters most — and published it raw. 41 mmol/L became 41 mg/dL, a
+    // fabricated severe hypo, while 39.9 became 719. The discontinuity at
+    // exactly 40 is not defensible on any reading of the code.
+    //
+    // 253 as a marker value can only reach this branch on a payload whose
+    // readings are genuinely mmol/L, in which case 253 is a real (if extreme)
+    // fingerstick and 4559 mg/dL is the honest conversion — Nightscout's own
+    // mg/dL-native storage, which is what every other reading is in.
     const res = mapMarkers(
       [{ index: 280, type: 'CALIBRATION', value: 253 }],
       ANCHOR,
       undefined,
       { mmolL: true },
     );
+    expect(res.treatments[0].glucose).toBe(Math.round(253 * 18.0182));
+  });
+
+  it('does not convert when the payload was NOT resolved as mmol/L', () => {
+    // The real protection against a mislabelled payload lives in `isMmolL()`,
+    // which now decides from a majority of the payload's values (#238). A 253
+    // marker on such a payload arrives with `mmolL: false` and passes through.
+    const res = mapMarkers(
+      [{ index: 280, type: 'CALIBRATION', value: 253 }],
+      ANCHOR,
+      undefined,
+      { mmolL: false },
+    );
     expect(res.treatments[0].glucose).toBe(253);
-    expect(res.treatments[0].note).toBeUndefined();
   });
 
   it('leaves an mg/dL payload untouched', () => {

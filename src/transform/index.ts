@@ -974,11 +974,25 @@ function deviceStatusEntry(
       // device time (v13 display/message), the newest reading is the best
       // available statement about "when this device last spoke", and is
       // honest in a way that `Date.now()` is not.
-      clock: timestampAsString(
-        data.sMedicalDeviceTime
+      //
+      // ⚠ AN UNPARSEABLE CLOCK IS OMITTED, NOT THROWN (#252).
+      //
+      // `timestampAsString()` throws by design on a non-finite value — that is
+      // right for the READING path, where a NaN means the whole payload is
+      // undatable. It is wrong here: `pump.clock` is a diagnostic convenience,
+      // and throwing took down the entire transform. Measured: a payload with
+      // `sMedicalDeviceTime: 'not-a-date'` and two perfectly good readings threw
+      // "timestampAsString received a non-finite timestamp", `main.ts` caught it
+      // as a fetch failure and uploaded NOTHING — entries, treatments and
+      // devicestatus all lost, on every poll, while the field stayed garbled.
+      //
+      // One cosmetic field must not cost the CGM feed.
+      clock: (() => {
+        const resolved = data.sMedicalDeviceTime
           ? resolveReadingTime(data.sMedicalDeviceTime, offsetMilliseconds, data)
-          : deviceUpdateAt
-      ),
+          : deviceUpdateAt;
+        return Number.isFinite(resolved) ? timestampAsString(resolved) : undefined;
+      })(),
       // SmartGuard's own auto-mode state (carelink-api-research area DP §3).
       // `plgmLgsState` is the clinically interesting half: SUSPEND_FIRED_PLGM /
       // SUSPEND_FIRED_LGS mean the pump has stopped delivering. Both fields are
