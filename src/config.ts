@@ -55,7 +55,15 @@ export function loadConfig(): Config {
     nsBaseUrl: readEnvString('NS'),
     nsSecret,
     interval: readEnvInt('CARELINK_INTERVAL', defaultIntervalSeconds) * 1000,
-    sgvLimit: readEnvInt('CARELINK_SGV_LIMIT', 24),
+    // 288 = a full 24 h of 5-minute readings, i.e. CareLink's entire rolling
+    // window. The limit is applied as a SLICE before the recency filter exists
+    // (transform/index.ts), so anything it discards is unrecoverable — a low
+    // value silently caps the bridge to the newest few hours after any outage.
+    //
+    // It defaulted to 24 (2 h) while the live deployment sets 288 explicitly.
+    // That made a fresh deploy — or a restored backup that lost `.env` — quietly
+    // drop 22 of every 24 hours the source had offered (#247).
+    sgvLimit: readEnvInt('CARELINK_SGV_LIMIT', 288),
     verbose: !readEnvBool('CARELINK_QUIET', true),
     logFormat,
     patientId: readEnvString('CARELINK_PATIENT'),

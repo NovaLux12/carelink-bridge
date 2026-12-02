@@ -769,3 +769,75 @@ describe('unit decision is a population test, not a maximum (#238)', () => {
     expect(r.entries.map((e) => e.sgv)).toEqual([120, 140, 160, 180, 200]);
   });
 });
+
+/**
+ * One unparseable cosmetic field must not take down the poll (#252).
+ *
+ * `timestampAsString()` throws by design on a non-finite value, which is right
+ * for the READING path — a NaN there means the whole payload is undatable. It
+ * was wrong for `pump.clock`, a diagnostic convenience: the throw propagated out
+ * of `transform()`, `main.ts` counted a fetch failure, and the entries,
+ * treatments and devicestatus from that poll were all lost. Every poll, for as
+ * long as the field stayed garbled.
+ */
+describe('an unparseable pump clock is omitted, not fatal (#252)', () => {
+  const garbled = () =>
+    data({
+      bgunits: 'MMOL_L',
+      sMedicalDeviceTime: 'not-a-date',
+      currentServerTime: Date.parse('2026-12-02T12:30:00Z'),
+      lastMedicalDeviceDataUpdateServerTime: Date.parse('2026-12-02T12:29:50Z'),
+      sgs: [
+        makeSG(6.5, '2026-12-02T12:29:00.000Z'),
+        makeSG(7.0, '2026-12-02T12:24:00.000Z'),
+      ],
+    } as never);
+
+  it('still produces the readings', () => {
+    const r = transform(garbled());
+    expect(r.entries.length).toBe(2);
+    // Ascending by time, and both converted from mmol.
+    expect(r.entries.map((e) => e.sgv)).toEqual([126, 117]);
+  });
+
+  it('omits the clock rather than inventing one', () => {
+    const r = transform(garbled());
+    expect(r.devicestatus[0]?.pump?.clock).toBeUndefined();
+  });
+
+  it('still emits a clock when the value is fine', () => {
+    const r = transform(
+      data({ bgunits: 'MMOL_L', sgs: [makeSG(6.5, '2026-12-02T12:29:00.000Z')] } as never),
+    );
+    expect(r.devicestatus[0]?.pump?.clock).toBeTruthy();
+  });
+});
+
+/**
+ * A marker above the 40 mmol ceiling on an already-mmol payload is a real
+ * fingerstick, not evidence of mislabelling (#253).
+ */
+describe('marker glucose above the ceiling is converted, not published raw (#253)', () => {
+  const withMarker = (value: number) =>
+    data({
+      bgunits: 'MMOL_L',
+      sgBelowLimit: 3.8,
+      limits: [{ index: 0, highLimit: 0, lowLimit: 3.8, kind: 'Limits', version: 1 }],
+      sgs: [makeSG(8.1, '2026-12-02T12:29:00.000Z')],
+      markers: [{ index: 280, type: 'CALIBRATION', value }],
+    } as never);
+
+  it('converts 41 mmol/L to 738 mg/dL rather than publishing 41', () => {
+    const r = transform(withMarker(41));
+    const bg = r.treatments.find((t) => t.eventType === 'BG Check');
+    expect(bg?.glucose).toBe(Math.round(41 * 18.0182));
+  });
+
+  it('is continuous across the ceiling', () => {
+    const below = transform(withMarker(39.9)).treatments.find((t) => t.eventType === 'BG Check');
+    const above = transform(withMarker(41)).treatments.find((t) => t.eventType === 'BG Check');
+    // 39.9 -> 719, 41 -> 739. The old code jumped from 719 to 41.
+    expect(below?.glucose).toBe(719);
+    expect(above?.glucose).toBeGreaterThan(below?.glucose as number);
+  });
+});

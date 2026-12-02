@@ -530,7 +530,7 @@ function deviceBatteryPercent(data: CareLinkData): number {
 }
 
 /**
- * Is this byte a "no value" sentinel rather than a measurement?
+ * Is this value a "no value" sentinel rather than a measurement?
  *
  * The 780G reports several uint8/uint16 counters as **all-ones when unknown**:
  * measured 2026-11-27, `gstBatteryLevel: 255` and `timeToNextCalibHours: 65535`
@@ -540,15 +540,29 @@ function deviceBatteryPercent(data: CareLinkData): number {
  * like data, are obviously impossible, and would make every future reading of
  * this record suspect.
  *
- * 255 and 65535 are the whole of the vocabulary observed so far; the guard is
- * a set rather than a `>= 255` test so an unobserved sentinel is not silently
- * folded into "unknown" without someone noticing it exist.
+ * ⚠ THE SENTINEL DEPENDS ON THE UNIT, so this is two sets, not one (#244).
+ *
+ * 255 is "unset" for a field counted in HOURS: a 15-day Instinct has 360 h of
+ * wear, so 255 would be an odd but possible reading, and the vendor uses it to
+ * mean "unknown". It is NOT a sentinel in MINUTES — 255 minutes is 4 h 15 m,
+ * an entirely ordinary value in a sensor's last hours. Applying the hours set
+ * to the minutes field silently dropped the "Sensor remaining" pill at exactly
+ * the moment the wearer needed it: measured, 254 min → 4.233 h, 255 min →
+ * undefined, 256 min → 4.267 h.
+ *
+ * The sets are explicit rather than a `>= 255` test so an unobserved sentinel is
+ * not silently folded into "unknown" without someone noticing it exist.
  */
 const UNSET_SENTINELS: ReadonlySet<number> = new Set([255, 65535, -1]);
+/** Sentinels valid in a field counted in MINUTES. 255 is a real value here. */
+const UNSET_SENTINELS_MINUTES: ReadonlySet<number> = new Set([65535, -1]);
 
-function withoutSentinel(v: number | undefined): number | undefined {
+function withoutSentinel(
+  v: number | undefined,
+  sentinels: ReadonlySet<number> = UNSET_SENTINELS,
+): number | undefined {
   if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
-  return UNSET_SENTINELS.has(v) ? undefined : v;
+  return sentinels.has(v) ? undefined : v;
 }
 
 /**
@@ -582,7 +596,9 @@ function sensorHours(
 ): number | undefined {
   if (typeof hours === 'number' && Number.isFinite(hours)) return withoutSentinel(hours);
   if (typeof minutes === 'number' && Number.isFinite(minutes)) {
-    const clean = withoutSentinel(minutes);
+    // The MINUTES sentinel set, not the hours one: 255 minutes is 4 h 15 m of
+    // ordinary sensor wear, not "unknown" (#244).
+    const clean = withoutSentinel(minutes, UNSET_SENTINELS_MINUTES);
     return clean === undefined ? undefined : clean / 60;
   }
   return undefined;
@@ -958,11 +974,25 @@ function deviceStatusEntry(
       // device time (v13 display/message), the newest reading is the best
       // available statement about "when this device last spoke", and is
       // honest in a way that `Date.now()` is not.
-      clock: timestampAsString(
-        data.sMedicalDeviceTime
+      //
+      // ⚠ AN UNPARSEABLE CLOCK IS OMITTED, NOT THROWN (#252).
+      //
+      // `timestampAsString()` throws by design on a non-finite value — that is
+      // right for the READING path, where a NaN means the whole payload is
+      // undatable. It is wrong here: `pump.clock` is a diagnostic convenience,
+      // and throwing took down the entire transform. Measured: a payload with
+      // `sMedicalDeviceTime: 'not-a-date'` and two perfectly good readings threw
+      // "timestampAsString received a non-finite timestamp", `main.ts` caught it
+      // as a fetch failure and uploaded NOTHING — entries, treatments and
+      // devicestatus all lost, on every poll, while the field stayed garbled.
+      //
+      // One cosmetic field must not cost the CGM feed.
+      clock: (() => {
+        const resolved = data.sMedicalDeviceTime
           ? resolveReadingTime(data.sMedicalDeviceTime, offsetMilliseconds, data)
-          : deviceUpdateAt
-      ),
+          : deviceUpdateAt;
+        return Number.isFinite(resolved) ? timestampAsString(resolved) : undefined;
+      })(),
       // SmartGuard's own auto-mode state (carelink-api-research area DP §3).
       // `plgmLgsState` is the clinically interesting half: SUSPEND_FIRED_PLGM /
       // SUSPEND_FIRED_LGS mean the pump has stopped delivering. Both fields are

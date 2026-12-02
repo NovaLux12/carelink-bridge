@@ -14,6 +14,9 @@ import { makeRecencyFilter } from './filter.js';
 import { upload } from './nightscout/upload.js';
 import { isUsablePayload } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
+import { sleep } from './sleep.js';
+import { describeStale, shouldClearStaleFlag } from './stale-message.js';
+import { advanceDataAge } from './data-age.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
@@ -135,14 +138,26 @@ function checkStale(): void {
 
   if (decision.stale) {
     if (!staleNotified) {
-      const mins = Math.round((decision.elapsedMs ?? 0) / 60000);
-      logger.warn(`STALE — no successful fetch for ${mins} min (threshold ${config.staleThresholdMs / 60000} min)`, { component: 'bridge' });
+      // The message branches on which age is actually binding (#243). Before,
+      // it always said "no successful fetch" — which on a reading-age stall is
+      // both false and misleading, because the fetches are succeeding.
+      const msg = describeStale(
+        decision,
+        config.staleThresholdMs,
+        lastSuccessTimestamp,
+        metrics.getSnapshot().newestReadingTimestampMs,
+      );
+      logger.warn(msg.text, { component: 'bridge', cause: msg.cause });
       staleNotified = true;
-      void fireStaleWebhook(lastSuccessTimestamp as number);
+      // `since` is dated from the binding constraint, not always from the last
+      // successful fetch. Sending the fetch time on a reading-age stall told a
+      // webhook consumer the outage began seconds ago.
+      if (msg.sinceMs !== null) void fireStaleWebhook(msg.sinceMs);
     }
-  } else if (staleNotified) {
-    // Recovered
-    logger.info('Recovered — fetch succeeded after stale period', { component: 'bridge' });
+  } else if (staleNotified && shouldClearStaleFlag(decision)) {
+    // Recovered — the FEED recovered, which on a reading-age stall means a new
+    // reading arrived, not that a fetch succeeded.
+    logger.info('Recovered — the feed is current again', { component: 'bridge' });
     staleNotified = false;
   }
 }
@@ -208,20 +223,8 @@ process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 
 // --- Core loop ---
-function sleep(ms: number, abortSignal?: { aborted: boolean }): Promise<void> {
-  return new Promise(resolve => {
-    const timer = setTimeout(resolve, ms);
-    if (abortSignal) {
-      const interval = setInterval(() => {
-        if (abortSignal.aborted) {
-          clearTimeout(timer);
-          clearInterval(interval);
-          resolve();
-        }
-      }, 500);
-    }
-  });
-}
+// `sleep()` lives in ./sleep.ts so it can be tested; importing this file starts
+// the loop, which is why nothing here is unit-testable directly.
 
 async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean> {
   if (items.length === 0) {
@@ -340,15 +343,6 @@ async function requestLoop(): Promise<void> {
         lastSuccessTimestamp = Date.now();
         staleNotified = false;
         metrics.setStale(false);
-        // Age of the DATA, not of the fetch. A successful fetch of an hour-old
-        // payload looks identical to a fresh one in every other counter, which
-        // is exactly the "stale but 200" case the legacy backend produces.
-        // transform() already refused the stale case above, so any reading here
-        // is one the bridge considers fresh — this exposes how fresh.
-        const newest = transformed.entries[transformed.entries.length - 1];
-        if (newest && Number.isFinite(newest.date)) {
-          metrics.setNewestReading(newest.date);
-        }
         persistState();
 
         logger.info('Fetch succeeded', {
@@ -371,7 +365,21 @@ async function requestLoop(): Promise<void> {
         // they were suppressed until they aged out of the window entirely.
         // Nightscout upserts, so a re-send is an update, not a duplicate — the
         // early commit bought nothing and cost the data.
-        if (await uploadIfNew(newSgvs, entriesUrl)) filterSgvs.commit(newSgvs);
+        if (await uploadIfNew(newSgvs, entriesUrl)) {
+          filterSgvs.commit(newSgvs);
+          // ⚠ Advance the data-age clock ONLY now, and only for readings the
+          // transport ACCEPTED (#244). See src/data-age.ts for why: setting it
+          // before the upload made a Nightscout rejecting every write read as a
+          // perfectly fresh feed.
+          const nextAge = advanceDataAge(
+            { newestAcceptedReadingMs: metrics.getSnapshot().newestReadingTimestampMs },
+            newSgvs,
+            true,
+          );
+          if (nextAge.newestAcceptedReadingMs !== null) {
+            metrics.setNewestReading(nextAge.newestAcceptedReadingMs);
+          }
+        }
         if (await uploadIfNew(newDeviceStatuses, devicestatusUrl)) {
           filterDeviceStatus.commit(newDeviceStatuses);
         }
