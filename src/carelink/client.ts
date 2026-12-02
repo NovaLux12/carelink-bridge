@@ -9,6 +9,7 @@ import { CircuitBreaker, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_COOLDOWN_MS 
 import { isPermanentRefreshFailure } from '../refresh-failure.js';
 import { decideRetry } from '../retry-policy.js';
 import { resolveServerName, buildUrls, type CareLinkUrls } from './urls.js';
+import { isUsablePayload } from '../payload-shape.js';
 import { cumulusBaseUrlFrom, fetchDisplayMessage } from './cumulus.js';
 import { buildDiscoveryUrl, DISCOVERY_APP_VERSION } from '../discovery.js';
 import { incTokenRefresh } from '../metrics.js';
@@ -683,6 +684,34 @@ export class CareLinkClient {
           forceRefresh = false;
         }
         const data = await this.getConnectData();
+        // ⚠ AN UNUSABLE PAYLOAD MUST NOT BE RECORDED AS A SUCCESS (#255).
+        //
+        // `getConnectData()` legitimately returns an empty body rather than
+        // throwing when a vendor host answers 200 with nothing useful — the
+        // caller's `isUsablePayload` gate handles that, and the host-fallback
+        // tests depend on the value being RETURNED rather than thrown. So the
+        // return contract stays exactly as it was.
+        //
+        // What changes is the accounting. Recording that as a success reset
+        // `consecutiveFailures` to 0 and closed the breaker, so a host that
+        // answered `{}` forever produced:
+        //
+        //   consecutiveFailures = 0
+        //   circuitOpen         = false
+        //   /healthz            {"consecutiveFailures": 0}
+        //
+        // during a total data outage, with polling continuing at full rate and
+        // no backoff. "HTTP succeeded" is not "the fetch achieved anything".
+        if (!isUsablePayload(data)) {
+          const opened = this.circuitBreaker.recordFailure();
+          if (opened) {
+            logger.warn('Circuit breaker opened — CareLink is answering 200 with no usable data');
+          }
+          logger.info('CareLink answered 200 with an unusable payload — counted as a failure', {
+            component: 'fetch',
+          });
+          return data;
+        }
         const closedCircuit = this.circuitBreaker.recordSuccess();
         if (closedCircuit) {
           logger.warn('Circuit breaker closed — CareLink reachable again');
