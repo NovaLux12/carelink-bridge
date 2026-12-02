@@ -174,12 +174,28 @@ export async function refreshToken(loginData: LoginData): Promise<LoginData> {
     const err = e as { response?: { status?: unknown; data?: unknown }; message?: string };
     const status = err.response?.status;
     const responseBody = err.response?.data;
+    // ⚠ The raw body is NOT logged (#242). Redaction in `logger.ts` is
+    // key-name matching, and it returns STRINGS unchanged — so an object body
+    // was redacted correctly while a string body went to journald verbatim.
+    // This request sends `refresh_token=<secret>` as a form body, so any
+    // non-JSON 4xx that echoes the request (a WAF page, a reverse proxy, a
+    // mis-pointed token_url) would have published a live refresh token at error
+    // level. Auth0 also revokes the whole token family on reuse, so that leak is
+    // a lockout as well.
+    //
+    // Only the shape and the vendor's own error code are logged: enough to tell
+    // a revoked token from a transport failure, which is what this line is for.
+    const bodyError =
+      responseBody && typeof responseBody === 'object' && 'error' in responseBody
+        ? String((responseBody as Record<string, unknown>)['error'])
+        : undefined;
     logger.error('Refresh token request failed', {
       component: 'token',
       status: typeof status === 'number' ? status : 'no-response',
       token_url: loginData.token_url,
       has_response: Boolean(err.response),
-      response_body: responseBody,
+      response_body_kind: responseBody === null ? 'null' : typeof responseBody,
+      response_body_error: bodyError,
       error_message: err.message,
     });
     throw e;
