@@ -5,6 +5,15 @@ dist-bundle/
 dist-sea/
 logindata.json
 state.json
+# The atomic writers create a `.tmp` SIBLING with a different filename, and it
+# carries the FULL token set while it exists (src/carelink/token.ts writes
+# `filePath + '.tmp'`). The rules above match the destination, not the sidecar,
+# so a crash between open and rename left a live-OAuth-token file at a
+# STAGEABLE path — mode 0600 does not help, because `git add -A` runs as the
+# owner. `carelink_pkce_login.py` writes the same filename.
+*.json.tmp
+# The PKCE helper's in-flight verifier, written to the repo root.
+.pkce-verifier
 *.env
 # Backups of .env carry the same secrets and do NOT end in `.env`, so `*.env`
 # misses them. `git add -A` would stage a credential file.

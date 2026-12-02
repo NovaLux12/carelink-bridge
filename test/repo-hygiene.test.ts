@@ -30,6 +30,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -130,5 +131,41 @@ describe('repo hygiene', () => {
     expect(ignored('node_modules')).toBe(true);
     // The example file must stay tracked — it is the documented template.
     expect(ignored('.env.example')).toBe(false);
+  });
+
+  it('keeps the secret files AND their atomic-write sidecars ignored', () => {
+    // The atomic writers create a `.tmp` SIBLING with a DIFFERENT filename, and
+    // it holds the full OAuth token set while it exists. Matching only the
+    // destination left a live-token file at a stageable path after a crash
+    // between open and rename — and mode 0600 does not help, because `git add
+    // -A` runs as the owner (#245).
+    const ignored = (p: string): boolean => {
+      try {
+        execFileSync('git', ['check-ignore', '-q', p], { cwd: ROOT });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(ignored('logindata.json')).toBe(true);
+    expect(ignored('state.json')).toBe(true);
+    expect(ignored('logindata.json.tmp')).toBe(true);
+    expect(ignored('state.json.tmp')).toBe(true);
+    expect(ignored('.pkce-verifier')).toBe(true);
+  });
+
+  it('keeps .dockerignore secret rules in step with .gitignore', () => {
+    // `.dockerignore` had `.env` and `*.env` but not `.env.*` / `*.env.*` — the
+    // exact omission `.gitignore` documents and fixed. A `.env.bak` therefore
+    // reached the build context and the BuildKit GHA cache (#245).
+    const read = (f: string): string => readFileSync(path.join(ROOT, f), 'utf8');
+    const docker = read('.dockerignore');
+    const patterns = docker
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l !== '' && !l.startsWith('#'));
+    for (const required of ['.env.*', '*.env.*', 'logindata.json', 'state.json', '*.json.tmp']) {
+      expect(patterns, `.dockerignore is missing ${required}`).toContain(required);
+    }
   });
 });
