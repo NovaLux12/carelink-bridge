@@ -53,7 +53,10 @@ describe('loadConfig() safety-relevant defaults', () => {
   it('resolves documented defaults with a bare-minimum env', () => {
     const c = loadConfig();
     expect(c.interval).toBe(300 * 1000);
-    expect(c.sgvLimit).toBe(24);
+    // 288 is a full 24 h of 5-minute slots — CareLink's whole rolling window.
+    // Anything the limit discards is unrecoverable, so the default must cover
+    // the window rather than a couple of hours (#247).
+    expect(c.sgvLimit).toBe(288);
     expect(c.staleThresholdMs).toBe(15 * 60 * 1000);
     expect(c.circuitThreshold).toBe(5);
     expect(c.circuitCooldownMs).toBe(60 * 1000);
