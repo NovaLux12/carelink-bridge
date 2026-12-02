@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { data } from './fixtures.js';
+import { data, makeSG } from './fixtures.js';
 import { transform } from '../src/transform/index.js';
 
 /**
@@ -56,5 +56,45 @@ describe('sensor duration units', () => {
     delete payload.timeToNextCalibHours;
     const r = transform(payload);
     expect(r.devicestatus[0].connect.sensorDurationHours).toBeUndefined();
+  });
+});
+
+/**
+ * The "unset" sentinel depends on the unit (#244).
+ *
+ * 255 is the vendor's "unknown" for an HOURS field, where a 15-day sensor's
+ * 360 h of wear makes it a plausible-but-odd value. In a MINUTES field 255 is
+ * 4 h 15 m — an ordinary reading in a sensor's last hours — and treating it as
+ * "unknown" dropped the "Sensor remaining" pill exactly when it mattered.
+ */
+describe('the unset sentinel is applied per unit, not per value (#244)', () => {
+  const payloadWithMinutes = (minutes: number) =>
+    data({
+      bgunits: 'MMOL_L',
+      // The hours field WINS when both are present, so it must be cleared to
+      // exercise the minutes path at all — that is the v13 shape.
+      sensorDurationHours: undefined,
+      sensorDurationMinutes: minutes,
+      sgs: [makeSG(6.5, 'Oct 20, 2015 11:09:00')],
+    } as never);
+
+  it('publishes 255 minutes as 4.25 hours remaining', () => {
+    const ds = transform(payloadWithMinutes(255));
+    expect(ds.devicestatus[0]?.connect?.['sensorDurationHours']).toBeCloseTo(4.25, 5);
+  });
+
+  it('still treats 255 HOURS as an unset sentinel', () => {
+    const d = data({
+      bgunits: 'MMOL_L',
+      sensorDurationHours: 255,
+      sgs: [makeSG(6.5, 'Oct 20, 2015 11:09:00')],
+    } as never);
+    const ds = transform(d);
+    expect(ds.devicestatus[0]?.connect?.['sensorDurationHours']).toBeUndefined();
+  });
+
+  it('still treats 65535 minutes as an unset sentinel', () => {
+    const ds = transform(payloadWithMinutes(65535));
+    expect(ds.devicestatus[0]?.connect?.['sensorDurationHours']).toBeUndefined();
   });
 });
