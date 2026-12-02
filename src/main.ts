@@ -12,7 +12,7 @@ import { CareLinkClient } from './carelink/client.js';
 import { transform } from './transform/index.js';
 import { makeRecencyFilter } from './filter.js';
 import { upload } from './nightscout/upload.js';
-import { isUsablePayload } from './payload-shape.js';
+import { classifyPayloadShape } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
 import { describeStale, shouldClearStaleFlag } from './stale-message.js';
@@ -283,9 +283,21 @@ async function requestLoop(): Promise<void> {
     try {
       const data = await client.fetch();
 
-      if (!isUsablePayload(data)) {
+      // Name the failure. A wrapped v12/v13 `{metadata, patientData}` envelope
+      // has content and passes `hasPayload()` in client.ts, so calling it
+      // "empty or invalid" sent the reader looking for a dead vendor endpoint
+      // when the real condition was an unwrap missing on this route (#260).
+      const shape = classifyPayloadShape(data);
+      if (shape !== 'ok') {
         metrics.incFetch('failure');
-        logger.warn('Empty or invalid data from CareLink', { component: 'bridge', keys: Object.keys(data || {}).length });
+        if (shape === 'wrapped-envelope') {
+          logger.warn(
+            'Unrecognised payload envelope from CareLink — top-level {metadata, patientData} was not unwrapped on this route',
+            { component: 'bridge', shape, keys: Object.keys(data || {}).length },
+          );
+        } else {
+          logger.warn('Empty or invalid data from CareLink', { component: 'bridge', keys: Object.keys(data || {}).length });
+        }
       } else {
         const transformed = transform(data, config.sgvLimit, {
           suspendedPreviously: suspended,
