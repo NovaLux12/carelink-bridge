@@ -49,13 +49,30 @@ export class CircuitBreaker {
     };
   }
 
-  /** Restore state from disk (persistent-state.ts) on startup. */
-  restore(state: Partial<CircuitState>): void {
+  /**
+   * Restore state from disk (persistent-state.ts) on startup.
+   *
+   * ⚠ `circuitOpenUntil` IS CLAMPED TO ONE COOLDOWN FROM NOW (#256).
+   *
+   * It used to be accepted verbatim when `>= 0`. `state.json` survives restarts,
+   * so a trip followed by a BACKWARDS clock step — an NTP correction, a DST
+   * mishandling at the OS level, a hand-edited file — left the breaker open for
+   * the size of the skew. Every poll then short-circuited, and the only trace
+   * was one warn line at trip time. A stuck-open breaker is a silent data
+   * outage.
+   *
+   * The cooldown is the entire legitimate lifetime of this value, so anything
+   * further out than one cooldown from now is by definition wrong. Clamping
+   * costs nothing in the normal case and turns "indefinitely" into "at most one
+   * cooldown".
+   */
+  restore(state: Partial<CircuitState>, now = Date.now()): void {
     if (typeof state.consecutiveFailures === 'number' && state.consecutiveFailures >= 0) {
       this.consecutiveFailures = Math.floor(state.consecutiveFailures);
     }
     if (typeof state.circuitOpenUntil === 'number' && state.circuitOpenUntil >= 0) {
-      this.circuitOpenUntil = state.circuitOpenUntil;
+      const ceiling = now + this.cooldownMs;
+      this.circuitOpenUntil = Math.min(state.circuitOpenUntil, ceiling);
     }
   }
 
