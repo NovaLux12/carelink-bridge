@@ -24,13 +24,78 @@ describe('resolveBgTargets() — the measured live shape', () => {
     expect(t).not.toHaveProperty('high');
   });
 
-  it('does NOT convert, even though the payload declares mmol/L', () => {
+  it('does NOT convert a mg/dL payload that merely DECLARES mmol/L', () => {
     // The trap this guards: the payload says MMOL_L, so a naive conversion
     // gives 68 × 18.0182 = 1225. The same payload's own readings (up to 310)
-    // and its sgBelowLimit (50) prove the numbers are mg/dL.
+    // and its sgBelowLimit (50) prove the numbers are mg/dL — which is why the
+    // caller's guarded flag (`isMmolL()`) is false for this payload and the
+    // limits path must leave 68 alone.
     const t = resolveBgTargets(liveShapedPayload({ bgUnits: 'MMOL_L', bgunits: 'MMOL_L' }), false);
     expect(t?.low).toBe(68);
     expect(t?.low).not.toBe(1225);
+  });
+
+  it('converts limits[] for a GENUINE mmol/L payload (issue #254)', () => {
+    // This assertion replaces one that pinned the bug as the contract. The old
+    // test — `expect(t?.low).toBe(68); expect(t?.low).not.toBe(1225)` — was
+    // named "does NOT convert, even though the payload declares mmol/L" and
+    // called with `false` explicitly, so it never exercised the converting
+    // branch at all; it encoded the belief that limits[] is NEVER converted.
+    // The conversion is conditioned on the caller's GUARDED flag, not on the
+    // declaration, and nothing tested the `true` branch.
+    //
+    // The result was a wrong number with a confident unit label attached. A
+    // real 3.9–10.0 mmol/L target range published as
+    // `{units: 'mg/dL', low: 3.9, high: 10}`: a low target of 3.9 mg/dL
+    // (fatal if acted on, and nonsensical on its face) under a POSITIVE unit
+    // claim, which is worse than an unlabelled number because a reader has no
+    // reason to doubt it.
+    //
+    // Measured on a genuine mmol/L payload: the reading 8.1 becomes 146 mg/dL
+    // through the SGV path, while the same payload's `limits[]` stayed 3.9/10.
+    // The scalar siblings `bgLowLimit: 3.9` / `bgHighLimit: 10` published
+    // 70/180. Two paths, same payload, same declared unit, different numbers —
+    // so the array path is converted on the caller's guarded flag exactly as
+    // the scalars are (3.9 × 18.0182 = 70.3 → 70; 10 × 18.0182 = 180.2 → 180).
+    const t = resolveBgTargets(
+      liveShapedPayload({
+        bgUnits: 'MMOL_L',
+        bgunits: 'MMOL_L',
+        sgBelowLimit: 3.8,
+        limits: [
+          { index: 0, lowLimit: 3.9, highLimit: 10, kind: 'Limits', version: 1 },
+        ] as unknown as CareLinkData['limits'],
+      }),
+      true,
+    );
+    expect(t).toEqual({ units: 'mg/dL', source: 'limits', low: 70, high: 180 });
+  });
+
+  it('converts every range of a multi-range mmol schedule', () => {
+    // The same defect applied per entry: a whole schedule must not mix a
+    // converted `low` with an unconverted `ranges[]`.
+    const t = resolveBgTargets(
+      liveShapedPayload({
+        bgUnits: 'MMOL_L',
+        bgunits: 'MMOL_L',
+        sgBelowLimit: 3.8,
+        limits: [
+          { index: 10, lowLimit: 4.4, highLimit: 10 },
+          { index: 200, lowLimit: 3.9, highLimit: 8.9 },
+        ] as unknown as CareLinkData['limits'],
+      }),
+      true,
+    );
+    expect(t).toEqual({
+      units: 'mg/dL',
+      source: 'limits',
+      low: 70,
+      high: 160,
+      ranges: [
+        { low: 70, high: 160 },
+        { low: 79, high: 180 },
+      ],
+    });
   });
 
   it('does not call one repeated range a schedule', () => {
@@ -158,6 +223,47 @@ describe('bgTargets on the devicestatus row', () => {
     // `limits` (what the pump will ACCEPT) and `bgTargets` (what it aims at)
     // are different quantities and must stay separate keys.
     expect(carelink).not.toHaveProperty('limits');
+  });
+
+  it('publishes a CONVERTED target on a genuine mmol/L payload (#254)', () => {
+    // End-to-end through `transform()`, so the guard is the real `isMmolL()`
+    // rather than a hand-passed boolean. Measured shape from
+    // `test/transform.test.ts`: readings 8.1 mmol/L → sgv 146, low limit
+    // 3.8 mmol/L. Before the fix the same row carried
+    // `bgTargets: {units: 'mg/dL', low: 3.9, high: 10}` while the reading
+    // beside it had been correctly converted to 146 — two units in one row.
+    const p = liveShapedPayload({
+      bgUnits: 'MMOL_L',
+      bgunits: 'MMOL_L',
+      sgBelowLimit: 3.8,
+      limits: [
+        { index: 0, lowLimit: 3.9, highLimit: 10, kind: 'Limits', version: 1 },
+      ] as unknown as CareLinkData['limits'],
+      sgs: [
+        {
+          sg: 8.1,
+          datetime: '2026-10-14T09:10:00.000Z',
+          version: 1,
+          timeChange: false,
+          kind: 'SG',
+          relativeOffset: -283,
+          sensorState: 'NO_ERROR_MESSAGE',
+        },
+      ] as unknown as CareLinkData['sgs'],
+    });
+    const out = transform(p, 24) as unknown as {
+      entries: { sgv: number }[];
+      devicestatus: Record<string, unknown>[];
+    };
+    const carelink = out.devicestatus[0]['carelink'] as Record<string, unknown>;
+
+    expect(out.entries[0].sgv).toBe(146);
+    expect(carelink['bgTargets']).toEqual({
+      units: 'mg/dL',
+      source: 'limits',
+      low: 70,
+      high: 180,
+    });
   });
 
   it('does not invent a bgTargets block for a payload with no limits', () => {
