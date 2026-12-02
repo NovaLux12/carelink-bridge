@@ -44,6 +44,14 @@ export interface HealthStatus {
    * CARELINK_STALE_THRESHOLD_MINUTES override is respected here too.
    */
   staleThresholdMs?: number;
+  /**
+   * Epoch ms of the newest reading the bridge holds. Optional so existing
+   * callers keep compiling, but omitting it restores the defect this field was
+   * added to fix: `/healthz` reported `ok` on a bridge that was fetching
+   * successfully and had received no new reading for 30 minutes (measured
+   * 2026-12-02). Pass it.
+   */
+  newestReadingTimestamp?: number | null;
 }
 
 /**
@@ -79,7 +87,18 @@ export interface HealthReport {
   circuitOpen: boolean;
   /** Seconds since the last successful fetch, or null if none ever succeeded. */
   lastSuccessAgeSeconds: number | null;
-  /** Age in seconds when the verdict is `stale`; null otherwise. */
+  /**
+   * Seconds since the newest reading the bridge holds, or null if none seen.
+   * Separate from `lastSuccessAgeSeconds` because the two routinely disagree:
+   * a bridge can be polling successfully and receiving nothing new, which is a
+   * stale feed with a healthy fetch clock.
+   */
+  dataAgeSeconds: number | null;
+  /**
+   * Age in seconds when the verdict is `stale`; null otherwise. This is the
+   * OLDER of the fetch age and the data age — the figure the verdict was
+   * actually made on.
+   */
   staleForSeconds: number | null;
   /** Threshold actually applied, in seconds (the caller's value or the default). */
   staleThresholdSeconds: number;
@@ -109,8 +128,17 @@ export function httpStatusForVerdict(verdict: HealthVerdict): number {
  */
 export function evaluateHealth(status: HealthStatus, nowMs: number): HealthReport {
   const thresholdMs = status.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
-  const ageMs =
+  const fetchAgeMs =
     status.lastSuccessTimestamp === null ? null : Math.max(0, nowMs - status.lastSuccessTimestamp);
+  const readingAgeMs =
+    status.newestReadingTimestamp === null || status.newestReadingTimestamp === undefined
+      ? null
+      : Math.max(0, nowMs - status.newestReadingTimestamp);
+  // The OLDER of the two. A fresh fetch of a stale reading is a stale feed:
+  // CareLink can answer 200 with a payload that has gained no new slot, and
+  // polling success must not be mistaken for data arriving.
+  const ageMs =
+    fetchAgeMs === null ? null : readingAgeMs === null ? fetchAgeMs : Math.max(fetchAgeMs, readingAgeMs);
 
   let verdict: HealthVerdict;
   if (status.circuitOpen || ageMs === null) verdict = 'degraded';
@@ -125,7 +153,8 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
     lastSuccessTimestamp: status.lastSuccessTimestamp,
     consecutiveFailures: status.consecutiveFailures,
     circuitOpen: status.circuitOpen,
-    lastSuccessAgeSeconds: ageSec,
+    lastSuccessAgeSeconds: fetchAgeMs === null ? null : Math.floor(fetchAgeMs / 1000),
+    dataAgeSeconds: readingAgeMs === null ? null : Math.floor(readingAgeMs / 1000),
     staleForSeconds: verdict === 'stale' ? ageSec : null,
     staleThresholdSeconds: Math.floor(thresholdMs / 1000),
   };
@@ -158,6 +187,7 @@ export function startObserveServer(opts: ObserveServerOptions): http.Server {
           consecutiveFailures: 0,
           circuitOpen: false,
           lastSuccessAgeSeconds: null,
+          dataAgeSeconds: null,
           staleForSeconds: null,
           staleThresholdSeconds: DEFAULT_STALE_THRESHOLD_MS / 1000,
         };

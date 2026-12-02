@@ -114,7 +114,16 @@ async function fireStaleWebhook(since: number): Promise<void> {
 }
 
 function checkStale(): void {
-  const decision = decideStale(lastSuccessTimestamp, Date.now(), config.staleThresholdMs);
+  // Pass the newest reading as well as the last fetch. Without it the watchdog
+  // measured only whether polling worked, and a bridge fetching happily while
+  // CareLink published nothing read healthy — measured 2026-12-02, ~1700
+  // successful polls, no new SGV for 30 min, `carelink_stale` 0 throughout.
+  const decision = decideStale(
+    lastSuccessTimestamp,
+    Date.now(),
+    config.staleThresholdMs,
+    metrics.getSnapshot().newestReadingTimestampMs,
+  );
   if (decision.stale === null) return;
 
   // Track the gauge off the same decision the watchdog uses, not just off the
@@ -156,6 +165,10 @@ if (config.metricsPort > 0) {
         // override is honoured here too. Omitting it would silently restore the
         // pre-#134 behaviour where stale data read as healthy.
         staleThresholdMs: config.staleThresholdMs,
+        // The guard that was missing. Without this, `carelink_stale` and
+        // `/healthz` both measured "did polling succeed", so on 2026-12-02 the
+        // bridge reported healthy for 30 min while no new reading arrived.
+        newestReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs,
       };
     },
   });

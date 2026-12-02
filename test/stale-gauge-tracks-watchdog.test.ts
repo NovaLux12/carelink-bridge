@@ -37,7 +37,7 @@ function staleGauge(): number {
 
 describe('decideStale — the watchdog predicate', () => {
   it('is not stale 30s after a success', () => {
-    expect(decideStale(NOW - 30_000, NOW, THRESH)).toEqual({
+    expect(decideStale(NOW - 30_000, NOW, THRESH)).toMatchObject({
       stale: false,
       elapsedMs: 30_000,
     });
@@ -54,7 +54,7 @@ describe('decideStale — the watchdog predicate', () => {
   it('returns null — not false — when there has never been a success', () => {
     // A null must not be read as "fine": /healthz reports this as `degraded`,
     // and the gauge must not invent an age.
-    expect(decideStale(null, NOW, THRESH)).toEqual({ stale: null, elapsedMs: null });
+    expect(decideStale(null, NOW, THRESH)).toMatchObject({ stale: null, elapsedMs: null });
   });
 
   it('the threshold boundary is exclusive, matching the pre-existing watchdog', () => {
@@ -72,6 +72,42 @@ describe('decideStale — the watchdog predicate', () => {
     const custom = 2 * 60_000;
     expect(decideStale(NOW - 5 * 60_000, NOW, custom).stale).toBe(true);
     expect(decideStale(NOW - 5 * 60_000, NOW, THRESH).stale).toBe(false);
+  });
+
+  it('IS stale when fetches succeed but no new READING has arrived', () => {
+    // The measured defect, 2026-12-02: ~1700 successful polls, a complete
+    // 288-slot payload each time, and no new SGV for 30 minutes. Fetch age 20 s,
+    // reading age 30 min. Without the reading argument this returned
+    // { stale: false } and the feed looked healthy while the graph was flat.
+    const d = decideStale(NOW - 20_000, NOW, THRESH, NOW - 30 * 60_000);
+    expect(d.stale).toBe(true);
+    expect(d.fetchAgeMs).toBe(20_000);
+    expect(d.readingAgeMs).toBe(30 * 60_000);
+    // elapsedMs must be the binding constraint, not the fetch age — otherwise
+    // `staleForSeconds` reports 20 s for a 30-minute outage.
+    expect(d.elapsedMs).toBe(30 * 60_000);
+  });
+
+  it('a stale reading cannot be rescued by a fresh fetch clock alone', () => {
+    // The mirror case: readings prove the path works, so a fresh reading passes
+    // even when the last fetch is a few minutes old — but a stale reading must
+    // still fail no matter how recently we polled.
+    const ok = decideStale(NOW - 5 * 60_000, NOW, THRESH, NOW - 60_000);
+    expect(ok.stale).toBe(false);
+    expect(ok.elapsedMs).toBe(5 * 60_000);
+
+    // Fetch 1 min ago, reading 20 min ago: the DATA is stale and the verdict
+    // must follow the data.
+    const bad = decideStale(NOW - 60_000, NOW, THRESH, NOW - 20 * 60_000);
+    expect(bad.stale).toBe(true);
+    expect(bad.elapsedMs).toBe(20 * 60_000);
+  });
+
+  it('with no reading seen yet falls back to the fetch age alone', () => {
+    const d = decideStale(NOW - 20 * 60_000, NOW, THRESH, null);
+    expect(d.stale).toBe(true);
+    expect(d.readingAgeMs).toBeNull();
+    expect(d.elapsedMs).toBe(20 * 60_000);
   });
 });
 
