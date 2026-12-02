@@ -15,6 +15,7 @@ import { upload } from './nightscout/upload.js';
 import { isUsablePayload } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
+import { describeStale, shouldClearStaleFlag } from './stale-message.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
@@ -136,14 +137,26 @@ function checkStale(): void {
 
   if (decision.stale) {
     if (!staleNotified) {
-      const mins = Math.round((decision.elapsedMs ?? 0) / 60000);
-      logger.warn(`STALE — no successful fetch for ${mins} min (threshold ${config.staleThresholdMs / 60000} min)`, { component: 'bridge' });
+      // The message branches on which age is actually binding (#243). Before,
+      // it always said "no successful fetch" — which on a reading-age stall is
+      // both false and misleading, because the fetches are succeeding.
+      const msg = describeStale(
+        decision,
+        config.staleThresholdMs,
+        lastSuccessTimestamp,
+        metrics.getSnapshot().newestReadingTimestampMs,
+      );
+      logger.warn(msg.text, { component: 'bridge', cause: msg.cause });
       staleNotified = true;
-      void fireStaleWebhook(lastSuccessTimestamp as number);
+      // `since` is dated from the binding constraint, not always from the last
+      // successful fetch. Sending the fetch time on a reading-age stall told a
+      // webhook consumer the outage began seconds ago.
+      if (msg.sinceMs !== null) void fireStaleWebhook(msg.sinceMs);
     }
-  } else if (staleNotified) {
-    // Recovered
-    logger.info('Recovered — fetch succeeded after stale period', { component: 'bridge' });
+  } else if (staleNotified && shouldClearStaleFlag(decision)) {
+    // Recovered — the FEED recovered, which on a reading-age stall means a new
+    // reading arrived, not that a fetch succeeded.
+    logger.info('Recovered — the feed is current again', { component: 'bridge' });
     staleNotified = false;
   }
 }
