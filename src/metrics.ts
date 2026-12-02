@@ -257,7 +257,7 @@ export function renderPrometheus(): string {
   lines.push(`carelink_data_age_seconds ${ageSec === null ? -1 : ageSec}`);
   lines.push('');
 
-  lines.push('# HELP carelink_stale Whether the newest reading is past the stale threshold (1) or not (0)');
+  lines.push('# HELP carelink_stale Whether the feed is stale: no new READING within the threshold (1), regardless of whether polling still succeeds (0)');
   lines.push('# TYPE carelink_stale gauge');
   lines.push(`carelink_stale ${stale ? 1 : 0}`);
   lines.push('');
