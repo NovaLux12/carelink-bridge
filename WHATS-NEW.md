@@ -14,10 +14,15 @@ worked at all, so their entries are short on purpose.
 
 ---
 
-## Not released yet — what has been fixed since v0.5.7
+## v0.5.8 — 3 December 2026
 
-A lot of work has gone into the bridge since the last release. Most of it fixed
-things that were quietly wrong. Here is what actually matters to you.
+Everything below is in this release. Most of it fixed things that were quietly
+wrong — the bridge carried on looking healthy while it was wrong — so the theme
+is "the numbers were not showing you problems".
+
+**Do you need to do anything?** No. No re-login, no config change, no schema
+change to your Nightscout. If you set `CARELINK_SGV_LIMIT` yourself, nothing
+changes for you at all.
 
 ### You do not need to change anything to upgrade
 

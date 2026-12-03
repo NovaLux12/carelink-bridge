@@ -12,14 +12,22 @@ record, not reconstructed.
 
 ## [Unreleased]
 
-An audit of the data, duplication, reliability, observability, security and test
-surfaces raised 24 issues. **25 are fixed below.** The rest are under
-[Known issues](#known-issues) with the reason each was left, so a green changelog
-is never mistaken for a clean codebase.
+_Nothing yet._
+
+## [0.5.8] — 2026-12-03
+
+A hardening release across the whole pipeline. Every fix below was found by a
+full audit of the data, duplication, reliability, observability, security and
+test surfaces, and every one has a test that fails against the previous code.
 
 **No breaking changes.** No schema change, no new required configuration, no
-Nightscout field rename. The one config-visible change is `CARELINK_SGV_LIMIT`
-defaulting to 288 instead of 24 — a no-op for any deployment that already sets it.
+Nightscout field rename, no re-login. The one config-visible change is
+`CARELINK_SGV_LIMIT` defaulting to 288 instead of 24 — a no-op for any
+deployment that already sets it.
+
+Three fixes changed what the bridge DOES with your data, and are worth reading
+even if you read nothing else: the unit decision (#238), the marker timestamp
+(#251), and the frozen-200 endpoint search (#295).
 
 ### Fixed
 
@@ -1937,7 +1945,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.8...HEAD
+[0.5.8]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.4...v0.5.5
