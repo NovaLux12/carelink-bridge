@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { LoginData } from '../src/types/carelink.js';
 import {
   writeLoginDataAtomic,
@@ -191,9 +192,96 @@ describe('atomic write uses platform open flags, not hardcoded octals', () => {
     // Not an assertion about specific numbers — a fingerprint. When this test
     // fails on a new platform, the diff shows which constant moved.
     const { O_CREAT, O_WRONLY, O_EXCL } = fs.constants;
-    const fingerprint = `${process.platform}: O_CREAT=${O_CREAT} O_WRONLY=${O_WRONLY} O_EXCL=${O_EXCL}`;
-    expect(fingerprint).toMatch(/^[a-z0-9]+: O_CREAT=\d+ O_WRONLY=\d+ O_EXCL=\d+$/);
+    console.log(
+      `[atomic-write] ${process.platform}: O_CREAT=${O_CREAT} O_WRONLY=${O_WRONLY} O_EXCL=${O_EXCL}`,
+    );
+    // Deliberately NO regex over the string above.
+    //
+    // This used to assert `fingerprint` matched
+    // /^[a-z0-9]+: O_CREAT=\d+ O_WRONLY=\d+ O_EXCL=\d+$/ — over a string the
+    // test had just built from `fs.constants` with template literals. It could
+    // not fail on any platform: the platform name is `[a-z0-9]+` by
+    // construction and every `\d+` was formatting an integer that `fs.constants`
+    // always supplies. It read like a cross-platform guard and was a tautology.
+    //
+    // The real guard is the source-text check below, which is the only thing
+    // that can fail on the regression this whole file exists for: someone
+    // reintroducing `const O_CREAT = 0o100`.
+    expect(O_CREAT).toBeGreaterThan(0);
+    expect(O_WRONLY).toBeGreaterThan(0);
+    expect(O_EXCL).toBeGreaterThan(0);
   });
+});
+
+/**
+ * SOURCE-TEXT guard for the hardcoded-octal regression.
+ *
+ * WHY A TEXT SCAN AND NOT A BEHAVIOUR TEST
+ * ----------------------------------------
+ * Every behavioural test in this file passes on Linux with the bug present,
+ * because 0o100 / 0o200 ARE the Linux values — that is how the bug shipped. The
+ * only test that could fail is one running on macOS, and that is one job, on
+ * tags, on capacity-constrained runners. A structural guard runs everywhere and
+ * fails on the REGRESSION PATTERN itself: the module must take the flags from
+ * `fs.constants` and must not declare its own numeric copy.
+ *
+ * Same technique, same rationale as `test/data-path-guard.test.ts`: when the
+ * defect is "a new/edited call site stops using the correct source", no unit
+ * test on the correct code path can see it. Comments are stripped first,
+ * because the fix's own WHY comment quotes the old octals — a naive scan would
+ * find the explanation and call it a regression.
+ */
+const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+
+function readCode(rel: string): string {
+  return fs
+    .readFileSync(path.join(SRC, rel), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
+
+describe('atomic write flags come from fs.constants, not a hardcoded copy', () => {
+  // Both atomic writers carried the same bug independently; both must be
+  // covered, because the macOS job only runs this file and only `token.ts` was
+  // exercised by it.
+  const writers = ['carelink/token.ts', 'persistent-state.ts'];
+
+  it('found the writers to scan (the guard is not vacuous)', () => {
+    for (const rel of writers) {
+      expect(fs.existsSync(path.join(SRC, rel)), `${rel} moved — update this guard`).toBe(true);
+    }
+  });
+
+  for (const rel of writers) {
+    describe(rel, () => {
+      it('destructures the three create flags from fs.constants', () => {
+        expect(readCode(rel)).toMatch(
+          /const\s*\{\s*O_CREAT\s*,\s*O_WRONLY\s*,\s*O_EXCL\s*\}\s*=\s*fs\.constants\s*;/,
+        );
+      });
+
+      it('opens the temp file with those names (the constants are actually used)', () => {
+        // Destructuring without using the names would be a dead import; the
+        // flags must reach `openSync`.
+        expect(readCode(rel)).toMatch(
+          /openSync\([^)]*O_CREAT\s*\|\s*O_WRONLY\s*\|\s*O_EXCL/,
+        );
+      });
+
+      it('declares no local numeric copy of a create flag', () => {
+        // The exact pre-fix shape: `const O_CREAT = 0o100;`.
+        expect(readCode(rel)).not.toMatch(
+          /\b(?:const|let|var)\s+(?:O_CREAT|O_WRONLY|O_EXCL|O_TRUNC)\s*(?::\s*\w+\s*)?=/,
+        );
+      });
+
+      it('passes no bare numeric literal as an open flag', () => {
+        // The other way to regress: inlining the number at the call site,
+        // `openSync(tmp, 0o100 | 0o1 | 0o200, ...)`.
+        expect(readCode(rel)).not.toMatch(/openSync\([^)]*,\s*0o?[0-9]/);
+      });
+    });
+  }
 });
 
 /**
