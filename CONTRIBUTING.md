@@ -69,6 +69,29 @@ These are not negotiable:
   test. New feature? Add a test that exercises it. Refactor
   with no behaviour change? Don't open the PR (see
   "out of scope" below).
+- **A regression test must fail on the old code.** A test that
+  passes before and after the fix is documentation, not a guard.
+  Prove it: stash or revert the source change, run the test, watch
+  it go red with the *specific* wrong value (not just "throws"),
+  then restore. If it cannot be made to fail, say so in the PR and
+  explain why — sometimes the defect is genuinely unobservable from
+  a unit test, and that is a finding in itself. This is the rule
+  that would have caught several defects the suite was green
+  through.
+- **Run the CI steps, not just the tests.** `./scripts/ci-local.sh`
+  runs exactly what `.github/workflows/ci.yml` runs. `npm test`
+  alone is a weaker claim: CI also builds `dist/`, proves the
+  entrypoints the Dockerfile and systemd unit name actually
+  resolve and load, builds and *executes* the single-file bundle,
+  and checks `package.json` and `package-lock.json` agree. Each of
+  those has caught a real defect that typecheck + test stayed green
+  through.
+- **Don't change the treatment `_id` derivation casually.** The id
+  *is* the de-duplication key. Any change re-inserts every
+  historically stored treatment as a new row on the next poll,
+  because the re-send carries a new id for an event already there.
+  If a fix needs a new scheme, it needs a migration plan (or a
+  dual-id bridge) in the same PR. See #237 for the analysis.
 - **Don't introduce new dependencies without justification.**
   Each one is a security review cost. See
   [ADR 0005](./docs/adr/0005-dependency-minimalism.md) for

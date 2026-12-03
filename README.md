@@ -83,6 +83,15 @@ contributors, plus the live CareLink API surface — which
 hosts are the patient API and which are not (note the
 reports API is on `medtronic.eu`, **not** `minimed.eu`).
 
+**It is running but no data is arriving** —
+[docs/OPERATIONS.md](./docs/OPERATIONS.md). Start here before
+reading any code. Covers the failure modes where the process stays up and
+the logs stay calm while nothing lands, what each one looks like in
+`/healthz` and `/metrics`, and how to tell a genuinely idle bridge from a
+stalled one. The short version: **a successful fetch is not fresh data** —
+`carelink_fetches_total` climbing means nothing on its own;
+`carelink_data_age_seconds` is the number that answers the question.
+
 **I want to contribute a change** —
 [CONTRIBUTING.md](./CONTRIBUTING.md). Workflow, ground rules,
 release process.
