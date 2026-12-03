@@ -77,11 +77,14 @@ describe('graceful stop waits for the loop to finish (#279)', () => {
 });
 
 describe('the forced paths exist so a stop can never hang (#279)', () => {
-  it('a second signal forces a non-zero exit', () => {
+  it('a second signal exits 0, because the unit restarts on FAILURE only', () => {
+    // `Restart=on-failure` in the systemd unit. A non-zero exit during a stop
+    // would be read as a crash and relaunch the service — the opposite of what
+    // `systemctl stop` asked for, and a restart loop if the stop repeats.
     const h = harness();
     h.controller.signal('SIGTERM');
     h.controller.signal('SIGTERM');
-    expect(h.exit).toHaveBeenCalledWith(1);
+    expect(h.exit).toHaveBeenCalledWith(0);
   });
 
   it('the backstop fires if the loop never returns', () => {
@@ -91,7 +94,8 @@ describe('the forced paths exist so a stop can never hang (#279)', () => {
     h.controller.signal('SIGTERM');
     expect(h.exit).not.toHaveBeenCalled();
     h.fireBackstop();
-    expect(h.exit).toHaveBeenCalledWith(1);
+    // Also 0 — a wedged loop is still an orderly stop, not a failure.
+    expect(h.exit).toHaveBeenCalledWith(0);
   });
 
   it('a clean exit cancels the backstop', () => {

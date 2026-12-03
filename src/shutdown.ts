@@ -107,7 +107,8 @@ export function createShutdown(hooks: ShutdownHooks, options: ShutdownOptions): 
         // Second signal: the operator wants out. Say so, then exit non-zero so
         // an init system can tell this apart from a clean stop.
         hooks.onForced('second-signal');
-        options.exit(1);
+        // 0, not 1: see the Restart=on-failure note above.
+        options.exit(0);
         return;
       }
 
@@ -123,7 +124,10 @@ export function createShutdown(hooks: ShutdownHooks, options: ShutdownOptions): 
           // The loop never returned. Better an exit with a log line than a
           // SIGKILL with none — systemd gives us until TimeoutStopSec.
           hooks.onForced('backstop');
-          options.exit(1);
+          // 0, not 1: a wedged loop is still an orderly stop. Exiting non-zero
+          // here would make systemd relaunch a service the operator just asked
+          // to stop.
+          options.exit(0);
         }, backstopMs);
       }
     },
