@@ -15,6 +15,7 @@ import { buildDiscoveryUrl, DISCOVERY_APP_VERSION } from '../discovery.js';
 import { incTokenRefresh } from '../metrics.js';
 import { logPayloadCensus } from '../payload-census.js';
 import { assertUserInfoShape } from '../login-errors.js';
+import { payloadAge, fresherPayload } from './freshness.js';
 import { assertVendorHost } from '../vendor-hosts.js';
 import { siblingDataFile } from '../data-paths.js';
 import type { CareLinkData, CareLinkUserInfo, CareLinkPatientLink, CareLinkCountrySettings, DiscoverResponse } from '../types/carelink.js';
@@ -461,6 +462,10 @@ export class CareLinkClient {
       // Fall through to standard carepartner flow
     }
 
+    // The newest STALE payload seen, kept as a floor so this change can only
+    // improve on first-200-wins (see payloadAge()).
+    let staleFallback: CareLinkData | undefined;
+
     // Standard carepartner flow: BLE endpoint with multi-version fallback
     logger.log('Fetching country settings from:', this.urls.countrySettings);
     const settingsResp = await this.axiosInstance.get<CareLinkCountrySettings>(this.urls.countrySettings);
@@ -505,12 +510,49 @@ export class CareLinkClient {
           headers: { 'Content-Type': 'application/json' },
         });
         if (resp.status === 200) {
-          logger.log('GET data (as carepartner)', endpoint);
-          return resp.data;
+          // ⚠ A 200 DOES NOT MEAN THIS ENDPOINT SERVES THIS DEVICE.
+          //
+          // The version the country-settings config hands out is legacy (v6).
+          // For a device family that backend has not been taught about, it
+          // answers 200 with the last records it ever held — frozen at the day
+          // the pump was paired. Returning it immediately meant the newer
+          // endpoints the app itself uses were never reached, and the bridge
+          // logged "Success!" every interval while uploading nothing.
+          //
+          // Same failure class as the 2026-12-02 incident: a successful request
+          // mistaken for useful data. Gate on the payload's OWN clock, which
+          // needs no sync and no local time.
+          const age = payloadAge(resp.data);
+          if (age.fresh) {
+            logger.log('GET data (as carepartner)', endpoint);
+            return resp.data;
+          }
+          logger.warn(
+            `carepartner endpoint answered 200 with a ${Math.round(age.ageMinutes ?? 0)}-min-old payload — ` +
+              `treating as frozen, trying the next version`,
+            { component: 'fetch', endpoint, ageMinutes: age.ageMinutes },
+          );
+          // Keep it as a FLOOR. If no endpoint has current data, returning the
+          // newest stale payload is exactly what the old first-200-wins code
+          // did, so this change can only improve on it, never regress.
+          staleFallback = fresherPayload(staleFallback, resp.data);
         }
       } catch {
         logger.log('Endpoint failed:', endpoint);
       }
+    }
+
+    if (staleFallback) {
+      // Every endpoint answered 200 with frozen data. Returning the newest of
+      // them preserves the old behaviour while the warning above records that
+      // the data is not current — the transform layer's own staleness gate will
+      // refuse it, which is the correct outcome.
+      logger.warn(
+        'All carepartner endpoints returned stale payloads — returning the freshest and letting the ' +
+          'staleness gate refuse it',
+        { component: 'fetch' },
+      );
+      return staleFallback;
     }
 
     throw new Error('All carepartner data endpoints failed');
