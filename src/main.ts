@@ -186,11 +186,16 @@ if (config.metricsPort > 0) {
 // flight — a Nightscout POST can take 30 s, systemd allows 15.
 const shutdown = createShutdown(
   {
-    onSignal: (signal) =>
+    onSignal: (signal) => {
       logger.info(`Received ${signal} — finishing the current poll (max 10s)`, {
         component: 'bridge',
         signal,
-      }),
+      });
+      // Wake `sleep()` so an idle loop notices immediately. Without this the
+      // stop waits up to the full poll interval (300 s) — see the note on
+      // `abortSignal`. systemd's TimeoutStopSec is 15 s.
+      abortSignal.aborted = true;
+    },
     onForced: (reason) =>
       logger.error(
         reason === 'second-signal'
@@ -212,6 +217,13 @@ const shutdown = createShutdown(
 function isShuttingDown(): boolean {
   return shutdown.isShuttingDown();
 }
+
+/**
+ * Wakes `sleep()` early when a stop is requested (#279).
+ *
+ * Read-only for the loop; written only by `onSignal` below.
+ */
+let abortSignal: { aborted: boolean } = { aborted: false };
 
 process.on('SIGTERM', () => shutdown.signal('SIGTERM'));
 process.on('SIGINT', () => shutdown.signal('SIGINT'));
@@ -283,7 +295,17 @@ async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean>
 }
 
 async function requestLoop(): Promise<void> {
-  const abortSignal = { aborted: false };
+  // ⚠ THIS FLAG MUST BE SET ON A STOP REQUEST (#279).
+  //
+  // It was created here and read by `sleep()`, but nothing ever set it — so a
+  // signal arriving during the inter-poll delay left the loop sleeping for the
+  // full interval (300 s by default) before it noticed the stop. systemd's
+  // TimeoutStopSec is 15 s, so the process was SIGKILLed long before then and
+  // the "graceful" path never ran at all.
+  //
+  // Hoisted to module scope so the signal handler can reach it; the loop is the
+  // only reader, and it only ever reads.
+  abortSignal = { aborted: false };
 
   while (!isShuttingDown()) {
     const t0 = Date.now();
