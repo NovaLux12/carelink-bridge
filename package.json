@@ -30,7 +30,8 @@
     "verify:image": "bash scripts/verify-image.sh",
     "bundle": "node scripts/bundle.mjs",
     "sea": "node scripts/sea.mjs",
-    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "find:duplicates": "node scripts/find-duplicate-treatments.mjs"
   },
   "license": "MIT",
   "keywords": [
