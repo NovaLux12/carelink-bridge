@@ -37,10 +37,22 @@ dependency), write an ADR in `docs/adr/` first. The
    issue. No → research finding.
 2. Fork the repo, create a branch.
 3. Make the change.
-4. Make sure `npm test` and `npm run typecheck` pass. (`npx tsc --noEmit`
-   on its own does not typecheck test files — use the script.)
+4. Run `npm run verify`. That runs **exactly** the steps `ci.yml` runs —
+   typecheck (both tsconfigs), the suite, `build`, the dist-entrypoint check,
+   the bundle (which builds *and executes* it), and the
+   package.json/package-lock.json guard. A green `npm test` is a weaker claim:
+   each of the other four has caught a defect the suite stayed green through.
+   (`npx tsc --noEmit` on its own does not typecheck test files — use the
+   script.)
 5. Open a PR against `main`. CI runs on Node 22 and 24.
 6. Wait for review. We'll try to respond within a week.
+
+`.nvmrc` pins 22.12.0, the floor `engines.node` declares. `nvm use` picks it up;
+CI's `ci (22)` leg runs on that major.
+
+Nothing in this repo needs a native toolchain, a database or a network.
+`npm ci && npm run verify` is the whole setup, and it works offline except for
+the `cross-links` job.
 
 ## Ground rules
 
@@ -201,11 +213,24 @@ job — not a later phase's.
 
 For every release:
 
-1. Bump `version` in `package.json` and run
-   `npm install --package-lock-only` to sync the lockfile.
-2. Move the `[Unreleased]` items in CHANGELOG.md into a new
-   dated version section and update the compare links at the
-   bottom.
+1. **Write the CHANGELOG prose first.** A `## [X.Y.Z] — YYYY-MM-DD` section with
+   at least three non-empty lines. This cannot be automated and it is the one
+   step everything else depends on: `release.yml` extracts this section verbatim
+   as the GitHub release body, and refuses to publish a section with fewer than
+   three lines.
+2. **Run `npm run release:prepare -- --version X.Y.Z`.** It rewrites every
+   version carrier — `package.json`, both fields in `package-lock.json`,
+   `carelink_bridge/config.yaml`, the HA Dockerfile's `FROM` tag, and the
+   CHANGELOG's `[Unreleased]`/compare-link block — then verifies the result with
+   `check-version-sync.mjs --tag vX.Y.Z --release`. It refuses to run before the
+   CHANGELOG section exists, and it does **not** commit, tag or push.
+
+   Those five files are together because every historical release defect was one
+   of them being forgotten: v0.1.1/v0.1.2 shipped with `package.json` at 0.1.0;
+   v0.5.4 shipped with the HA pin still reading 0.5.3, so an app published under
+   it would have installed the previous version's code; and `[Unreleased]` still
+   compared `v0.5.3...HEAD` four releases later, so it listed already-released
+   changes. Doing them by hand is how that happened.
 3. **Run the vendor-surface regression suite: `npm run drift:check`.**
    It executes
    [`regression/hurl/run.sh`](https://github.com/NovaLux12/carelink-api-research/blob/main/regression/hurl/run.sh)
@@ -248,6 +273,8 @@ silent ones have caused every historical release defect.
 |---|---|---|
 | package.json / package-lock version agree | yes | `ci.yml` ("versions agree") |
 | package.json version == the tag | yes | `release.yml` **and** `docker.yml` — a mismatch fails before any image is published |
+| HA app `version:` and Dockerfile `FROM` == the tag | yes | `release.yml` (`check-version-sync.mjs --release`) |
+| CHANGELOG `[Unreleased]`/compare links are current | yes | `release.yml` (`check-version-sync.mjs --release`) |
 | Tag is `vX.Y.Z` | yes | `release.yml` |
 | Tag commit is an ancestor of `main` | yes | `release.yml` |
 | CHANGELOG has a non-empty `## [X.Y.Z]` section | yes | `release.yml` (literal match, so `## [0X4Y2]` cannot stand in for `0.4.2`) |

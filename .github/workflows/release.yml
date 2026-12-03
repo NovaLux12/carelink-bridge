@@ -52,6 +52,26 @@ jobs:
           echo "tag=${GITHUB_REF_NAME#v}"
           node scripts/check-version-sync.mjs --tag "$GITHUB_REF_NAME"
 
+      # The carriers `package.json` does not own: the HA app's `version:` and its
+      # Dockerfile `FROM ...:<tag>`, plus the CHANGELOG's compare-link block.
+      #
+      # Separate from the step above because those three are correct at tag time
+      # and WRONG during the bump PR (the `FROM` pin can only name an image that
+      # exists, and during the bump it is the previous release's). So this is
+      # release-path-only, which is exactly when it can be true.
+      #
+      # Measured 2026-11-30: v0.5.4 shipped with `carelink_bridge/config.yaml` and
+      # its Dockerfile still reading `0.5.3`, so an HA app published under that
+      # release would have installed the previous version's code. And
+      # `[Unreleased]` still compared `v0.5.3...HEAD` four releases later, so it
+      # listed already-released changes while `0.5.4`–`0.5.7` had no link
+      # definition at all. Neither was visible to any check, because the version
+      # guard only reads package.json and package-lock.json.
+      #
+      # RED IF: any of those four disagree with the version being tagged.
+      - name: release carriers agree (HA app pin, image FROM, CHANGELOG links)
+        run: node scripts/check-version-sync.mjs --release
+
       # A release must be cut from something that actually landed. Tagging a
       # side branch publishes a commit no PR ever reviewed.
       - name: Tag commit is on main

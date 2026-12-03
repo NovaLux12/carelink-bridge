@@ -100,6 +100,11 @@ release process.
 [ROADMAP.md](./ROADMAP.md). What's shipped, what's gated on
 what, what's out of scope.
 
+**I want to know why a design choice was made** —
+[docs/adr/](./docs/adr/). Thirteen numbered decisions, each with
+the context, the choice, and what would justify reversing it.
+Start with the [index](./docs/adr/README.md).
+
 **I want to report a security issue** —
 [SECURITY.md](./SECURITY.md). Threat model, how to file a
 private advisory.

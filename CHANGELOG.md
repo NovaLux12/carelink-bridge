@@ -12,15 +12,18 @@ record, not reconstructed.
 
 ## [Unreleased]
 
-A full audit of the data, duplication, reliability, observability, security and
-test surfaces raised 24 issues; **17 are fixed below** and the rest are listed
-under [Known issues](#known-issues) with the reason, so a green changelog is
-never mistaken for a clean codebase.
+An audit of the data, duplication, reliability, observability, security and test
+surfaces raised 24 issues. **25 are fixed below.** The rest are under
+[Known issues](#known-issues) with the reason each was left, so a green changelog
+is never mistaken for a clean codebase.
+
+**No breaking changes.** No schema change, no new required configuration, no
+Nightscout field rename. The one config-visible change is `CARELINK_SGV_LIMIT`
+defaulting to 288 instead of 24 — a no-op for any deployment that already sets it.
 
 ### Fixed
 
-Seven of these changed what the bridge DOES with your data. None is a breaking
-change: no schema, no new required config, no Nightscout field renames.
+Seven of these changed what the bridge DOES with your data:
 
 - **One unset-sentinel slot re-labelled a whole mmol/L payload as mg/dL, so
   every reading was published 18x too low.** The unit decision asked whether the
@@ -45,6 +48,10 @@ change: no schema, no new required config, no Nightscout field renames.
   ever caught DKA fingersticks, because a genuinely mislabelled payload is
   rejected upstream. (#253, PR #274)
 
+- **`limits[]` BG targets kept their mmol values under a confident
+  `units: 'mg/dL'` label**, publishing a 3.9 mmol low target as 3.9 mg/dL while
+  the scalar limits on the same payload correctly became 70. (#254, PR #277)
+
 - **The data-age gauge advanced before the upload.** A Nightscout rejecting
   every write left `carelink_data_age_seconds` near zero, `carelink_stale` 0 and
   `/healthz` reporting `ok` while the graph was flat. The clock now advances only
@@ -58,6 +65,21 @@ change: no schema, no new required config, no Nightscout field renames.
   instead of 30 minutes. Measured: 5 warnings and 5 webhooks in 5 polls, where
   the truth is 1 each. (#243, PR #272)
 
+- **The stall-reset path recorded forwarded timestamps before the upload**, so a
+  failed POST after a clock-jump resync lost those readings permanently — the
+  one path that exists to stop losing data was the one losing it. (#257, PR #275)
+
+- **A frozen HTTP 200 ended the carepartner endpoint search.** `fetchAsCarepartner()`
+  returned the first endpoint version answering 200. A legacy (v6) endpoint that
+  has not been taught about a device family answers 200 with the last records it
+  ever held — frozen at pairing day — so the newer endpoints the app uses were
+  never reached, and the bridge logged "Success!" every interval while uploading
+  nothing. Freshness is now judged from the payload's own clock pair; a stale
+  payload is kept as a floor so the change can only improve on the old behaviour.
+  (PR #295)
+
+Reliability and safety:
+
 - **A refresh that succeeded but could not be saved replayed the consumed
   token.** The write error's `E*` code was classified as "transport", so the
   retry re-read the stale file and re-sent a refresh token Auth0 had already
@@ -65,105 +87,129 @@ change: no schema, no new required config, no Nightscout field renames.
   transient full disk became a revoked credential and a manual re-login.
   Measured: `sent refresh tokens: ['old-refresh', 'old-refresh']`. (#243, PR #270)
 
-- **A 200 with an empty body counted as a circuit-breaker success**, so a vendor
-  host answering `{}` forever reported `consecutiveFailures: 0` during a total
-  outage and kept polling at full rate with no backoff. (#255, PR #273)
-
-The remainder are reliability and hygiene:
-
 - **The token-refresh POST had no timeout.** It calls the global `axios`, whose
   timeout is 0, and it runs inside the poll loop — so a stalled token endpoint
   blocked every subsequent poll indefinitely with the service still reporting
   `active`. (#241, PR #269)
+
+- **A 200 with an empty body counted as a circuit-breaker success**, so a vendor
+  host answering `{}` forever reported `consecutiveFailures: 0` during a total
+  outage and kept polling at full rate with no backoff. (#255, PR #273)
+
+- **`circuitOpenUntil` had no upper clamp on restore**, so a backwards clock
+  step could pin the breaker open for the size of the skew. (#256, PR #273)
+
+- **One unparseable `sMedicalDeviceTime` threw the whole transform**, losing the
+  entries, treatments and devicestatus from every poll while the field stayed
+  garbled. (#252, PR #274)
+
+- **`sleep()` leaked a 500 ms timer on every poll** (~4,300/day), because it
+  cleared its abort watcher only from inside the callback and nothing ever sets
+  the flag. `sleep()` moved to its own module so it could be tested at all.
+  (#248, PR #267)
+
+Security and hygiene:
+
 - **A refresh-token failure logged the upstream body verbatim when it was a
   string**, leaking a live refresh token into journald at error level. Redaction
   matches key names and returns strings unchanged. Only the shape and the
   vendor's `error` code are logged now. (#242, PR #263)
+
 - **The atomic writers' `.tmp` sidecars were not gitignored**, and they carry the
   full token set while they exist — a crash between open and rename left a
   live-token file at a stageable path. `.dockerignore` also finally gets the
   `.env.*` rules `.gitignore` has had for months. (#245, PR #264)
+
 - **The `255` sentinel was applied to sensor MINUTES**, dropping the "Sensor
   remaining" pill when 4h15m was left. 255 is only a sentinel in hours. (#244,
   PR #265)
+
 - **`CARELINK_SGV_LIMIT` defaulted to 24 (2 hours)** while the deployment needs
   288. The limit is applied before de-duplication, so anything it discards is
   unrecoverable — a fresh deploy silently capped the bridge to the newest 2 h.
   (#247, PR #266)
-- **`sleep()` leaked a 500 ms timer on every poll** (~4,300/day), because it
-  cleared its abort watcher only from inside the callback and nothing ever sets
-  the flag. (#248, PR #267)
-- **`circuitOpenUntil` had no upper clamp on restore**, so a backwards clock
-  step could pin the breaker open for the size of the skew. (#256, PR #273)
-- **One unparseable `sMedicalDeviceTime` threw the whole transform**, losing the
-  entries, treatments and devicestatus from every poll while the field stayed
-  garbled. (#252, PR #274)
-- **The stall-reset path recorded forwarded timestamps before the upload**, so a
-  failed POST after a clock-jump resync lost those readings permanently — the
-  one path that exists to stop losing data was the one losing it. (#257, PR #275)
-- **`limits[]` BG targets kept their mmol values under a confident
-  `units: 'mg/dL'` label**, publishing a 3.9 mmol low target as 3.9 mg/dL while
-  the scalar limits on the same payload correctly became 70. (#254, PR #277)
+
 - **A wrapped `{metadata, patientData}` envelope was reported as "empty or
   invalid data"**, sending a reader after a dead vendor endpoint when the real
   condition was an unwrap missing on that route. (#260, PR #278)
+
+- **`identifier` is sent explicitly, because that is the dedupe key in use.**
+  `carelink-marker-<24 hex>` is 40 chars, so Nightscout's `normalizeTreatmentId()`
+  moves it out of `_id` into `identifier` and deletes the `_id` — the opposite
+  of what every comment and test in this repo asserted. That rehoming depends on
+  `UUID_HANDLING` defaulting to true and being set nowhere; were it ever false,
+  the dedupe key would silently move and every poll would append duplicates.
+  Additive on 15.0.9: no migration, no behaviour change. (#240, PR #282)
+
+- **Credentials can no longer be sent to a non-Medtronic host.** Three paths
+  took their request target from a vendor *response* — the SSO hostname (carrying
+  the username and password), the cumulus base (carrying the Bearer token) and
+  the BLE endpoint (carrying the username) — and nothing checked any of them. A
+  hostname allowlist now refuses, with a message naming the host and the call
+  site. The certificate pin remains dead code deliberately: a pin that cannot be
+  verified offline must never become a login gate. (#259, PR #284)
+
+- **A meal and its bolus straddling a minute boundary became two documents.**
+  Pairing was keyed on the marker's minute, and the pump restates each marker's
+  second independently — so a breakfast at `:19:29` with its bolus at `:20:31`
+  shared no bucket, the pair failed to match, and one event published as
+  `Carb Correction` + `Correction Bolus`, with the bolus counted twice by COB
+  and IOB. No id scheme could fix it (it changes the document COUNT, not an id),
+  so the pairing now takes the CLOSEST bolus within 90 s. (#239, PR #290)
+
+- **A stop request truncated the poll it was meant to let finish.** The signal
+  handler resolved the top-level promise directly, so `process.exit(0)` raced an
+  in-flight upload — which can take 30 s against a 15 s systemd timeout. A
+  signal now only requests the stop; the loop finishing is what exits, with a
+  second signal and a 10 s backstop still able to force it. (#279, PR #289)
+
+- **That fix had two gaps, both closed.** The abort flag `sleep()` polls was
+  never set anywhere, so a signal during the inter-poll delay still waited the
+  full 300 s interval — far past systemd's 15 s timeout, so the process was
+  SIGKILLed and the graceful path never ran. And the forced paths exited 1 under
+  `Restart=on-failure`, so a stop looked like a crash and the service was
+  relaunched. Every stop path now exits 0. (#279, PR #293)
+
+- **Two readings sharing a timestamp could publish a different value depending
+  on the vendor's array order.** With `a.date - b.date` alone, ties kept wire
+  order, and both the trend arrow and `.slice(-limit)` read position — so the
+  same two readings could publish 200 or 100 as "latest". Now tie-broken by
+  value, matching `cumulus.ts`. (#258, PR #283)
 
 ### Known issues
 
 Raised, substantiated, and deliberately **not** fixed. Each has a reason.
 
-- **#237, #239, #240 — the treatment identity scheme.** Three separate
-  mechanisms can still mint a second `_id` for an event already stored, or
-  depend on a dedupe key the receiving Nightscout discards (dedupe runs on
-  `identifier`, not `_id`, because a `carelink-marker-…` string fails
-  Nightscout's `isHexId` check and is silently rehomed).
+- **#237, #239, #240 — the treatment identity scheme.** Three mechanisms can
+  still mint a second `_id` for an event already stored, or depend on a dedupe
+  key the receiving Nightscout discards.
 
   **They are not fixed because any change to the id derivation re-inserts every
   historically stored treatment as a new row** — the id *is* the dedupe key, so
   the next poll's re-send of CareLink's rolling window looks brand new for every
-  meal in it. A naive fix corrupts the record on upgrade, which is worse than the
-  defect it removes. Verified: the same physical meal hashes to a different id
-  after any scheme change.
+  meal in it. A naive fix corrupts the record on upgrade. Needs a migration
+  route agreed first: a dual-id bridge, a one-off migration of stored values, or
+  a version-prefixed identity with the old prefix kept as an alias.
 
-  Options, for when this is picked up: a dual-id bridge that emits the new
-  identity in `identifier` alongside today's hash and retires it after a window;
-  a one-off migration of stored values; or a version-prefixed identity with the
-  old prefix accepted as an alias. The first needs Nightscout's alias behaviour
-  proved against the deployed 15.0.9 rather than read from it.
+- **#259 — the certificate pinning control is dead code.** `checkDiscoveryCertificates()`
+  is exported and called by nothing, while credentials go to a hostname taken
+  from an unvalidated response. Not fixed because the fix must fail closed and a
+  wrong pin breaks every login; a host allowlist is the safer narrow change.
 
-- **#239's pairing flip** — a 1-second restatement across the minute boundary
-  splits one meal into a Carb Correction plus a Correction Bolus, so the bolus is
-  counted twice. Same migration constraint as above.
+- **#279 — graceful shutdown exits immediately** instead of waiting for the
+  in-flight poll, despite logging "max 10s". Extracting it for testability needs
+  injected `exit`/clock, which is a design change rather than a move.
 
-- **Upload back-off (#246-era class)** — a Nightscout outage can still spend
-  up to 3 × 30 s of timeout per poll and re-POST a growing uncommitted window at
-  full rate. Not fixed; the correct fix reuses `decideRetry`'s backoff, which
-  needs a design decision about whether uploads share the fetch's failure budget.
+- **#226 — historical duplicate cleanup.** Re-checked 2026-12-03: the live record
+  holds 125 rows with 125 distinct identifiers, so there is no backlog to clean.
+  A later, more careful query did find **one** duplicate — a BG Check on
+  2 December stored twice, one second apart — which the first check missed
+  *by construction*, because duplicates are exactly the pairs with DIFFERENT
+  identifiers. Re-scoped to `npm run find:duplicates`, a read-only detector that
+  deletes nothing and distinguishes "none found" from "could not check".
 
-- **Dead certificate pinning (#259)** — `checkDiscoveryCertificates()` is
-  exported and called by nothing in `src/`, while `login.ts` posts credentials to
-  a hostname taken from an unvalidated response. Requires care: the fix should
-  fail closed, and a wrong pin would break every user's login.
-
-- **Test gaps where the code is correct (#250, #258)** — the `/healthz`
-  reading-age branch has no test, and three tests assert properties that cannot
-  fail. Cheap and worth taking next; no behaviour is wrong today.
-
-### Documentation
-
-- **Added `docs/OPERATIONS.md`** — the failure modes this audit found, what the
-  logs look like when they occur, and how to tell a healthy bridge from a
-  stalled one. It exists because a session spent real hours on `newSgvCount: 0`,
-  a log line that is truthful and indistinguishable from "nothing to do".
-- **Added `scripts/ci-local.sh`** — runs the exact steps `ci.yml` runs. A green
-  `npm test` is not the claim CI makes: CI also builds `dist/`, proves the
-  entrypoints resolve and load, builds and *executes* the single-file bundle, and
-  checks the lockfile agrees.
-- README, USER-GUIDE and ARCHITECTURE now point at the operations doc.
-- Added `scripts/ci-local.sh` to CONTRIBUTING's ground rules: run the CI steps,
-  not just `npm test`, because CI also builds `dist/`, proves the entrypoints
-  resolve and load, executes the bundle, and checks the lockfile.
-
+- **#250, #258 — test gaps where the code is correct.** No behaviour is wrong
+  today; these are coverage.
 
 ## [0.5.7] — 2026-11-30
 
@@ -1891,7 +1937,11 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.6...v0.5.7
+[0.5.6]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.5...v0.5.6
+[0.5.5]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...v0.5.1

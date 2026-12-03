@@ -12,6 +12,7 @@ import { writeLoginDataAtomic } from './carelink/token.js';
 import { siblingDataFile, isBundledBuild } from './data-paths.js';
 import { selectAuth0ConfigUrl } from './login-errors.js';
 import { DISCOVERY_APP_VERSION, buildDiscoveryUrl } from './discovery.js';
+import { assertVendorHost } from './vendor-hosts.js';
 import * as logger from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -107,6 +108,14 @@ async function resolveAuth0Config(isUS: boolean): Promise<{ ssoConfig: Auth0SSOC
   logger.info('Fetching Auth0 SSO config...', { component: 'login' });
   const ssoResp = await axios.get<Auth0SSOConfig>(ssoUrl);
   const ssoConfig = ssoResp.data;
+
+  // ⚠ A credential is about to be POSTed to this host (#259).
+  //
+  // `ssoConfig` came from a vendor RESPONSE, so this hostname is not ours to
+  // trust. Without this check a poisoned discovery document could name any host
+  // and receive the CareLink username and password. See vendor-hosts.ts for why
+  // an allowlist, not the certificate pin.
+  assertVendorHost(ssoConfig.server.hostname, 'Auth0 SSO config (src/login.ts)');
 
   let baseUrl = 'https://' + ssoConfig.server.hostname;
   if (ssoConfig.server.port && ssoConfig.server.port !== 443) {

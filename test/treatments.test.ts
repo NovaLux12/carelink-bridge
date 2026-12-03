@@ -680,21 +680,35 @@ describe('mapMarkers', () => {
   });
 
   describe('scale', () => {
-    it('is not quadratic: 10,000 markers at one index map without stalling', () => {
-      // A nested scan over the bolus bucket per meal would be O(n²) here.
-      // Asserted as a wall-clock budget, which is deliberately loose — the
-      // failure mode is seconds-to-minutes, not milliseconds.
+    it('pairs 10,000 markers at one index without losing or duplicating insulin', () => {
+      // CONSERVATION ONLY. There used to be `expect(elapsed).toBeLessThan(2000)`
+      // here under the name "is not quadratic", and it did not test that:
+      // measured on this machine, a genuinely quadratic 5000×5000 pairing ran in
+      // 12 ms — 166× under the budget. A budget that loose cannot fail for the
+      // defect it names; it can only fail because a shared CI runner was busy,
+      // which is a false red on a medical feed's suite.
+      //
+      // The property that DOES matter and is falsifiable is conservation: every
+      // 1 U bolus that went in comes out, exactly once, and the meals still pair
+      // one-to-one. That is what a broken pairing bucket (a Map that overwrote,
+      // or a bolus consumed twice) would break, and it fails deterministically.
+      //
+      // The complexity claim is not asserted here at all. If a quadratic
+      // regression ever bites in production the observable is a slow poll, and
+      // the honest way to guard it is a scaling benchmark (n vs 2n ratio) run
+      // outside the unit suite — not an absolute wall-clock budget chosen 100×
+      // above the failure.
       const markers: unknown[] = [];
       for (let i = 0; i < 5000; i++) markers.push({ index: 280, type: 'MEAL', amount: 10 });
       for (let i = 0; i < 5000; i++) markers.push({ index: 280, type: 'INSULIN', amount: 1 });
-      const started = Date.now();
       const res = mapMarkers(markers, ANCHOR);
-      const elapsed = Date.now() - started;
-      expect(elapsed).toBeLessThan(2000);
-      // Conservation: every bolus is accounted for.
       const insulin = res.treatments.reduce((s, t) => s + ((t.insulin as number) ?? 0), 0);
       expect(insulin).toBe(5000);
       expect(res.treatments.length).toBe(5000);
+      // Nothing was dropped as undatable or swallowed as an unknown type: at
+      // this scale those counts are the difference between "paired" and "lost".
+      expect(res.undatable).toBe(0);
+      expect(Object.keys(res.unmapped)).toEqual([]);
     });
   });
 });
@@ -1094,5 +1108,93 @@ describe('780G BLE marker shape (measured 2026-11-27)', () => {
 
     // The slot is now the FALLBACK, used only when no offset is present.
     expect(markerTimeOrOffset({ index: 280 }, ANCHOR)).toBe(markerTime(280, ANCHOR));
+  });
+});
+
+/**
+ * A meal and its bolus straddling a minute boundary are ONE event (#239).
+ *
+ * The pairing used to be keyed on the marker's minute. The pump restates each
+ * marker's second independently, so a breakfast at :19:59 with its bolus at
+ * :20:00 landed in different buckets, the pair failed to match, and one event
+ * became `Carb Correction` + `Correction Bolus` — two documents, with the bolus
+ * counted twice by anything computing COB or IOB.
+ *
+ * This is NOT an identity bug and no id scheme can fix it: it changes the
+ * document COUNT, and one merged document cannot carry both children's ids.
+ */
+describe('a meal pairs with its bolus across a minute boundary (#239)', () => {
+  const at = (iso: string) => Date.parse(iso);
+  // The default resolver understands only `relativeOffset`/`index`; production
+  // passes the `dateTime`-preferring one, so these fixtures do the same.
+  const byDateTime = (m: { dateTime?: string }): number | null =>
+    typeof m.dateTime === 'string' ? Date.parse(m.dateTime) : null;
+
+  it('produces ONE event when the pair straddles the boundary', () => {
+    const res = mapMarkers(
+      [
+        // 62 s apart, either side of the MINUTE-ROUNDING boundary:
+        // :19:29 rounds to :19 and :20:31 rounds to :21. They share no minute
+        // bucket, which is exactly what the old keying could not bridge.
+        { dateTime: '2026-12-02T12:19:29.000Z', type: 'MEAL', amount: 45 },
+        { dateTime: '2026-12-02T12:20:31.000Z', type: 'INSULIN', amount: 4 },
+      ] as Parameters<typeof mapMarkers>[0],
+      at('2026-12-02T12:20:10'),
+      byDateTime,
+    );
+    // One row carrying both carbs and insulin, not a Carb Correction plus a
+    // Correction Bolus.
+    expect(res.treatments).toHaveLength(1);
+    expect(res.treatments[0].eventType).toBe('Meal Bolus');
+    expect(res.treatments[0].carbs).toBe(45);
+    expect(res.treatments[0].insulin).toBe(4);
+  });
+
+  it('still pairs the ordinary same-second case', () => {
+    const res = mapMarkers(
+      [
+        { dateTime: '2026-12-02T12:20:00.000Z', type: 'MEAL', amount: 30 },
+        { dateTime: '2026-12-02T12:20:00.000Z', type: 'INSULIN', amount: 3 },
+      ] as Parameters<typeof mapMarkers>[0],
+      at('2026-12-02T12:20:10'),
+      byDateTime,
+    );
+    expect(res.treatments).toHaveLength(1);
+    expect(res.treatments[0].insulin).toBe(3);
+  });
+
+  it('does NOT steal a bolus from a meal minutes away', () => {
+    // Two unrelated events. The tolerance must not merge them: the closest-wins
+    // rule plus a 90 s window keeps them apart.
+    const res = mapMarkers(
+      [
+        { dateTime: '2026-12-02T12:20:00.000Z', type: 'MEAL', amount: 45 },
+        { dateTime: '2026-12-02T12:26:00.000Z', type: 'INSULIN', amount: 4 },
+      ] as Parameters<typeof mapMarkers>[0],
+      at('2026-12-02T12:26:10'),
+      byDateTime,
+    );
+    const meal = res.treatments.find((t) => t.eventType === 'Carb Correction');
+    const bolus = res.treatments.find((t) => t.eventType === 'Correction Bolus');
+    expect(meal).toBeDefined();
+    expect(bolus).toBeDefined();
+    // Crucially: the bolus was not absorbed into the meal.
+    expect(meal?.insulin).toBeUndefined();
+  });
+
+  it('takes the CLOSEST bolus when two are in range', () => {
+    // Both candidates within tolerance; the nearer one must win, or a meal
+    // could take a dose belonging to the event beside it.
+    const res = mapMarkers(
+      [
+        { dateTime: '2026-12-02T12:20:00.000Z', type: 'MEAL', amount: 45 },
+        { dateTime: '2026-12-02T12:20:20.000Z', type: 'INSULIN', amount: 2 },
+        { dateTime: '2026-12-02T12:21:20.000Z', type: 'INSULIN', amount: 6 },
+      ] as Parameters<typeof mapMarkers>[0],
+      at('2026-12-02T12:21:30'),
+      byDateTime,
+    );
+    const meal = res.treatments.find((t) => t.eventType === 'Meal Bolus');
+    expect(meal?.insulin).toBe(2);
   });
 });

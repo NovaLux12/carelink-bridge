@@ -17,15 +17,58 @@
 ## How was this tested?
 
 <!--
-Describe the tests you ran. For unit tests: which files changed, what cases?
+`npm run verify` runs exactly what ci.yml runs — typecheck, test, build, the
+dist-entrypoint check, the bundle (which builds AND executes it), and the
+package.json/package-lock.json guard. A green `npm test` alone is a weaker
+claim: it misses four checks, and each one has caught a real defect.
 For real-CareLink testing: only do this with your own account, only with credentials
 you control. NEVER commit credentials or logindata.json.
 -->
 
-- [ ] `npm test` passes locally
-- [ ] `npx tsc --noEmit` passes locally
+- [ ] `npm run verify` passes locally (the full CI step list, not just `npm test`)
 - [ ] Tested against real CareLink data (describe above)
 - [ ] Tested against mocked fixtures only
+
+## If this is a bug fix: the failure it fixes
+
+<!--
+This repo's review standard is red-then-green — a regression test OBSERVED
+FAILING for the reason you say it fails, then passing with the fix. Several
+shipped defects were "covered" by tests that could never fail: v0.5.0's
+correctness release removed three assertions that compared the payload to
+itself. Paste the red output verbatim; a summary of it is not the same evidence.
+
+Delete this section for a feature or a docs change.
+-->
+
+```
+# with the fix reverted (or before it):
+<paste the failing assertion / red output here>
+```
+
+What was the *mechanism*? The useful part of a bug report is why the old code
+was wrong, not that it was.
+
+## Invariants this change must not break
+
+<!-- Tick the ones that apply and say how you checked. These are the things that
+have broken before and that CI cannot fully see. -->
+
+- [ ] **Treatment identity is unchanged.** `_id` / `identifier` is the dedupe
+      key on a real Nightscout; changing how it is derived appends duplicate
+      rows for every existing patient unless there is a migration. See
+      `test/treatment-idempotence.test.ts` and the `identifier` note in
+      `src/transform/treatments.ts`. If changed on purpose, say what happens to
+      rows already published.
+- [ ] **No version carrier was left behind.** A release needs `package.json`,
+      both version fields in `package-lock.json`, `carelink_bridge/config.yaml`
+      and the HA Dockerfile's `FROM` tag to agree. `npm run release:prepare --
+      --version X.Y.Z` does all five.
+- [ ] **Nothing stageable holds a secret:** `logindata.json`, `state.json`,
+      `.env*`, and the atomic writers' `.tmp` sidecars are ignored — check
+      `git status` before `git add -A`.
+- [ ] **No new dependency** without an ADR — see
+      [ADR 0005](./docs/adr/0005-dependency-minimalism.md).
 
 ## Upstream relationship
 
@@ -61,9 +104,10 @@ drift:check exit: __
 ## Checklist
 
 - [ ] My change matches the contribution guidelines in CONTRIBUTING.md
-- [ ] I haven't introduced new dependencies without justification
 - [ ] I've added tests for the behaviour change
+- [ ] I've updated the `[Unreleased]` section of CHANGELOG.md
 - [ ] I've updated relevant docs (README, ROADMAP, etc.) if needed
+- [ ] If this is a new architectural choice, an ADR is in `docs/adr/` and indexed
 
 ## Security
 
