@@ -13,7 +13,7 @@ record, not reconstructed.
 ## [Unreleased]
 
 An audit of the data, duplication, reliability, observability, security and test
-surfaces raised 24 issues. **17 are fixed below.** The rest are under
+surfaces raised 24 issues. **22 are fixed below.** The rest are under
 [Known issues](#known-issues) with the reason each was left, so a green changelog
 is never mistaken for a clean codebase.
 
@@ -123,6 +123,28 @@ Security and hygiene:
 - **A wrapped `{metadata, patientData}` envelope was reported as "empty or
   invalid data"**, sending a reader after a dead vendor endpoint when the real
   condition was an unwrap missing on that route. (#260, PR #278)
+
+- **`identifier` is sent explicitly, because that is the dedupe key in use.**
+  `carelink-marker-<24 hex>` is 40 chars, so Nightscout's `normalizeTreatmentId()`
+  moves it out of `_id` into `identifier` and deletes the `_id` — the opposite
+  of what every comment and test in this repo asserted. That rehoming depends on
+  `UUID_HANDLING` defaulting to true and being set nowhere; were it ever false,
+  the dedupe key would silently move and every poll would append duplicates.
+  Additive on 15.0.9: no migration, no behaviour change. (#240, PR #282)
+
+- **Credentials can no longer be sent to a non-Medtronic host.** Three paths
+  took their request target from a vendor *response* — the SSO hostname (carrying
+  the username and password), the cumulus base (carrying the Bearer token) and
+  the BLE endpoint (carrying the username) — and nothing checked any of them. A
+  hostname allowlist now refuses, with a message naming the host and the call
+  site. The certificate pin remains dead code deliberately: a pin that cannot be
+  verified offline must never become a login gate. (#259, PR #284)
+
+- **Two readings sharing a timestamp could publish a different value depending
+  on the vendor's array order.** With `a.date - b.date` alone, ties kept wire
+  order, and both the trend arrow and `.slice(-limit)` read position — so the
+  same two readings could publish 200 or 100 as "latest". Now tie-broken by
+  value, matching `cumulus.ts`. (#258, PR #283)
 
 ### Known issues
 
