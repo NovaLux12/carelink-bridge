@@ -312,3 +312,95 @@ describe('evaluateHealth (pure verdict logic)', () => {
     expect(report.lastSuccessAgeSeconds).toBe(0);
   });
 });
+
+/**
+ * The reading-age branch of `/healthz` (issue #250).
+ *
+ * `evaluateHealth` takes `newestReadingTimestamp` and reports on the OLDER of
+ * the fetch age and the reading age, because a fresh fetch of a stale reading
+ * is a stale feed — CareLink can answer 200 with a payload that has gained no
+ * new slot, which is the 2026-12-02 incident exactly.
+ *
+ * That branch had NO test: `grep newestReadingTimestamp test/` returned zero
+ * hits, every `evaluateHealth` case omitted the field, and deleting lines
+ * 133-141 of `src/observe-server.ts` left the whole suite green. The fix's
+ * user-facing endpoint was its least-tested surface.
+ */
+describe('evaluateHealth() — the reading-age branch (#250)', () => {
+  const NOW = Date.parse('2026-12-02T12:00:00Z');
+  const THRESH = 15 * 60_000;
+  const ago = (min: number): number => NOW - min * 60_000;
+
+  const base = (over: Partial<Parameters<typeof evaluateHealth>[0]> = {}) => ({
+    lastSuccessTimestamp: ago(0.3),
+    consecutiveFailures: 0,
+    circuitOpen: false,
+    staleThresholdMs: THRESH,
+    ...over,
+  });
+
+  it('is stale when the fetch is fresh but the READING is old', () => {
+    // The incident shape: every poll 200, newest reading 30 min old. This is
+    // the case the whole change exists for, and the one that used to read "ok".
+    const r = evaluateHealth(base({ newestReadingTimestamp: ago(30) }), NOW);
+    expect(r.status).toBe('stale');
+    expect(r.dataAgeSeconds).toBe(1800);
+    expect(r.lastSuccessAgeSeconds).toBe(18);
+    // The reported stale age is the READING's, because that is the binding
+    // constraint — reporting the fetch age would say "18 seconds".
+    expect(r.staleForSeconds).toBe(1800);
+  });
+
+  it('is ok when both the fetch and the reading are fresh', () => {
+    const r = evaluateHealth(base({ newestReadingTimestamp: ago(0.3) }), NOW);
+    expect(r.status).toBe('ok');
+    expect(r.dataAgeSeconds).toBe(18);
+  });
+
+  it('is stale when the READING is fresh but the fetch is old', () => {
+    // The mirror case: polling is broken but the last reading it got is recent.
+    const r = evaluateHealth(
+      base({ lastSuccessTimestamp: ago(40), newestReadingTimestamp: ago(1) }),
+      NOW,
+    );
+    expect(r.status).toBe('stale');
+    expect(r.lastSuccessAgeSeconds).toBe(2400);
+  });
+
+  it('falls back to the fetch age when no reading has been seen (pre-#236 behaviour)', () => {
+    // `newestReadingTimestamp` absent must behave exactly as before, so a caller
+    // that has not been updated does not silently become permissive OR strict.
+    const withoutField = evaluateHealth(base(), NOW);
+    const explicitlyNull = evaluateHealth(base({ newestReadingTimestamp: null }), NOW);
+    expect(withoutField.status).toBe('ok');
+    expect(explicitlyNull.status).toBe('ok');
+    expect(withoutField.dataAgeSeconds).toBeNull();
+    expect(explicitlyNull.dataAgeSeconds).toBeNull();
+  });
+
+  it('degrades rather than reporting ok when there has never been a fetch', () => {
+    const r = evaluateHealth(
+      base({ lastSuccessTimestamp: null, newestReadingTimestamp: null }),
+      NOW,
+    );
+    expect(r.status).toBe('degraded');
+    expect(r.staleForSeconds).toBeNull();
+  });
+
+  it('degrades on an open circuit even with fresh data', () => {
+    // Precedence: degraded > stale > ok.
+    const r = evaluateHealth(
+      base({ circuitOpen: true, newestReadingTimestamp: ago(0.3) }),
+      NOW,
+    );
+    expect(r.status).toBe('degraded');
+  });
+
+  it('treats exactly-at-threshold as NOT yet stale', () => {
+    const r = evaluateHealth(
+      base({ lastSuccessTimestamp: NOW - THRESH, newestReadingTimestamp: NOW - THRESH }),
+      NOW,
+    );
+    expect(r.status).toBe('ok');
+  });
+});
