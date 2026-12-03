@@ -13,7 +13,7 @@ record, not reconstructed.
 ## [Unreleased]
 
 An audit of the data, duplication, reliability, observability, security and test
-surfaces raised 24 issues. **22 are fixed below.** The rest are under
+surfaces raised 24 issues. **24 are fixed below.** The rest are under
 [Known issues](#known-issues) with the reason each was left, so a green changelog
 is never mistaken for a clean codebase.
 
@@ -140,6 +140,20 @@ Security and hygiene:
   site. The certificate pin remains dead code deliberately: a pin that cannot be
   verified offline must never become a login gate. (#259, PR #284)
 
+- **A meal and its bolus straddling a minute boundary became two documents.**
+  Pairing was keyed on the marker's minute, and the pump restates each marker's
+  second independently — so a breakfast at `:19:29` with its bolus at `:20:31`
+  shared no bucket, the pair failed to match, and one event published as
+  `Carb Correction` + `Correction Bolus`, with the bolus counted twice by COB
+  and IOB. No id scheme could fix it (it changes the document COUNT, not an id),
+  so the pairing now takes the CLOSEST bolus within 90 s. (#239, PR #290)
+
+- **A stop request truncated the poll it was meant to let finish.** The signal
+  handler resolved the top-level promise directly, so `process.exit(0)` raced an
+  in-flight upload — which can take 30 s against a 15 s systemd timeout. A
+  signal now only requests the stop; the loop finishing is what exits, with a
+  second signal and a 10 s backstop still able to force it. (#279, PR #289)
+
 - **Two readings sharing a timestamp could publish a different value depending
   on the vendor's array order.** With `a.date - b.date` alone, ties kept wire
   order, and both the trend arrow and `.slice(-limit)` read position — so the
@@ -171,8 +185,12 @@ Raised, substantiated, and deliberately **not** fixed. Each has a reason.
   injected `exit`/clock, which is a design change rather than a move.
 
 - **#226 — historical duplicate cleanup.** Re-checked 2026-12-03: the live record
-  holds 120 rows with 120 distinct identifiers and **zero duplicate groups**, so
-  there is nothing to clean. Re-scoped to a monitor for the next occurrence.
+  holds 125 rows with 125 distinct identifiers, so there is no backlog to clean.
+  A later, more careful query did find **one** duplicate — a BG Check on
+  2 December stored twice, one second apart — which the first check missed
+  *by construction*, because duplicates are exactly the pairs with DIFFERENT
+  identifiers. Re-scoped to `npm run find:duplicates`, a read-only detector that
+  deletes nothing and distinguishes "none found" from "could not check".
 
 - **#250, #258 — test gaps where the code is correct.** No behaviour is wrong
   today; these are coverage.
