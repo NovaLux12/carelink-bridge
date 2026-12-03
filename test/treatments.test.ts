@@ -680,21 +680,35 @@ describe('mapMarkers', () => {
   });
 
   describe('scale', () => {
-    it('is not quadratic: 10,000 markers at one index map without stalling', () => {
-      // A nested scan over the bolus bucket per meal would be O(n²) here.
-      // Asserted as a wall-clock budget, which is deliberately loose — the
-      // failure mode is seconds-to-minutes, not milliseconds.
+    it('pairs 10,000 markers at one index without losing or duplicating insulin', () => {
+      // CONSERVATION ONLY. There used to be `expect(elapsed).toBeLessThan(2000)`
+      // here under the name "is not quadratic", and it did not test that:
+      // measured on this machine, a genuinely quadratic 5000×5000 pairing ran in
+      // 12 ms — 166× under the budget. A budget that loose cannot fail for the
+      // defect it names; it can only fail because a shared CI runner was busy,
+      // which is a false red on a medical feed's suite.
+      //
+      // The property that DOES matter and is falsifiable is conservation: every
+      // 1 U bolus that went in comes out, exactly once, and the meals still pair
+      // one-to-one. That is what a broken pairing bucket (a Map that overwrote,
+      // or a bolus consumed twice) would break, and it fails deterministically.
+      //
+      // The complexity claim is not asserted here at all. If a quadratic
+      // regression ever bites in production the observable is a slow poll, and
+      // the honest way to guard it is a scaling benchmark (n vs 2n ratio) run
+      // outside the unit suite — not an absolute wall-clock budget chosen 100×
+      // above the failure.
       const markers: unknown[] = [];
       for (let i = 0; i < 5000; i++) markers.push({ index: 280, type: 'MEAL', amount: 10 });
       for (let i = 0; i < 5000; i++) markers.push({ index: 280, type: 'INSULIN', amount: 1 });
-      const started = Date.now();
       const res = mapMarkers(markers, ANCHOR);
-      const elapsed = Date.now() - started;
-      expect(elapsed).toBeLessThan(2000);
-      // Conservation: every bolus is accounted for.
       const insulin = res.treatments.reduce((s, t) => s + ((t.insulin as number) ?? 0), 0);
       expect(insulin).toBe(5000);
       expect(res.treatments.length).toBe(5000);
+      // Nothing was dropped as undatable or swallowed as an unknown type: at
+      // this scale those counts are the difference between "paired" and "lost".
+      expect(res.undatable).toBe(0);
+      expect(Object.keys(res.unmapped)).toEqual([]);
     });
   });
 });

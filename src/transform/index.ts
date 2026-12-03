@@ -1321,7 +1321,24 @@ function sgvEntries(
   // The cumulus path already sorts upstream; the legacy `connect/data` path
   // does not, and that is the path whose ordering is unverified against a real
   // account. Sorting here makes both paths agree.
-  sgvs.sort((a, b) => a.date - b.date);
+  //
+  // Ties are broken by VALUE, ascending, matching `cumulus.ts` — and this is a
+  // determinism fix, not a cosmetic one. `Array.prototype.sort` is stable, so
+  // with `a.date - b.date` alone the survivors of an equal timestamp keep WIRE
+  // order, and both `sgvs[length - 1]` (the trend arrow) and `.slice(-limit)`
+  // read position. Measured with `limit: 1` on two readings sharing the newest
+  // timestamp (`test/payload-sort.test.ts` pins it):
+  //
+  //   wire [100@T, 200@T] -> published 200
+  //   wire [200@T, 100@T] -> published 100
+  //
+  // Same readings, two different published values, decided by the vendor's
+  // array order. A retry of an identical poll could then publish a different
+  // "latest" glucose. Ascending value puts the HIGHER reading last, so the
+  // latest slot and the trend arrow land on it for either wire order. This
+  // changes behaviour only when two readings share a timestamp — everywhere
+  // else the first comparison decides and the result is unchanged.
+  sgvs.sort((a, b) => a.date - b.date || a.sgv - b.sgv);
 
   // Apply the trend only when the payload's NEWEST slot actually carries a
   // reading.
