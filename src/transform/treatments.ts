@@ -829,8 +829,34 @@ export function mapMarkers(
     const key = identityOf(m, created);
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
+    const id = treatmentId(key, eventType, carbs, insulin, occurrence);
     const t: Record<string, unknown> = {
-      _id: treatmentId(key, eventType, carbs, insulin, occurrence),
+      _id: id,
+      // ⚠ THE DEDUPE KEY ON A REAL NIGHTSCOUT IS `identifier`, NOT `_id` (#240).
+      //
+      // `carelink-marker-<24 hex>` is 40 characters, and Nightscout 15.0.9's
+      // `normalizeTreatmentId()` only accepts a `_id` matching
+      // /^[0-9a-fA-F]{24}$/. Anything else is MOVED to `identifier` and the
+      // `_id` is deleted, so on this server the string below is the identity and
+      // `_id` is cosmetic:
+      //
+      //   if (typeof obj._id === 'string' && !idForms.isHexId(obj._id)) {
+      //     if (env.uuidHandling && !obj.identifier) { obj.identifier = obj._id; }
+      //     delete obj._id;
+      //   }
+      //
+      // That rehoming depends on `UUID_HANDLING`, which defaults to true but is
+      // not set anywhere in this project's deployment. If it were ever false,
+      // the string would stay a string `_id`, the dedupe key would silently
+      // move, and every poll would append duplicates — a latent fault invisible
+      // in configuration. Sending `identifier` ourselves makes the key explicit
+      // and independent of that default.
+      //
+      // Deliberately the SAME value as `_id`, so the two cannot disagree. Sending
+      // a different value would be actively wrong: `upsertQueryFor()` prefers
+      // `identifier` and discards `_id`, so a divergent pair would match on one
+      // and ignore the other.
+      identifier: id,
       eventType,
       created_at: new Date(created).toISOString(),
       // `timestamp` as well as `created_at`, because Loop requires it.
