@@ -657,7 +657,7 @@ public asset, no auth) and are recorded so nobody has to re-derive them:
 | Model codes | Device |
 |-------------|--------|
 | `MMT-1880/1881/1882` | 770G |
-| `MMT-1884, MMT-1884XCU, MMT-1885, MMT-1885XCE, MMT-1886, MMT-1886XCE, MMT-1886XCF` | **780G** — the pump this bridge runs against |
+| `MMT-1884, MMT-1884XCU, MMT-1885, MMT-1885XCE, MMT-1886, MMT-1886XCE, MMT-1886XCF` | **780G** — in use with a 780G + Instinct since 27 Nov 2026 |
 | `MMT-7841` | Guardian 4 Sensor |
 | `MMT-5120` | Simplera Sync |
 | `MMT-5420` + SKUs 78893/78953/78955/78957/78959/78960-01 | Instinct Sensor |
@@ -686,7 +686,7 @@ sends cannot be settled without a token.
 
 **Status: NOT YET ACHIEVED. Not integrated. Not reachable without a
 token.** Recorded here because it is the most promising lead for the
-780G fixture work the [ROADMAP](../ROADMAP.md) now covers from live data.
+780G fixture work that live pump data now supersedes.
 
 `commoncore.medtronic.{eu,com}` serves a reports API
 (`reports-broker/v1/ocl`, `reports-metadata/v1/ocl`) with CSV and PDF

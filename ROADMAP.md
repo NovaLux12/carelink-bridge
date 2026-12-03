@@ -111,11 +111,12 @@ for the full rationale.
 - [x] `deploy/nightscout-docker-compose.yml` — Nightscout + mongo + cloudflared stack
 
 **Why this phase jumped the queue:** the maintainer's 780G
-pump is expected in November 2026. Deployment prep was
-shipped early so the bridge can be live within an hour of
-first data once the pump arrives. Real-data validation
-against the live CareLink account is still pending; nothing
-in v0.1.3 changes runtime behaviour.
+pump was expected in November 2026. Deployment prep was
+shipped early so the bridge could be live within an hour of
+first data once the pump arrived. *Historical note from
+v0.1.3: real-data validation was pending at the time.
+The pump arrived and the bridge has run against it since
+27 November 2026 — see [v0.5.8](#v058--25-audit-fixes-2026-12-03).*
 
 ## v0.1.4 — auth retry reliability (shipped 2026-07-19)
 
@@ -448,7 +449,7 @@ rot silently. What is still missing is only the *static* packaging step.
 **Why this is gated:** the library split depends on the
 API surface settling (v0.2.0's retry / refresh changes are
 the last big rework). The mock CareLink server depends on
-either real-data fixtures (deferred to pump arrival) or
+either real-data fixtures (no longer blocked — live data exists) or
 hand-rolled fixtures (significant work). Multi-account is
 a feature request from one user; not blocking, not
 prioritised.

@@ -503,14 +503,21 @@ With the port unset (default `0`) the bridge opens no inbound port at all.
 Nothing user-identifying is served — all labels are low-cardinality
 (`result`, `endpoint`).
 
-## Pre-pump checklist (before your 780G arrives)
+## Pre-flight checklist (deploy, or re-deploy after a rebuild)
 
-If your pump hasn't arrived yet, you can still get everything else ready so data flows within ~5 minutes of `npm run login`. This is the checklist tracked in [issue #7](https://github.com/NovaLux12/carelink-bridge/issues/7):
+**The maintainer's 780G has been in use since 27 November 2026**, and this
+bridge has been running against it since — so none of this is hypothetical
+anymore. The checklist below is still the right order for a fresh deployment,
+a rebuild, or moving the bridge to another host. Run it whenever the bridge is
+not yet authenticated against CareLink; it takes data from nothing to flowing
+within ~5 minutes of `npm run login`.
+
+Originally tracked in [issue #7](https://github.com/NovaLux12/carelink-bridge/issues/7).
 
 1. **Bridge host** — `bash deploy/install.sh` on the machine that will run the bridge; create `~/carelink-bridge/.env` from `deploy/systemd/carelink-bridge.env.example`; fill in `CARELINK_USERNAME`, `CARELINK_PASSWORD`, `API_SECRET`, `NS`; `chmod 600 ~/carelink-bridge/.env`; verify with `systemd-analyze --user verify deploy/systemd/carelink-bridge.service`.
 2. **Nightscout** — bring up your Nightscout site and confirm the host answers. `curl https://your-nightscout/api/v1/status.json` returns **`401` on a default install** (`AUTH_DEFAULT_ROLES=denied` makes status.json non-public), which is a healthy server, not a fault; a `200` means that setting is open. Note the exact `NS` URL and `API_SECRET` — they must match the bridge's `.env`. `npm run doctor` is the check that distinguishes "up" from "secret rejected".
-3. **Pre-flight without a pump** — `npm run doctor` should show `✓` for `Config (.env)`, `CareLink reachable`, `Nightscout reachable`, and `Nightscout API secret`. `CareLink login (logindata.json)` will show **`✗` (fail) until you have logged in**, and doctor will exit 1 — that is correct and expected before `npm run login`, not a fault to fix. It became a fail in v0.5.0 because a deploy gate that passed on a box with no token was passing on a box that could not authenticate.
-4. **Day the pump arrives** — pair the pump in the CareLink app, then `cd ~/carelink-bridge && npm run login` (one-time OAuth), `systemctl --user start carelink-bridge`, `journalctl --user -u carelink-bridge -f` and watch for `Fetch succeeded` within ~10 s; check `https://your-nightscout/api/v1/entries.json?count=10` for fresh SGVs.
+3. **Pre-flight without a token** — `npm run doctor` should show `✓` for `Config (.env)`, `CareLink reachable`, `Nightscout reachable`, and `Nightscout API secret`. `CareLink login (logindata.json)` will show **`✗` (fail) until you have logged in**, and doctor will exit 1 — that is correct and expected before `npm run login`, not a fault to fix. It became a fail in v0.5.0 because a deploy gate that passed on a box with no token was passing on a box that could not authenticate.
+4. **Authenticate and start** — if the pump is a new one, pair it in the CareLink app first, then `cd ~/carelink-bridge && npm run login` (one-time OAuth), `systemctl --user start carelink-bridge`, `journalctl --user -u carelink-bridge -f` and watch for `Fetch succeeded` within ~10 s; check `https://your-nightscout/api/v1/entries.json?count=10` for fresh SGVs.
 
    **`Fetch succeeded` only appears with `CARELINK_QUIET=false`** — it is an
    `info` line, and `info` is suppressed at the default setting, so a healthy

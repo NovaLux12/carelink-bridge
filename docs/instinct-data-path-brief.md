@@ -186,7 +186,7 @@ So: pin the discovery segment at **3.6–3.8**, and send body `appVersion` freel
 
 Ordered by information gained per unit of risk. Each step is cheap and each one *eliminates* a branch of the tree above.
 
-**Step 0 — before the pump arrives (no account needed).**
+**Step 0 — no account needed (run this before anything else, and again after any vendor change).**
 Pin and assert the discovery segment. Fetch `/connect/carepartner/v13/discover/android/3.8`, assert the `CP[region=EU].baseUrlCumulus` ends `/v13`, and **fail loudly** if it does not. Then assert `UseSSOConfiguration == "Auth0SSOConfiguration"`. A silent change here invalidates everything downstream, and it is a one-request check.
 
 **Step 1 — after login, before any data call.** `GET {baseUrlCareLink}/users/me`. Log `role` verbatim. This single string decides the code path: `CARE_PARTNER` / `CARE_PARTNER_OUS` → care-partner branch with `patientId`; anything else → patient branch. The 204 reports in #4318 were mostly this. Do **not** hardcode `role: "carepartner"`.
