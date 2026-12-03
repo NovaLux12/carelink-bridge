@@ -1,0 +1,28 @@
+* text=auto eol=lf
+
+# LF everywhere, deliberately, and it is about correctness rather than tidiness.
+#
+# Two things in this repo compare file *content*: `release.yml` extracts release
+# notes with `awk` over `CHANGELOG.md`, and `check-version-sync.mjs` matches
+# `^version:` / `^FROM` / `^## [x.y.z]` with anchored regexes. A CRLF checkout
+# makes those anchors match one character later than they read. `core.autocrlf`
+# is per-clone and defaults to on for Windows, so without this file the same
+# commit can behave differently on two machines — measured: `.gitattributes` was
+# absent, so nothing pinned it.
+#
+# `text=auto` normalises on commit; the explicit `eol=lf` lines pin the files
+# whose exact bytes a script reads.
+
+*.sh   text eol=lf
+*.mjs  text eol=lf
+*.ts   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+
+# Fixtures carry wire payloads that are read and compared as text.
+test/** text eol=lf
+
+*.png binary
+*.jpg binary
