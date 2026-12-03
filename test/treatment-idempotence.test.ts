@@ -178,3 +178,67 @@ describe('780G marker shape: dateTime beats slot arithmetic', () => {
     expect(p1._id).toBe(p2._id);
   });
 });
+
+/**
+ * `identifier` is the real dedupe key on Nightscout 15.0.9 (#240).
+ *
+ * `carelink-marker-<24 hex>` is 40 chars, so `normalizeTreatmentId()` moves it
+ * out of `_id` into `identifier` and deletes the `_id`. `upsertQueryFor()` then
+ * prefers `identifier` and discards `_id` entirely.
+ *
+ * That rehoming depends on `UUID_HANDLING` defaulting to true. Sending
+ * `identifier` explicitly makes the key contractual instead of an accident of
+ * server configuration — and if the flag were ever false, the latent alternative
+ * (a string `_id`, a different key) would silently start appending duplicates.
+ *
+ * There were ZERO references to `identifier` in the whole test directory before
+ * this, which is why nothing noticed that every comment claiming "Nightscout
+ * dedups on `_id`" describes a server that is not deployed.
+ */
+describe('treatments carry an explicit identifier (#240)', () => {
+  const payload = () =>
+    ({
+      medicalDeviceFamily: 'MiniMed 780G',
+      bgUnits: 'MMOL_L',
+      sMedicalDeviceTime: 'Dec 2, 2026 12:55:00',
+      currentServerTime: Date.parse('2026-12-02T11:55:00Z'),
+      lastMedicalDeviceDataUpdateServerTime: Date.parse('2026-12-02T12:10:00Z'),
+      sgs: [{ sg: 6.5, datetime: '2026-12-02T12:05:00.000Z' }],
+      markers: [
+        { type: 'MEAL', amount: 45, dateTime: '2026-12-02T12:00:00.000Z', index: 280 },
+        { type: 'INSULIN', amount: 4, dateTime: '2026-12-02T12:00:00.000Z', index: 280 },
+      ],
+    }) as unknown as CareLinkData;
+
+  it('sets identifier to exactly the same value as _id', () => {
+    // Same value deliberately: `upsertQueryFor()` prefers `identifier` and
+    // discards `_id`, so a divergent pair would match on one and ignore the
+    // other.
+    const res = transform(payload());
+    expect(res.treatments.length).toBeGreaterThan(0);
+    for (const t of res.treatments) {
+      expect(t['identifier']).toBe(t['_id']);
+    }
+  });
+
+  it('keeps identifier stable across a re-send', () => {
+    const a = transform(payload()).treatments.map((t) => t['identifier']);
+    const b = transform(payload()).treatments.map((t) => t['identifier']);
+    expect(a).toEqual(b);
+    expect(a.length).toBeGreaterThan(0);
+    expect(a.every((x) => typeof x === 'string')).toBe(true);
+  });
+
+  it('still gives two genuinely distinct boluses distinct identifiers', () => {
+    // The invariant `occurrence` exists to protect. Changing the key must not
+    // silently allow two real boluses to collapse into one row.
+    const d = payload() as unknown as Record<string, unknown>;
+    d['markers'] = [
+      { type: 'INSULIN', amount: 2, dateTime: '2026-12-02T12:00:00.000Z', index: 280 },
+      { type: 'INSULIN', amount: 3, dateTime: '2026-12-02T12:00:00.000Z', index: 281 },
+    ];
+    const ids = transform(d as unknown as CareLinkData).treatments.map((t) => t['identifier']);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+  });
+});
