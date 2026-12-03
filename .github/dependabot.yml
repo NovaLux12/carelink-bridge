@@ -24,7 +24,23 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "ci"
     labels:
       - "dependencies"
+    # The npm block above already groups minor+patch. Actions did not, and the
+    # result is a PR per `@v6`->`@v7` bump across five workflows: measured over
+    # #182-#186, five separate PRs for five one-line edits, each one needing the
+    # same review. Same reasoning as above: routine bumps in one PR, majors
+    # individual because a major can change the inputs a step accepts.
+    #
+    # A major that changes an input's name is exactly the class of breakage this
+    # repo has been bitten by before (the v4 `command` input removal in
+    # release-please, the `docker/metadata-action` tag semantics), and the only
+    # way that gets caught is a human reading the release notes — which is why
+    # these are not auto-merged.
+    groups:
+      minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

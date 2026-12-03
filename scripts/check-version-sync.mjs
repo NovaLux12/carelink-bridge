@@ -78,10 +78,105 @@ rangeDiff('dependencies', pkg.dependencies, rootEntry.dependencies);
 rangeDiff('devDependencies', pkg.devDependencies, rootEntry.devDependencies);
 expectOne('engines.node', rootEntry.engines?.node, pkg.engines?.node);
 
+/**
+ * The release carriers `package.json` does not own.
+ *
+ * WHY THESE ARE HERE AND NOT IN CI
+ * --------------------------------
+ * ADR 0011 makes the Home Assistant app a thin layer over the published image,
+ * so the app's `version:` and its `FROM ...:<tag>` are both pins on a released
+ * artefact. Measured 2026-11-30 (v0.5.4): `carelink_bridge/config.yaml` and the
+ * Dockerfile's `FROM` both still read `0.5.3` while `package.json` read `0.5.4`,
+ * so an app published under that release would have installed the *previous*
+ * version's code. `check-version-sync` looked at neither file and stayed green.
+ *
+ * They are checked ONLY on the release path (`--tag`/`--release`) on purpose.
+ * The `FROM` tag names an image that `docker.yml` publishes from this very
+ * commit, so during the bump PR the pin necessarily points at the previous
+ * release — a check that fires there would make the one PR nobody may skip the
+ * one PR that is red. At tag time all three must agree, and that is when it is
+ * run.
+ */
+const checkReleaseCarriers = (version) => {
+  const read = (rel) => {
+    try {
+      return readFileSync(path.join(ROOT, rel), 'utf8');
+    } catch {
+      problems.push(`${rel}: missing (this file is a release carrier)`);
+      return undefined;
+    }
+  };
+
+  const haConfig = read('carelink_bridge/config.yaml');
+  if (haConfig !== undefined) {
+    const m = /^version:[ \t]*"?([^"\n]+)"?[ \t]*$/m.exec(haConfig);
+    if (!m) problems.push('carelink_bridge/config.yaml: no top-level `version:` line');
+    else expectOne('carelink_bridge/config.yaml version', m[1].trim(), version);
+  }
+
+  const haDockerfile = read('carelink_bridge/Dockerfile');
+  if (haDockerfile !== undefined) {
+    // Anchored: the file explains itself in comments that quote the same image
+    // reference, so an unanchored match can read a comment instead of the FROM.
+    const m = /^FROM[ \t]+ghcr\.io\/[^:\s]+\/carelink-bridge:([^\s]+)[ \t]*$/m.exec(haDockerfile);
+    if (!m) problems.push('carelink_bridge/Dockerfile: no `FROM ghcr.io/.../carelink-bridge:<tag>`');
+    else expectOne('carelink_bridge/Dockerfile FROM tag', m[1].trim(), version);
+  }
+
+  // The CHANGELOG's own link block. This is not cosmetic: `[Unreleased]` is what
+  // every "what changed since the release I am running" click resolves through,
+  // and measured 2026-11-30 it still compared `v0.5.3...HEAD` four releases
+  // after v0.5.3 — so `[Unreleased]` showed changes already released, and
+  // `0.5.4`–`0.5.7` had headings with no link definition at all. `release.yml`
+  // checks the section *body*; nothing checked the block.
+  const changelog = read('CHANGELOG.md');
+  if (changelog !== undefined) {
+    const headings = [...changelog.matchAll(/^## \[(\d+\.\d+\.\d+)\]/gm)].map((m) => m[1]);
+    const linkDefs = new Map(
+      [...changelog.matchAll(/^\[(\d+\.\d+\.\d+)\]:[ \t]*(\S+)/gm)].map((m) => [m[1], m[2]]),
+    );
+    for (const v of headings) {
+      const href = linkDefs.get(v);
+      if (!href) problems.push(`CHANGELOG.md: '## [${v}]' has no '[${v}]:' link definition`);
+      else if (!href.includes(`v${v}`)) {
+        problems.push(`CHANGELOG.md: '[${v}]:' does not reference v${v}`);
+      }
+    }
+    const unreleased = /^\[Unreleased\]:[ \t]*(\S+)/m.exec(changelog);
+    if (!unreleased) {
+      problems.push("CHANGELOG.md: no '[Unreleased]:' link definition");
+    } else {
+      // Sorted numerically, not lexically: 0.5.10 sorts above 0.5.9 by value and
+      // below it as a string, and the string order is what a naive `sort` gives.
+      const newest = [...headings].sort((a, b) => {
+        const pa = a.split('.').map(Number);
+        const pb = b.split('.').map(Number);
+        return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2];
+      }).pop();
+      if (newest && !unreleased[1].includes(`v${newest}...HEAD`)) {
+        problems.push(
+          `CHANGELOG.md: '[Unreleased]:' compares from '${unreleased[1].split('/').pop()}' but the ` +
+            `newest section is ${newest} — expected it to end 'v${newest}...HEAD'`,
+        );
+      }
+    }
+  }
+};
+
 if (expectedTag !== undefined) {
   const tag = expectedTag.replace(/^v/, '');
   console.log(`tag                 ${expectedTag} (=${tag})`);
   expectOne('tag vs package.json version', pkg.version, tag);
+}
+
+if (process.argv.includes('--release')) {
+  // Compare against the TAG when one is given, not against package.json. The
+  // step above already asserts they are equal, but if that assertion were ever
+  // relaxed this check would then be comparing the carriers to a value that is
+  // itself wrong — a guard that agrees with the thing it is guarding.
+  const expected = expectedTag !== undefined ? expectedTag.replace(/^v/, '') : pkg.version;
+  console.log(`release carriers    carelink_bridge/{config.yaml,Dockerfile}, CHANGELOG.md link block`);
+  checkReleaseCarriers(expected);
 }
 
 if (problems.length > 0) {

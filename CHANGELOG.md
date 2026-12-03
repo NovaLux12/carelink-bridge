@@ -1881,7 +1881,11 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.6...v0.5.7
+[0.5.6]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.5...v0.5.6
+[0.5.5]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.0...v0.5.1
