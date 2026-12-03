@@ -24,6 +24,7 @@
     "links:check": "node scripts/check-links.mjs",
     "verify": "bash scripts/ci-local.sh",
     "release:prepare": "node scripts/release-prepare.mjs",
+    "branches:triage": "node scripts/branch-triage.mjs",
     "verify:dist": "node scripts/verify-dist.mjs",
     "verify:sync": "node scripts/check-version-sync.mjs",
     "verify:image": "bash scripts/verify-image.sh",

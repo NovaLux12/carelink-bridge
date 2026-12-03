@@ -225,15 +225,16 @@ so the decision is reversible in one PR, not so it is half-taken.
 | 5 | PR template: red-then-green proof, invariants | The template asked for `npx tsc --noEmit` (weaker than `npm run typecheck`) and never asked for the failure evidence the repo's own reviews demand. | done | none | **yes** (committed) |
 | 6 | `.nvmrc`, `.gitattributes` | `.nvmrc`: `engines.node` said 22.12.0 but nothing pinned it locally. `.gitattributes`: nothing stopped a CRLF checkout from changing what the anchored regexes in the guards match. | done | low | **yes** (committed) |
 | 7 | README → ADR index | 13 ADRs were reachable only by knowing `docs/adr/` exists. | done | none | **yes** (committed) |
-| 8 | Delete the 18 squash-merged branches + 11 superseded | 44 local branches for ~6 live ones makes `git branch` useless and worktrees collide. | 5 min | low | **yes** (commands below) |
-| 9 | `docs/OPERATIONS.md` | Written on `docs/post-audit-update` (235 lines: the 2026-12-02 incident, how to read `/healthz`), never merged, and linked from nowhere. | 2 min to merge | low | **yes** — merge that branch's file |
-| 10 | `fix/host-allowlist` | The only branch with real unmerged code: 143 new lines refusing to send credentials to a non-Medtronic host. Security-relevant. | review | med | **yes** — review and merge |
-| 11 | `AGENTS.md` / `CLAUDE.md` un-gitignore | Currently ignored with the rationale "the maintainer may keep them locally". A repo whose ADR index says "future maintainer (human or AI)" and which ships 65k of ARCHITECTURE reasoning would benefit from a committed entry-point file. | 30 min | low | **ask** — it is a policy choice, not a bug |
-| 12 | Require `image` in branch protection | CONTRIBUTING says it is not a required context since 2026-11-16, so a red `image` does not block a merge. Settings-only; cannot be done from a PR. | 1 min | low | **yes** — maintainer action |
-| 13 | CODEOWNERS granularity | `*  @NovaLux12` is correct for a solo maintainer; no change needed. | — | — | **no** |
-| 14 | Dependabot: add `groups` for `github-actions` | npm already groups minor+patch; actions do not, so ~5 PRs a week for `@v6`→`@v7` bumps. | 5 min | none | **yes** (committed) |
-| 15 | release-please | Solves a problem this repo does not have, damages the CHANGELOG, and cannot coexist with `release.yml`. | — | high | **no** |
-| 16 | Lint config | Deliberate absence, documented in CONTRIBUTING. A linter would flag the prose-comment style that is the point. | — | — | **no** |
+| 8 | `npm run branches:triage` (content-based branch classifier) | `git branch --merged` says 4 of 42 are merged; the real answer is 19. Every PR is squash-merged, so ancestry never matches. The script classifies by whether the added lines exist in `main`. | done | low | **yes** (committed) |
+| 9 | Delete the 19 merged + 5 superseded local branches | 31 local branches for ~7 with real content. Run the tool; it prints the command and deletes nothing. | 5 min | none | **yes** (run locally) |
+| 10 | `docs/OPERATIONS.md` | Written on `docs/post-audit-update` (235 lines: the 2026-12-02 incident, how to read `/healthz`), never merged, and linked from nowhere. | 2 min | low | **yes** — merge that branch's file |
+| 11 | `origin/fix/carepartner-stale-200` | **The most important unmerged item.** `src/carelink/client.ts` still returns the first carepartner endpoint that answers HTTP 200 without checking whether the payload contains *current* data — and a device family that backend doesn't know gets 200 with records frozen at pairing day. The branch gates acceptance on the payload's own clock and keeps the newest stale payload as a floor, so it can only improve. 397 lines, 5 behavioural tests, 2 of which fail unfixed. | review | med | **yes** — review and merge |
+| 12 | `AGENTS.md` / `CLAUDE.md` un-gitignore | Currently ignored with the rationale "the maintainer may keep them locally". A repo whose ADR index says "future maintainer (human or AI)" and which ships 65k of ARCHITECTURE reasoning would benefit from a committed entry-point file. | 30 min | low | **ask** — it is a policy choice, not a bug |
+| 13 | Require `image` in branch protection | CONTRIBUTING says it is not a required context since 2026-11-16, so a red `image` does not block a merge. Settings-only; cannot be done from a PR. | 1 min | low | **yes** — maintainer action |
+| 14 | CODEOWNERS granularity | `*  @NovaLux12` is correct for a solo maintainer; no change needed. | — | — | **no** |
+| 15 | Dependabot: group `github-actions` minor+patch | npm already groups; actions did not. Measured #182–#186: five PRs for five one-line edits. | done | none | **yes** (committed) |
+| 16 | release-please | Solves a problem this repo does not have, damages the CHANGELOG, and cannot coexist with `release.yml`. | — | high | **no** |
+| 17 | Lint config | Deliberate absence, documented in CONTRIBUTING. A linter's first finding would be the prose-comment style that is the point. | — | — | **no** |
 
 ## 4. Gaps I could not close offline
 
@@ -245,7 +246,82 @@ so the decision is reversible in one PR, not so it is half-taken.
   same work.** Both add `WHATS-NEW.md`, both have zero lines present in `main`,
   and both are checked out in worktrees (`/tmp/wt/whatsnew`). They look like two
   attempts at one document; picking between them is editorial.
-- **Whether `release/v0.4.0`'s 22% of unmatched lines matter.** It is a release
+- **Whether `release/v0.4.0`'s 23% of unmatched lines matter.** It is a release
   branch whose content was superseded by later releases; deleting it destroys
   the only record of that release's commit ordering, but the tag `v0.4.0` holds
   the tree.
+
+---
+
+## 5. Branch classification
+
+**Run `npm run branches:triage` — that is the authoritative answer. What follows
+is a snapshot with its date, and the reason a snapshot decays.**
+
+42 local branches and 44 remote existed when this started. `git branch --merged
+main` reported 4 of 42 as merged, which is wrong: every PR here was
+**squash-merged**, so a squash creates a commit with no parent link to the
+branch's commits, and a fully-landed branch shows as "unmerged" forever. A
+triage reporting 38 stale branches as "unmerged work" trains you to ignore it.
+
+`scripts/branch-triage.mjs` classifies by **content** instead: the lines a branch
+adds relative to its merge-base, tested for presence in `main`'s tree. Robust to
+squash, rebase and cherry-pick. Three classes:
+
+- **merged** — ≥99% of added lines are in `main` and no file the branch adds is
+  missing there. Deleting is lossless.
+- **superseded** — 85–98%. A later branch carried the change with further edits.
+- **unmerged** — below 85%, or the branch adds a file `main` does not have.
+
+`CHANGELOG.md` and `ROADMAP.md` are excluded, because every branch rewrites them
+and including them makes every branch look unmerged. The cost: a branch that
+only touched those scores 100% vacuously, so those print `lines=0` — read one
+before trusting it.
+
+### Why this section is a snapshot, not a list
+
+`main` moved **four commits** while this research was in progress, and two
+branches classified as live work an hour earlier were merged in that window
+(#282, #284). Any hardcoded list here would be wrong within a day, so the tool
+is the deliverable and the list is an example. Snapshot at 2026-12-03:
+
+```
+MERGED (19):      chore/redact-clinical-figures  ci/macos-job
+                  docs/changelog-{latest,main,mmol-arithmetic}
+                  docs/empty-account-baseline     feat/doctor-deep
+                  fix/marker-glucose-semantics    fix/untrack-node-modules
+                  release/v0.4.1  release/v0.5.0   research/{226,237,250,258,259,279}
+                  work/docker-latest  work/sea-spike
+
+SUPERSEDED (5):   docs/v052-accuracy-audit  fix/limits-and-offset
+                  work/ci-hardening  work/docs-sweep  work/ha-addon
+
+UNMERGED (7):     docs/post-audit-update      0%  -> adds docs/OPERATIONS.md
+                  docs/whats-new-backdated    0%  -> adds WHATS-NEW.md
+                  backup/lane-gaps-bad-base  78%
+                  ci/publish-image           76%
+                  docs/v053-accuracy         67%
+                  release/v0.4.0             78%
+```
+
+### The unmerged ones, and what to do
+
+| Branch | What it is | Verdict |
+|---|---|---|
+| `origin/fix/carepartner-stale-200` | Stale-200 gate for the carepartner fallback. 397 lines, 5 tests, 2 failing unfixed. `main` still does `return resp.data` on any 200 without checking whether the payload holds *current* data — and a device family the legacy backend doesn't know gets 200 with records frozen at pairing day. | **Merge this.** Highest-value item in this whole report. |
+| `origin/docs/point-at-canonical-research` | The same commit plus one docs change. Superset. | Merge, or drop in favour of the above. |
+| `origin/fix/flex-detection-upstream` | Ancestor of the above plus the BLE fix already cherry-picked into `main`. Strictly subsumed. | Delete. |
+| `docs/post-audit-update` | 235 lines of `docs/OPERATIONS.md` (the 2026-12-02 incident, how to read `/healthz`), plus CHANGELOG/CONTRIBUTING/README hunks that now conflict. | Take the file, not the branch. |
+| `docs/whats-new-plain-english`, `docs/whats-new-backdated` | Both add `WHATS-NEW.md`; neither is on `main`; both are checked out in worktrees. Two attempts at one document. | Editorial call. |
+| `backup/lane-gaps-bad-base`, `release/v0.4.0`, `ci/publish-image`, `docs/v053-accuracy` | Historical. Content landed by other means; the tags hold the trees. | Delete. |
+
+### Remote branches
+
+29 remote branches were fully merged at snapshot time. Deleting a remote branch
+is a public act and the maintainer's call, so the script prints the local
+command only. If wanted:
+
+```bash
+# after reviewing: npm run branches:triage -- --remote
+git push origin --delete <branch>...
+```
