@@ -2,6 +2,10 @@
 
 All notable changes to this fork are documented here.
 
+> **Just want to know what changed?** Read [WHATS-NEW.md](./WHATS-NEW.md) — plain
+> English, no jargon. This file is the engineering record: the defect, the file,
+> the measurement, the test that pins it.
+
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (0.x: minor = phase, patch = fixes within a phase).

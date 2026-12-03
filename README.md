@@ -95,8 +95,10 @@ what, what's out of scope.
 [SECURITY.md](./SECURITY.md). Threat model, how to file a
 private advisory.
 
-**I want to see what changed recently** —
-[CHANGELOG.md](./CHANGELOG.md). Version history.
+**I want to know what changed and whether it affects me** —
+[WHATS-NEW.md](./WHATS-NEW.md). Plain English: what was fixed, whether you need
+to do anything, and whether your numbers will look different. The detailed
+engineering record is in [CHANGELOG.md](./CHANGELOG.md).
 
 ## Quick start (one-liner)
 
