@@ -14,7 +14,7 @@
 # Built on the device by the Supervisor (there is no `image:` key in
 # config.yaml). That is deliberate: see DOCS.md, "Why the Supervisor builds it".
 
-FROM ghcr.io/novalux12/carelink-bridge:0.5.7
+FROM ghcr.io/novalux12/carelink-bridge:0.5.8
 
 # The base image ends with `USER node` (uid 1000). Root is needed only to take
 # ownership of /data; run.sh drops back to `node` with setpriv before the bridge
