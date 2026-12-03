@@ -13,7 +13,7 @@ record, not reconstructed.
 ## [Unreleased]
 
 An audit of the data, duplication, reliability, observability, security and test
-surfaces raised 24 issues. **24 are fixed below.** The rest are under
+surfaces raised 24 issues. **25 are fixed below.** The rest are under
 [Known issues](#known-issues) with the reason each was left, so a green changelog
 is never mistaken for a clean codebase.
 
@@ -68,6 +68,15 @@ Seven of these changed what the bridge DOES with your data:
 - **The stall-reset path recorded forwarded timestamps before the upload**, so a
   failed POST after a clock-jump resync lost those readings permanently — the
   one path that exists to stop losing data was the one losing it. (#257, PR #275)
+
+- **A frozen HTTP 200 ended the carepartner endpoint search.** `fetchAsCarepartner()`
+  returned the first endpoint version answering 200. A legacy (v6) endpoint that
+  has not been taught about a device family answers 200 with the last records it
+  ever held — frozen at pairing day — so the newer endpoints the app uses were
+  never reached, and the bridge logged "Success!" every interval while uploading
+  nothing. Freshness is now judged from the payload's own clock pair; a stale
+  payload is kept as a floor so the change can only improve on the old behaviour.
+  (PR #295)
 
 Reliability and safety:
 
