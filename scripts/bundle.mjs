@@ -36,6 +36,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -116,6 +117,31 @@ async function main() {
   // without them is exactly the gap #146 closed for Docker, and it is invisible
   // unless something asks: `main.ts` does not import either module, so a bundle
   // built from it silently contains neither.
+  //
+  // ── WHY THE "RUNS ONCE" CHECKS LIVE HERE ─────────────────────────────────
+  //
+  // These used to be three `it.skipIf(!isFresh)` tests in
+  // `test/bundle-subcommands.test.ts`. They asserted that each subcommand runs
+  // its CLI exactly ONCE: every CLI module self-executes behind an
+  // `isMainModule` guard comparing `process.argv[1]` with `import.meta.url`,
+  // and in a bundle those are the same file, so the guard was true for every
+  // bundled module at once — `doctor` and `login` each ran twice. The symptom
+  // was a doubled banner; the consequences were a repeated network probe and an
+  // interactive prompt asking for the OAuth redirect URL a second time.
+  //
+  // They never ran. `isFresh` needs `dist-bundle/`, and CI runs `npm test`
+  // (ci.yml:57) BEFORE `npm run bundle` (ci.yml:82), so on every PR and every
+  // tag the tests skipped — a green tick over an unexecuted assertion. A skip
+  // that is indistinguishable from a pass is the same class of defect as the
+  // tautology in `test/atomic-write.test.ts`.
+  //
+  // So they moved to where the artefact exists BY CONSTRUCTION. This script is
+  // the only thing that builds `dist-bundle/`, it already spawns `doctor` and
+  // `--help` to prove the module graph loads, and it runs in every CI leg on
+  // every PR and tag. Nothing here can skip: if the bundle is stale that is
+  // because this very run just wrote it.
+  const count = (haystack, needle) => haystack.split(needle).length - 1;
+
   const sub = spawnSync(process.execPath, [OUT_FILE, 'doctor'], {
     cwd: ROOT,
     encoding: 'utf-8',
@@ -139,16 +165,107 @@ async function main() {
 
   console.log('smoke    `doctor` subcommand present and reporting');
 
+  // Runs ONCE, not twice. Both counts matter: the banner appears exactly once
+  // when the dispatcher alone calls `doctorCli()`, and twice when `doctor.ts`'s
+  // own `isMainModule` guard also fires. The banner is the cheapest observable;
+  // the usage line is the human-visible one.
+  const doctorRuns = count(subOut, 'carelink-bridge doctor');
+  const doctorEnvLoads = count(subOut, 'injected env');
+  if (doctorRuns !== 1 || doctorEnvLoads !== 1) {
+    console.error(
+      `\n\`doctor\` did not run exactly once through the bundle ` +
+        `(banner ${doctorRuns}x, expected 1; dotenv ${doctorEnvLoads}x, expected 1).\n` +
+        'A count of 2 means the module\'s own isMainModule guard fired as well as\n' +
+        'the dispatcher — the double-run bug. Every probe would repeat, and `login`\n' +
+        'would ask the user to paste the OAuth URL twice.',
+    );
+    console.error('\n--- output ---\n' + subOut.split('\n').slice(0, 25).join('\n'));
+    process.exit(1);
+  }
+  console.log('check    `doctor` runs its CLI once, not twice');
+
   const help = spawnSync(process.execPath, [OUT_FILE, '--help'], {
     cwd: ROOT,
     encoding: 'utf-8',
     timeout: 30_000,
   });
-  if (!`${help.stdout ?? ''}`.includes('carelink-bridge doctor')) {
+  const helpOut = `${help.stdout ?? ''}${help.stderr ?? ''}`;
+  if (!helpOut.includes('carelink-bridge doctor')) {
     console.error('\nthe bundle has no --help output listing its subcommands');
     process.exit(1);
   }
+  // `--help` is pure output: it must not load dotenv, probe the network, or
+  // implicitly run a subcommand. And the usage line appears EXACTLY once — the
+  // doubled-banner bug printed it twice.
+  //
+  // The needle includes a trailing space on purpose. The usage column is padded
+  // with trailing spaces, so a bare 'carelink-bridge doctor\n' never matches and
+  // an assertion built on it silently measures nothing (that mistake was in the
+  // test this replaces).
+  const helpEnvLoads = count(helpOut, 'injected env');
+  const helpUsageLines = count(helpOut, 'carelink-bridge doctor ');
+  if (helpEnvLoads !== 0 || helpUsageLines !== 1) {
+    console.error(
+      `\n\`--help\` did not behave like pure output ` +
+        `(dotenv ${helpEnvLoads}x, expected 0; usage line ${helpUsageLines}x, expected 1).`,
+    );
+    process.exit(1);
+  }
   console.log('smoke    `--help` lists the subcommands');
+  console.log('check    `--help` runs nothing and lists each subcommand once');
+
+  // `login` must also run ONCE. It is the interactive one, so the doubled run
+  // asked the user to paste the OAuth redirect URL a second time.
+  //
+  // Run in a throwaway copy of the bundle with a `logindata.json` beside it:
+  // `loginCli()` returns immediately when that file exists, which keeps this
+  // non-interactive and keeps the token out of `dist-bundle/` (where the
+  // operator's real one lives). Copying is safe because the whole point of the
+  // single-file build is that it needs nothing but Node beside it.
+  const loginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carelink-bundle-login-'));
+  let loginFailure = '';
+  try {
+    const loginBundle = path.join(loginDir, 'carelink-bridge.mjs');
+    fs.copyFileSync(OUT_FILE, loginBundle);
+    fs.writeFileSync(
+      path.join(loginDir, 'logindata.json'),
+      JSON.stringify({
+        access_token: 'header.payload.sig',
+        refresh_token: 'refresh-token-value',
+        client_id: 'client',
+        token_url: 'https://example.com/oauth/token',
+        scope: 'openid profile',
+        audience: 'carepartner.patient.us',
+      }),
+    );
+    const login = spawnSync(process.execPath, [loginBundle, 'login'], {
+      cwd: loginDir,
+      encoding: 'utf-8',
+      timeout: 60_000,
+      stdio: 'pipe',
+      input: '',
+      env: { ...process.env, CARELINK_USERNAME: '', CARELINK_PASSWORD: '', API_SECRET: '', NS: '' },
+    });
+    const loginOut = `${login.stdout ?? ''}${login.stderr ?? ''}`;
+    const regionLines = count(loginOut, 'Region:');
+    // <= 1 rather than === 1: a bundle built without the dotenv banner would
+    // legitimately print none, and that is not the defect being guarded.
+    const loginEnvLoads = count(loginOut, 'injected env');
+    if (regionLines !== 1 || loginEnvLoads > 1) {
+      loginFailure =
+        `\n\`login\` did not run exactly once through the bundle ` +
+        `(Region banner ${regionLines}x, expected 1; dotenv ${loginEnvLoads}x, expected <=1).\n` +
+        '\n--- output ---\n' + loginOut.split('\n').slice(0, 25).join('\n');
+    } else {
+      console.log('check    `login` runs its CLI once, not twice');
+    }
+  } finally {
+    fs.rmSync(loginDir, { recursive: true, force: true });
+  }
+  if (loginFailure) {
+    console.error(loginFailure);
+    process.exit(1);
+  }
 
   // The dispatcher used to call `doctorCli()` with NO arguments, so every flag
   // evaporated on the bundle: `--deep` printed the unauthenticated banner, ran
