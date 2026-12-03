@@ -154,6 +154,13 @@ Security and hygiene:
   signal now only requests the stop; the loop finishing is what exits, with a
   second signal and a 10 s backstop still able to force it. (#279, PR #289)
 
+- **That fix had two gaps, both closed.** The abort flag `sleep()` polls was
+  never set anywhere, so a signal during the inter-poll delay still waited the
+  full 300 s interval — far past systemd's 15 s timeout, so the process was
+  SIGKILLed and the graceful path never ran. And the forced paths exited 1 under
+  `Restart=on-failure`, so a stop looked like a crash and the service was
+  relaunched. Every stop path now exits 0. (#279, PR #293)
+
 - **Two readings sharing a timestamp could publish a different value depending
   on the vendor's array order.** With `a.date - b.date` alone, ties kept wire
   order, and both the trend arrow and `.slice(-limit)` read position — so the
