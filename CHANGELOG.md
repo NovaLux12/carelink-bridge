@@ -16,7 +16,148 @@ record, not reconstructed.
 
 ## [Unreleased]
 
-_Nothing yet._
+An audit of the data, duplication, reliability, observability, security and test
+surfaces raised 24 issues. **17 are fixed below.** The rest are under
+[Known issues](#known-issues) with the reason each was left, so a green changelog
+is never mistaken for a clean codebase.
+
+**No breaking changes.** No schema change, no new required configuration, no
+Nightscout field rename. The one config-visible change is `CARELINK_SGV_LIMIT`
+defaulting to 288 instead of 24 — a no-op for any deployment that already sets it.
+
+### Fixed
+
+Seven of these changed what the bridge DOES with your data:
+
+- **One unset-sentinel slot re-labelled a whole mmol/L payload as mg/dL, so
+  every reading was published 18x too low.** The unit decision asked whether the
+  single LARGEST value in a payload exceeded 40, and re-labelled the whole
+  payload on that answer. A payload containing one `sg: 255` slot — the vendor's
+  own "no value here" sentinel — published 6.5 and 7.2 where the truth was 117
+  and 130: a flat line of lethal hypos, acted on by any low-glucose logic
+  downstream. The decision is now a strict majority of the payload's values, and
+  the unset sentinels are excluded from the evidence before any aggregate.
+  (#238, PR #261)
+
+- **A marker `dateTime` carrying its own offset had the pump offset subtracted
+  from it, dating meals up to an hour early.** That field is a full ISO string
+  with its own offset, so it is already an exact instant. The reading path has
+  always checked for an explicit offset first; the marker path never did, so
+  identical provenance was treated two ways and IOB/COB decayed from the wrong
+  start whenever the pump clock was off. (#251, PR #262)
+
+- **A marker glucose above the 40 mmol ceiling was published raw as mg/dL.**
+  39.9 mmol became 719 mg/dL but 41 mmol became 41 mg/dL — a fabricated severe
+  hypo, on exactly the reading where the number matters most. The ceiling only
+  ever caught DKA fingersticks, because a genuinely mislabelled payload is
+  rejected upstream. (#253, PR #274)
+
+- **`limits[]` BG targets kept their mmol values under a confident
+  `units: 'mg/dL'` label**, publishing a 3.9 mmol low target as 3.9 mg/dL while
+  the scalar limits on the same payload correctly became 70. (#254, PR #277)
+
+- **The data-age gauge advanced before the upload.** A Nightscout rejecting
+  every write left `carelink_data_age_seconds` near zero, `carelink_stale` 0 and
+  `/healthz` reporting `ok` while the graph was flat. The clock now advances only
+  for readings Nightscout actually accepted — it means "fresh in Nightscout",
+  which is the only freshness worth alerting on. (#244, PR #271)
+
+- **The stale watchdog re-armed on every accepted fetch and named the wrong
+  cause.** On the incident shape — every fetch 200, readings 30 min old — it
+  fired a warning and a webhook on every poll (~180/hour), each saying "no
+  successful fetch" while fetches were succeeding, each dated seconds ago
+  instead of 30 minutes. Measured: 5 warnings and 5 webhooks in 5 polls, where
+  the truth is 1 each. (#243, PR #272)
+
+- **The stall-reset path recorded forwarded timestamps before the upload**, so a
+  failed POST after a clock-jump resync lost those readings permanently — the
+  one path that exists to stop losing data was the one losing it. (#257, PR #275)
+
+Reliability and safety:
+
+- **A refresh that succeeded but could not be saved replayed the consumed
+  token.** The write error's `E*` code was classified as "transport", so the
+  retry re-read the stale file and re-sent a refresh token Auth0 had already
+  consumed — answered `invalid_grant`, treated as permanent, file deleted. A
+  transient full disk became a revoked credential and a manual re-login.
+  Measured: `sent refresh tokens: ['old-refresh', 'old-refresh']`. (#243, PR #270)
+
+- **The token-refresh POST had no timeout.** It calls the global `axios`, whose
+  timeout is 0, and it runs inside the poll loop — so a stalled token endpoint
+  blocked every subsequent poll indefinitely with the service still reporting
+  `active`. (#241, PR #269)
+
+- **A 200 with an empty body counted as a circuit-breaker success**, so a vendor
+  host answering `{}` forever reported `consecutiveFailures: 0` during a total
+  outage and kept polling at full rate with no backoff. (#255, PR #273)
+
+- **`circuitOpenUntil` had no upper clamp on restore**, so a backwards clock
+  step could pin the breaker open for the size of the skew. (#256, PR #273)
+
+- **One unparseable `sMedicalDeviceTime` threw the whole transform**, losing the
+  entries, treatments and devicestatus from every poll while the field stayed
+  garbled. (#252, PR #274)
+
+- **`sleep()` leaked a 500 ms timer on every poll** (~4,300/day), because it
+  cleared its abort watcher only from inside the callback and nothing ever sets
+  the flag. `sleep()` moved to its own module so it could be tested at all.
+  (#248, PR #267)
+
+Security and hygiene:
+
+- **A refresh-token failure logged the upstream body verbatim when it was a
+  string**, leaking a live refresh token into journald at error level. Redaction
+  matches key names and returns strings unchanged. Only the shape and the
+  vendor's `error` code are logged now. (#242, PR #263)
+
+- **The atomic writers' `.tmp` sidecars were not gitignored**, and they carry the
+  full token set while they exist — a crash between open and rename left a
+  live-token file at a stageable path. `.dockerignore` also finally gets the
+  `.env.*` rules `.gitignore` has had for months. (#245, PR #264)
+
+- **The `255` sentinel was applied to sensor MINUTES**, dropping the "Sensor
+  remaining" pill when 4h15m was left. 255 is only a sentinel in hours. (#244,
+  PR #265)
+
+- **`CARELINK_SGV_LIMIT` defaulted to 24 (2 hours)** while the deployment needs
+  288. The limit is applied before de-duplication, so anything it discards is
+  unrecoverable — a fresh deploy silently capped the bridge to the newest 2 h.
+  (#247, PR #266)
+
+- **A wrapped `{metadata, patientData}` envelope was reported as "empty or
+  invalid data"**, sending a reader after a dead vendor endpoint when the real
+  condition was an unwrap missing on that route. (#260, PR #278)
+
+### Known issues
+
+Raised, substantiated, and deliberately **not** fixed. Each has a reason.
+
+- **#237, #239, #240 — the treatment identity scheme.** Three mechanisms can
+  still mint a second `_id` for an event already stored, or depend on a dedupe
+  key the receiving Nightscout discards.
+
+  **They are not fixed because any change to the id derivation re-inserts every
+  historically stored treatment as a new row** — the id *is* the dedupe key, so
+  the next poll's re-send of CareLink's rolling window looks brand new for every
+  meal in it. A naive fix corrupts the record on upgrade. Needs a migration
+  route agreed first: a dual-id bridge, a one-off migration of stored values, or
+  a version-prefixed identity with the old prefix kept as an alias.
+
+- **#259 — the certificate pinning control is dead code.** `checkDiscoveryCertificates()`
+  is exported and called by nothing, while credentials go to a hostname taken
+  from an unvalidated response. Not fixed because the fix must fail closed and a
+  wrong pin breaks every login; a host allowlist is the safer narrow change.
+
+- **#279 — graceful shutdown exits immediately** instead of waiting for the
+  in-flight poll, despite logging "max 10s". Extracting it for testability needs
+  injected `exit`/clock, which is a design change rather than a move.
+
+- **#226 — historical duplicate cleanup.** Re-checked 2026-12-03: the live record
+  holds 120 rows with 120 distinct identifiers and **zero duplicate groups**, so
+  there is nothing to clean. Re-scoped to a monitor for the next occurrence.
+
+- **#250, #258 — test gaps where the code is correct.** No behaviour is wrong
+  today; these are coverage.
 
 ## [0.5.7] — 2026-11-30
 
