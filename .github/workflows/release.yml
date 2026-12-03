@@ -131,8 +131,15 @@ jobs:
             index($0, "## [" v "]") == 1 {f=1; next}
             f && substr($0, 1, 4) == "## [" {exit}
             f {print}
-          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          wc -l "$RUNNER_TEMP/notes.md"
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes-raw.md"
+
+          # Release bodies render with GitHub's `gfm` mode, which is markdown
+          # WITH hard line breaks. The CHANGELOG is hard-wrapped at ~78 columns,
+          # so publishing it verbatim put a <br> at every wrap and the release
+          # page read as ragged, double-spaced text. Unwrap the paragraphs here;
+          # the CHANGELOG itself keeps its wrapping for editing.
+          node scripts/release-notes.mjs "$RUNNER_TEMP/notes-raw.md" > "$RUNNER_TEMP/notes.md"
+          echo "notes: $(wc -l < "$RUNNER_TEMP/notes-raw.md") raw lines -> $(wc -l < "$RUNNER_TEMP/notes.md") rendered lines"
 
       - name: Create the GitHub release
         env:
