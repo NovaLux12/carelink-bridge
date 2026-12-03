@@ -18,6 +18,7 @@ import { sleep } from './sleep.js';
 import { describeStale, shouldClearStaleFlag } from './stale-message.js';
 import { fireStaleWebhook } from './stale-webhook.js';
 import { advanceDataAge } from './data-age.js';
+import { createShutdown } from './shutdown.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
@@ -176,38 +177,44 @@ if (config.metricsPort > 0) {
   });
 }
 
-// --- Graceful shutdown ---
-let shuttingDown = false;
-let loopResolve: (() => void) | null = null;
+// --- Graceful termination ---
+//
+// The controller lives in ./shutdown.ts so its state machine can be tested;
+// `main.ts` starts the loop on import and cannot be. The division of labour is
+// the fix (#279): a SIGNAL only requests the stop, and the LOOP finishing is
+// what exits. The old code exited on the signal and truncated whatever was in
+// flight — a Nightscout POST can take 30 s, systemd allows 15.
+const shutdown = createShutdown(
+  {
+    onSignal: (signal) =>
+      logger.info(`Received ${signal} — finishing the current poll (max 10s)`, {
+        component: 'bridge',
+        signal,
+      }),
+    onForced: (reason) =>
+      logger.error(
+        reason === 'second-signal'
+          ? 'Received a second signal — forcing exit'
+          : 'Graceful stop timed out — forcing exit',
+        { component: 'bridge', reason },
+      ),
+    onStopAccepting: () => {
+      if (observeServer) {
+        observeServer.close();
+        observeServer = null;
+      }
+    },
+  },
+  { exit: (code) => process.exit(code) },
+);
 
-function handleShutdown(signal: string): void {
-  if (shuttingDown) {
-    logger.info(`Received ${signal} again — forcing exit`, { component: 'bridge', signal });
-    process.exit(1);
-  }
-  shuttingDown = true;
-  if (observeServer) {
-    observeServer.close();
-    observeServer = null;
-  }
-  logger.info(`Received ${signal} — shutting down gracefully (max 10s)`, { component: 'bridge', signal });
-
-  const forceTimer = setTimeout(() => {
-    logger.error('Graceful shutdown timed out — forcing exit', { component: 'bridge' });
-    process.exit(1);
-  }, 10_000);
-
-  if (loopResolve) {
-    loopResolve();
-    forceTimer.unref();
-  } else {
-    clearTimeout(forceTimer);
-    process.exit(0);
-  }
+/** The loop's own condition. */
+function isShuttingDown(): boolean {
+  return shutdown.isShuttingDown();
 }
 
-process.on('SIGTERM', () => handleShutdown('SIGTERM'));
-process.on('SIGINT', () => handleShutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown.signal('SIGTERM'));
+process.on('SIGINT', () => shutdown.signal('SIGINT'));
 
 // --- Core loop ---
 // `sleep()` lives in ./sleep.ts so it can be tested; importing this file starts
@@ -278,7 +285,7 @@ async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean>
 async function requestLoop(): Promise<void> {
   const abortSignal = { aborted: false };
 
-  while (!shuttingDown) {
+  while (!isShuttingDown()) {
     const t0 = Date.now();
     try {
       const data = await client.fetch();
@@ -313,7 +320,7 @@ async function requestLoop(): Promise<void> {
           metrics.setCircuitOpen(client.isCircuitOpen());
           metrics.setStale(true);
           checkStale();
-          if (shuttingDown) break;
+          if (isShuttingDown()) break;
           await sleep(config.interval, abortSignal);
           continue;
         }
@@ -396,11 +403,12 @@ async function requestLoop(): Promise<void> {
 
     checkStale();
 
-    if (shuttingDown) break;
+    if (isShuttingDown()) break;
     await sleep(config.interval, abortSignal);
   }
 
-  if (loopResolve) loopResolve();
+  // The loop has finished. If a stop was requested, THIS is what exits cleanly.
+  shutdown.markLoopExited();
 }
 
 async function ensureLogin(): Promise<void> {
@@ -421,17 +429,19 @@ try {
 
   const loopPromise = requestLoop();
 
-  // If shutdown signal arrives during the loop, wait for it to finish
-  await new Promise<void>(resolve => {
-    if (shuttingDown) {
-      resolve();
-    } else {
-      loopResolve = resolve;
-      loopPromise.then(resolve);
-    }
-  });
+  // Wait for the loop to finish. It stops on its own once `isShuttingDown()` is
+  // true — which is set by a SIGNAL, not by this await. That ordering is the fix
+  // (#279): the old code resolved this promise directly from the signal handler,
+  // so the exit raced the in-flight poll instead of following it.
+  //
+  // `markLoopExited()` inside `requestLoop()` performs the actual exit, so this
+  // await only has to keep the process alive until then.
+  await loopPromise;
 
-  logger.info('Shutdown complete', { component: 'bridge' });
+  // Reached only if the loop returned WITHOUT the controller exiting (a normal
+  // end, not a signal). Keep the explicit log so the operator can tell the two
+  // apart in the journal.
+  logger.info('Loop finished without a stop request — exiting', { component: 'bridge' });
   process.exit(0);
 } catch (err) {
   logger.error('Fatal', { component: 'bridge', error: (err as Error).message });

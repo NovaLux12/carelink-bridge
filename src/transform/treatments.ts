@@ -90,6 +90,21 @@ const MMOL_L_TO_MGDL = 18.0182;
 
 /** CareLink's slot width: 287 slots of 5 minutes ≈ 24 h. */
 export const MARKER_SLOT_MS = 300_000;
+
+/**
+ * How far apart a meal and its bolus may be and still be one event (#239).
+ *
+ * The pump restates each marker's second independently — measured live, one
+ * breakfast arrived as meal `…09:19:20` with its bolus at `…09:19:19` — and a
+ * pair that straddles a minute boundary would otherwise split into two
+ * documents.
+ *
+ * 90 s: three times the ±1 s wobble, and comfortably under `MARKER_SLOT_MS`
+ * (300 s), so a meal can never reach a marker it is not adjacent to. Pairing
+ * takes the CLOSEST bolus, so widening this cannot cause a steal; it only
+ * decides how far away a candidate may be when nothing closer exists.
+ */
+export const PAIRING_TOLERANCE_MS = 90_000;
 export const MARKER_LAST_SLOT = 287;
 
 /**
@@ -916,6 +931,48 @@ export function mapMarkers(
   };
 
   /**
+   * Take the bolus CLOSEST in time to a meal, within a tolerance (#239).
+   *
+   * Why this exists rather than the minute bucket it replaces: the pump restates
+   * each marker's second independently, so one breakfast arrived as meal
+   * `…09:19:20` with its bolus at `…09:19:19`. Keying both on the minute fixes
+   * that case — and breaks the one where the pair straddles a boundary: a meal
+   * at `:19:59` and its bolus at `:20:00` land in different buckets and the one
+   * event becomes `Carb Correction` + `Correction Bolus`, doubling COB.
+   *
+   * No identity scheme can fix that; it changes the DOCUMENT COUNT, not a
+   * document's id. So the pairing has to tolerate a few seconds either side.
+   *
+   * CLOSEST WINS, and that is what makes the tolerance safe: a genuine food and
+   * its bolus are seconds apart, while two unrelated events are minutes apart,
+   * so widening the window cannot make a meal steal a neighbour's dose. The
+   * window is 90 s — three times the ±1 s wobble, under the 300 s slot, so it
+   * can never reach a marker this one is not adjacent to.
+   */
+  const nearestBolus = (mealMs: number): CareLinkMarker | undefined => {
+    let best: { marker: CareLinkMarker; delta: number } | undefined;
+    for (const [, list] of insulinByMinute) {
+      for (const candidate of list) {
+        const amount = bolusDelivered(candidate);
+        // Same eligibility rule as `takeBolus`: a zero-amount marker is a real
+        // marker (a prime, or a cancelled bolus) but it is not a dose.
+        if (amount === undefined || amount <= 0) continue;
+        const at = resolveTime(candidate);
+        if (at === null) continue;
+        const delta = Math.abs(at - mealMs);
+        if (delta > PAIRING_TOLERANCE_MS) continue;
+        if (best === undefined || delta < best.delta) best = { marker: candidate, delta };
+      }
+    }
+    if (best === undefined) return undefined;
+    // Consume it through `takeBolus` so it is removed from BOTH maps by the one
+    // code path that knows how; otherwise the leftover pass would emit it again
+    // as a `Correction Bolus` beside the meal it was just paired with.
+    const bucketKey = identityOf(best.marker, resolveTime(best.marker) as number);
+    return takeBolus(insulinByMinute.get(bucketKey));
+  };
+
+  /**
    * Put the extended-bolus shape into the fields a consumer can COMPUTE from.
    *
    * Issue #203: `programmedDuration` was preserved only in `notes`, so a 2 U
@@ -993,14 +1050,21 @@ export function mapMarkers(
     // `Carb Correction` beside a `Correction Bolus` — doubling COB for that meal
     // because Nightscout counts both. Both shapes are in this account's data.
     //
-    // So when there is no index, the bolus bucket is keyed on the marker's
-    // MINUTE (`identityOf`), which is the same tolerance the `_id` now uses for
-    // the same reason. Where an index exists this never runs and the exact slot
-    // pairing is unchanged.
+    // The minute bucket below handles the common case, but a restatement that
+    // crosses the minute boundary still splits: a meal at :19:59 with its bolus
+    // at :20:00 lands the pair either side of the boundary and produces TWO
+    // documents where one event happened (issue #239). No id scheme can fix
+    // that — one merged document cannot carry two ids — so the PAIRING has to be
+    // tolerant instead.
+    //
+    // `nearestBolus()` searches every bucket for the closest unconsumed positive
+    // bolus within PAIRING_TOLERANCE_MS and takes THAT. Closest wins, so a meal
+    // cannot steal a neighbour's bolus: a real food+insulin pair is seconds
+    // apart, while two unrelated events are minutes apart.
     const bolus = datable && mealKey !== null
       ? (typeof meal.index === 'number'
           ? takeBolus(insulinByIndex.get(mealKey as number))
-          : takeBolus(insulinByMinute.get(identityOf(meal, mealResolved as number))))
+          : nearestBolus(mealResolved as number))
       : undefined;
     // `amount` is carbs on a MEAL and units on an INSULIN; the vendor's own
     // mapping reads them from the same field name (`docs` §P1.1).
