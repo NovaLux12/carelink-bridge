@@ -33,4 +33,9 @@ npm run bundle
 step "package.json and package-lock.json agree"
 node scripts/check-version-sync.mjs
 
+# The prose. CI runs this too (cross-links job); it belongs here so `npm run
+# verify` and CI cannot disagree about whether the docs are true.
+step "docs match the repository"
+npm run --silent docs:claims
+
 printf '\nALL CI STEPS PASSED\n'

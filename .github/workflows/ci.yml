@@ -213,3 +213,8 @@ jobs:
         with:
           node-version: 22
       - run: npm run links:check -- --online
+      # Reads the PROSE. Every other check here verifies code, versions or
+      # links; none notices a paragraph that has become false, which is how the
+      # docs said the 780G was "the pump this repo is waiting on" for three
+      # weeks after it started serving live data.
+      - run: npm run docs:claims
