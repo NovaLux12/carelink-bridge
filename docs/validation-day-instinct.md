@@ -58,7 +58,7 @@ Two things to know about what you will now see:
 The device-identity and census lines are also deduped on payload *shape*, so
 each distinct shape prints once, not once per 5-minute fetch.
 
-## Step 0b — before the pump arrives
+## Step 0b — credential-free checks
 
 ```bash
 npm ci

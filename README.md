@@ -43,13 +43,13 @@ meal every poll.
 > configuration from the same discovery document and posts to the same
 > cumulus data endpoints. The **login/identity** path is not: the
 > official app calls `/api/carepartner/v2/*`, this bridge calls bare
-> `/patient/*`. Both answer `401` without a token, so which one
-> actually returns data with a valid token is **unverified** — it is
-> the second of the two authenticated checks in
-> [ROADMAP.md](./ROADMAP.md#pre-pump-authenticated-checks-cheapest-first)
-> (`npm run login` is the first).
-> Live-probed 2026-10-08; host and namespace details in
+> `/patient/*`. Both answer `401` without a token. **This is now measured
+> against a live account on a 780G + Instinct:** `/patient/*` returns data with
+> a valid token, and the carepartner path is the fallback. The discovery and
+> census details are in
 > [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md#live-carelink-api-surface).
+> First live-probed 2026-10-08; confirmed end to end on live pump data from
+> 27 November 2026.
 
 > **Community fork.** This is a community-maintained fork of
 > [domien-f/carelink-bridge](https://github.com/domien-f/carelink-bridge).
