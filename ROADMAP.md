@@ -28,7 +28,9 @@ marked shipped with a date while no such tag existed anywhere, so
 `package.json` read `0.2.0` and `git tag` stopped at `v0.2.0`. **That drift is
 now closed** — `v0.3.0` was tagged and released on 2026-11-12, `v0.3.1`
 followed the same day, `v0.4.0`/`v0.4.1` on 2026-11-14, `v0.4.2` on
-2026-11-15, `v0.5.0` on 2026-11-29, and `v0.5.9` on 2026-12-04. `package.json` reads `0.5.9`.
+2026-11-15, and `v0.5.0` on 2026-11-29. `v0.5.1`–`v0.5.8` followed between
+2026-11-29 and 2026-12-03. **`v0.5.9` is on `main` but NOT yet tagged** — the
+code is merged, the release is not cut. `package.json` reads `0.5.9`.
 
 | Phase | Code on `main` | Tag / release | Notes |
 |-------|---------------|---------------|-------|
