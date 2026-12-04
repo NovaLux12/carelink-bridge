@@ -45,8 +45,19 @@
  * the observe-server handle.
  */
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { buildStaleWebhookPayload, fireStaleWebhook } from '../src/stale-webhook.js';
+import { createStaleAlerter, decideStale, feedRecovered } from '../src/stale-watchdog.js';
+import { describeStale } from '../src/stale-message.js';
+import { advanceDataAge, type DataAgeClock } from '../src/data-age.js';
+import {
+  defaultState,
+  loadPersistentState,
+  savePersistentState,
+} from '../src/persistent-state.js';
 
 const WEBHOOK = 'https://example.com/webhook';
 const THRESH_MS = 15 * 60_000;
@@ -154,5 +165,182 @@ describe('fireStaleWebhook posts that payload (#249)', () => {
 
     await expect(fireStaleWebhook(WEBHOOK, SINCE_MS, THRESH_MS)).resolves.toBeUndefined();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * #311: the accepted-reading watermark must survive a restart.
+ *
+ * The in-memory clock (`metrics.newestReadingTimestampMs`) starts at null. A
+ * restart during a Nightscout write outage therefore reset the data-age clock
+ * to "never seen": every later poll fetched successfully (so
+ * `lastSuccessTimestamp` advanced), every upload failed, and `decideStale()`
+ * saw a null reading age and compared only the fetch age — `carelink_stale 0`,
+ * `/healthz ok`, `carelink_data_age_seconds -1` for as long as the outage
+ * lasted.
+ *
+ * This is a genuine two-run test: run 1 writes one state.json, run 2 loads that
+ * same file — the only channel between them, exactly as across a process
+ * restart.
+ */
+describe('the reading watermark survives a restart (#311)', () => {
+  const START_OF_RESTART = Date.parse('2026-12-02T12:00:00Z');
+  let dir: string;
+  let stateFile: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carelink-watermark-'));
+    stateFile = path.join(dir, 'state.json');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('run 2 reports STALE after a restart with every Nightscout write failing', () => {
+    const THRESH = 15 * 60_000;
+    const START = Date.parse('2026-12-02T10:00:00Z');
+    const LAST_ACCEPTED = START - 60 * 60_000; // the graph went flat an hour ago
+
+    // ── RUN 1: last successful upload, then the process dies ──────────────
+    const run1Clock = advanceDataAge(
+      { newestAcceptedReadingMs: null },
+      [{ date: LAST_ACCEPTED }],
+      true,
+      LAST_ACCEPTED,
+    );
+    savePersistentState(stateFile, {
+      ...defaultState(),
+      lastSuccessTimestamp: START,
+      newestAcceptedReadingTimestamp: run1Clock.newestAcceptedReadingMs,
+    });
+
+    // ── RUN 2: restart. Writes all fail; only a fetch succeeds. ────────────
+    const restored = loadPersistentState(stateFile, START + 60_000);
+    expect(restored.newestAcceptedReadingTimestamp).toBe(LAST_ACCEPTED);
+
+    // What the restarted process seeds its data-age clock with.
+    const run2Clock: DataAgeClock = {
+      newestAcceptedReadingMs: restored.newestAcceptedReadingTimestamp ?? null,
+    };
+    // Ten minutes of polls: each fetch succeeds, no batch is ever accepted.
+    let clock = run2Clock;
+    for (let poll = 0; poll < 3; poll++) {
+      const now = START + 60_000 + poll * 300_000;
+      clock = advanceDataAge(clock, [], true, now);
+      const d = decideStale(now, now, THRESH, clock.newestAcceptedReadingMs);
+      expect(d.stale, `poll ${poll + 1} must be stale`).toBe(true);
+      expect(d.elapsedMs).toBeGreaterThan(THRESH);
+    }
+
+    // And the state a later save writes keeps the watermark, so a second
+    // restart does not reset it again.
+    savePersistentState(stateFile, { ...restored, lastSuccessTimestamp: START + 60_000 });
+    expect(loadPersistentState(stateFile, START + 120_000).newestAcceptedReadingTimestamp).toBe(
+      LAST_ACCEPTED,
+    );
+  });
+
+  it('pre-#311 shape: with no persisted watermark, run 2 sees a null reading age', () => {
+    // Pins WHY the field is needed, not just that it round-trips: a state.json
+    // without it restores null, and a null reading age means the watchdog
+    // compares only the fetch age — healthy, forever, while uploads fail.
+    fs.writeFileSync(stateFile, JSON.stringify({
+      version: 1,
+      lastSuccessTimestamp: START_OF_RESTART,
+      consecutiveFailures: 0,
+      circuitOpenUntil: 0,
+      lastRefreshTokenUse: null,
+      nextScheduledRefresh: null,
+    }));
+    const restored = loadPersistentState(stateFile, START_OF_RESTART + 60_000);
+    expect(restored.newestAcceptedReadingTimestamp).toBeNull();
+    const d = decideStale(START_OF_RESTART, START_OF_RESTART + 60_000, 15 * 60_000, restored.newestAcceptedReadingTimestamp);
+    expect(d.stale).toBe(false);
+    expect(d.readingAgeMs).toBeNull();
+  });
+});
+
+/**
+ * #309: five polls of a fresh fetch with a frozen reading must produce ONE
+ * warning and ONE webhook — not five.
+ *
+ * The defect was in `main.ts`: `staleNotified = false` ran on every successful
+ * fetch, BEFORE the uploads, so a reading-age stall (fetch 200, readings 30 min
+ * old) re-armed the alert on every poll and `checkStale()` immediately re-fired
+ * it. `shouldClearStaleFlag()` — the #243 fix — only governed the recovery
+ * branch inside `checkStale()`, which the unconditional reset had already made
+ * unreachable on this path.
+ *
+ * The state machine now lives in `createStaleAlerter()` (src/stale-watchdog.ts),
+ * so this is a test of the real logic rather than a re-implementation of it.
+ * `main.ts` still owns the loop and cannot be imported; the exact call sites
+ * the `main.ts` owner must add are in the issue handover.
+ */
+describe('a reading-age stall alerts once, not once per poll (#309)', () => {
+  const POLL_MS = 300_000;
+  const FROZEN_READING_AGE_MS = 30 * 60_000;
+  const START = Date.parse('2026-12-02T09:15:01.123Z');
+
+  it('produce one warn and one webhook across five polls of a frozen feed', async () => {
+    const fetchMock = stubFetch();
+    const alerter = createStaleAlerter();
+    const actions: string[] = [];
+
+    for (let poll = 0; poll < 5; poll++) {
+      const now = START + poll * POLL_MS;
+      // Every fetch succeeded 20 s ago; the newest reading never moves. This is
+      // condition 3 from stale-watchdog.ts — the measured 2 Dec shape.
+      const decision = decideStale(now - 20_000, now, THRESH_MS, now - FROZEN_READING_AGE_MS);
+      const action = alerter.poll(decision);
+      actions.push(action);
+      if (action === 'warn') {
+        const msg = describeStale(decision, THRESH_MS, now - 20_000, now - FROZEN_READING_AGE_MS);
+        if (msg.sinceMs !== null) {
+          await fireStaleWebhook(WEBHOOK, msg.sinceMs, THRESH_MS);
+        }
+      }
+    }
+
+    // Exactly one warning in five polls. Pre-fix the flag was cleared by each
+    // successful fetch and this was ['warn','warn','warn','warn','warn'].
+    expect(actions).toEqual(['warn', 'none', 'none', 'none', 'none']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
+    // The webhook dates the outage from the READING, and it is the first poll's
+    // reading instant — not the most recent poll's fetch.
+    expect(body.since).toBe(new Date(START - FROZEN_READING_AGE_MS).toISOString());
+  });
+
+  it('re-arms exactly once when the feed actually recovers, and stays quiet after', () => {
+    const alerter = createStaleAlerter();
+    const stale = decideStale(START - 20_000, START, THRESH_MS, START - FROZEN_READING_AGE_MS);
+    expect(alerter.poll(stale)).toBe('warn');
+    expect(alerter.poll(stale)).toBe('none');
+
+    // A new reading arrives: this is a recovery.
+    const recovered = decideStale(START, START + POLL_MS, THRESH_MS, START + POLL_MS - 60_000);
+    expect(alerter.poll(recovered)).toBe('recover');
+    expect(alerter.isNotified()).toBe(false);
+
+    // And a later stall warns again — the flag is not stuck.
+    const later = START + 2 * POLL_MS;
+    const staleAgain = decideStale(later - 10_000, later, THRESH_MS, later - FROZEN_READING_AGE_MS);
+    expect(alerter.poll(staleAgain)).toBe('warn');
+  });
+
+  it('does not clear the flag on a fresh fetch with no reading at all (#311 shape)', () => {
+    // Fetch age 0, reading unknown => decideStale says stale:false. Reading that
+    // as a recovery is what silences the one alert that describes a total
+    // Nightscout outage after a restart.
+    const alerter = createStaleAlerter();
+    const stale = decideStale(START - 20_000, START, THRESH_MS, START - FROZEN_READING_AGE_MS);
+    expect(alerter.poll(stale)).toBe('warn');
+
+    const fetchOnly = decideStale(START + POLL_MS, START + POLL_MS, THRESH_MS, null);
+    expect(fetchOnly.stale).toBe(false);
+    expect(feedRecovered(fetchOnly)).toBe(false);
+    expect(alerter.poll(fetchOnly)).toBe('none');
+    expect(alerter.isNotified()).toBe(true);
   });
 });

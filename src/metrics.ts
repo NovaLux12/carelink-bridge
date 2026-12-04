@@ -52,6 +52,21 @@ let lastSuccessTimestampMs: number | null = null;
 let circuitOpen = false;
 /** Newest reading timestamp the fetch loop has handed over — drives carelink_data_age_seconds. */
 let newestReadingTimestampMs: number | null = null;
+/**
+ * The skew as it stood when the reading was accepted, in ms (#308). 0 when the
+ * reading was not future-dated.
+ *
+ * `carelink_data_age_seconds` clamps at 0, which is the honest age at the
+ * moment of acceptance but reports a skewed pump clock as perfect freshness.
+ * This is the separate, always-visible signal, so "age 0" is never the only
+ * thing an operator or an alert rule can see.
+ *
+ * `readingFutureSkewUntilMs` is the underlying INSTANT, kept so the clock object
+ * can be rebuilt on the next poll and so the gauge can decay on its own as wall
+ * time catches up with the skewed reading. The seconds value is derived from it
+ * at render time; storing a duration would report a fault for ever.
+ */
+let readingFutureSkewUntilMs: number | null = null;
 let stale = false;
 
 const uploadFailures = new Map<string, number>();
@@ -133,6 +148,24 @@ export function setNewestReading(readingTimestampMs: number): void {
   newestReadingTimestampMs = readingTimestampMs;
 }
 
+/**
+ * Record the instant at which the accepted reading stops being future-dated
+ * (#308). Pass `null` when the reading was not future-dated.
+ *
+ * One setter for one fact: the gauge seconds and `getSnapshot()`'s value are
+ * both derived from this instant, so they cannot disagree.
+ */
+export function setReadingFutureSkewUntil(untilMs: number | null): void {
+  readingFutureSkewUntilMs =
+    typeof untilMs === 'number' && Number.isFinite(untilMs) ? untilMs : null;
+}
+
+/** The skew in ms as of `nowMs`; 0 once wall time has caught up. */
+export function readingFutureSkewMs(nowMs: number = Date.now()): number {
+  if (readingFutureSkewUntilMs === null) return 0;
+  return Math.max(0, readingFutureSkewUntilMs - nowMs);
+}
+
 /** 1 when the bridge considers itself stale, 0 otherwise. */
 export function setStale(isStale: boolean): void {
   stale = isStale;
@@ -164,6 +197,8 @@ export function getSnapshot() {
     uploadFailures: new Map(uploadFailures),
     lastSuccessTimestampMs,
     newestReadingTimestampMs,
+    readingFutureSkewUntilMs,
+    readingFutureSkewSeconds: Math.floor(readingFutureSkewMs() / 1000),
     stale,
     circuitOpen,
     fetchDurationsMs: [...fetchDurationsMs],
@@ -181,6 +216,7 @@ export function reset(): void {
   uploadFailures.clear();
   lastSuccessTimestampMs = null;
   newestReadingTimestampMs = null;
+  readingFutureSkewUntilMs = null;
   stale = false;
   circuitOpen = false;
   fetchDurationsMs.length = 0;
@@ -255,6 +291,16 @@ export function renderPrometheus(): string {
   lines.push('# HELP carelink_data_age_seconds Age of the newest reading in seconds (-1 = none seen yet)');
   lines.push('# TYPE carelink_data_age_seconds gauge');
   lines.push(`carelink_data_age_seconds ${ageSec === null ? -1 : ageSec}`);
+  lines.push('');
+
+  // #308: the age above clamps at 0, so a pump clock hours fast is
+  // indistinguishable from a perfect feed on that series alone. This one is
+  // non-zero exactly when the accepted reading was dated in the future, and it
+  // stays non-zero for as long as the skew lasts. Alert on it separately:
+  // `carelink_reading_future_skew_seconds > 0` is a clock fault, not an outage.
+  lines.push('# HELP carelink_reading_future_skew_seconds How far ahead of wall time the newest accepted reading was dated, in seconds (0 = not future-dated)');
+  lines.push('# TYPE carelink_reading_future_skew_seconds gauge');
+  lines.push(`carelink_reading_future_skew_seconds ${Math.floor(readingFutureSkewMs() / 1000)}`);
   lines.push('');
 
   lines.push('# HELP carelink_stale Whether the feed is stale: no new READING within the threshold (1), regardless of whether polling still succeeds (0)');

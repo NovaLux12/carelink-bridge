@@ -153,8 +153,66 @@ describe('relativeOffset as a reading-time fallback', () => {
     });
     const out = transform(p, 24);
     expect(out.entries).toHaveLength(1);
-    // anchor + (−283 s), snapped to the second
-    expect(out.entries[0].date).toBe(Math.round(SYNTH_ANCHOR / 1000) * 1000 - 283_000);
+    // anchor + (−283 s), floored to the second
+    expect(out.entries[0].date).toBe(Math.floor(SYNTH_ANCHOR / 1000) * 1000 - 283_000);
+  });
+
+  /**
+   * #325 — the fallback must be POLL-INVARIANT.
+   *
+   * `offsetTime()` snaps the anchor with `Math.round(anchor/1000)`, which is
+   * load-bearing for marker `_id`s and must not change. But `relativeOffset`
+   * compensates for the anchor's advance in WHOLE seconds, so a raw anchor
+   * whose residue crosses .5 s between polls flips the derived time by exactly
+   * 1000 ms. Measured: anchors ...400 and ...503 with relativeOffset −300 gave
+   * 1766999700000 and 1766999701000 — the same reading, two serverside
+   * instants, two Nightscout documents (upsert is on `(sysTime, type)`).
+   *
+   * The fix is at the READING call site only: floor the anchor to the second
+   * before handing it to `offsetTime()`, which makes its `Math.round` a no-op.
+   */
+  it('yields one instant across an anchor residue that straddles .5 s', () => {
+    const mk = (anchor: number) =>
+      liveShapedPayload({
+        lastMedicalDeviceDataUpdateServerTime: anchor,
+        lastConduitUpdateServerTime: anchor,
+        sgs: [
+          { sg: 120, datetime: '', version: 1, timeChange: false, kind: 'SG', relativeOffset: -300 },
+        ] as never,
+      });
+    const a = transform(mk(1766999700400), 24).entries;
+    const b = transform(mk(1766999700503), 24).entries;
+    expect(a).toHaveLength(1);
+    expect(b).toHaveLength(1);
+    expect(b[0].date).toBe(a[0].date);
+    expect(b[0].dateString).toBe(a[0].dateString);
+    // ...and it is still the right second: anchor floor − 300 s.
+    expect(a[0].date).toBe(1766999700000 - 300_000);
+  });
+
+  it('is poll-invariant across a whole poll interval, residue included', () => {
+    // Two polls 300 s apart: the anchor advances by 300 s and the offset
+    // decreases to match, so the derived instant must not move. Residues are
+    // deliberately on opposite sides of .5 s.
+    const before = transform(
+      liveShapedPayload({
+        lastMedicalDeviceDataUpdateServerTime: 1766999700400,
+        lastConduitUpdateServerTime: 1766999700400,
+        sgs: [{ sg: 120, datetime: '', version: 1, timeChange: false, kind: 'SG', relativeOffset: -600 }] as never,
+      }),
+      24,
+    ).entries;
+    const after = transform(
+      liveShapedPayload({
+        lastMedicalDeviceDataUpdateServerTime: 1767000000503,
+        lastConduitUpdateServerTime: 1767000000503,
+        sgs: [{ sg: 120, datetime: '', version: 1, timeChange: false, kind: 'SG', relativeOffset: -900 }] as never,
+      }),
+      24,
+    ).entries;
+    expect(before).toHaveLength(1);
+    expect(after).toHaveLength(1);
+    expect(after[0].date).toBe(before[0].date);
   });
 
   it('still drops a reading when neither the string nor the offset resolves', () => {

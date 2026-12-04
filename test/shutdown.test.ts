@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { createShutdown, DEFAULT_BACKSTOP_MS } from '../src/shutdown.js';
 
 /**
@@ -118,12 +120,94 @@ describe('the forced paths exist so a stop can never hang (#279)', () => {
   });
 });
 
-describe('the backstop is shorter than the unit it runs under (#279)', () => {
-  it('is 10s, against the unit\'s TimeoutStopSec=15', () => {
+describe('the backstop covers the real wait budget (#317)', () => {
+  it('is longer than a 30s Nightscout POST — a healthy wait must not be cut off', () => {
+    // The 10 s backstop fired during a perfectly healthy in-flight upload: the
+    // POST's own timeout is 30 s (src/nightscout/upload.ts) and a CareLink
+    // request is 15 s. Truncating that poll is exactly what #279 existed to
+    // prevent, so the backstop must exceed the longest blocking call.
+    expect(DEFAULT_BACKSTOP_MS).toBeGreaterThan(30_000);
+    expect(DEFAULT_BACKSTOP_MS).toBe(60_000);
+  });
+
+  it('is shorter than the unit it runs under, and the unit FILE says so too', () => {
     // The margin is what makes the backstop useful: it must fire BEFORE systemd
-    // loses patience, or the log line it exists to write never appears.
-    expect(DEFAULT_BACKSTOP_MS).toBe(10_000);
-    expect(DEFAULT_BACKSTOP_MS).toBeLessThan(15_000);
+    // loses patience, or the log line it exists to write never appears. The
+    // unit is read rather than quoted, so raising TimeoutStopSec alone — or the
+    // backstop alone — fails here instead of in production.
+    const unit = readFileSync(
+      path.resolve(__dirname, '..', 'deploy', 'systemd', 'carelink-bridge.service'),
+      'utf8',
+    );
+    const match = /^TimeoutStopSec=(\d+)$/m.exec(unit);
+    expect(match, 'the unit must declare TimeoutStopSec').not.toBeNull();
+    const unitMs = Number(match![1]) * 1000;
+    expect(unitMs).toBeGreaterThan(DEFAULT_BACKSTOP_MS);
+    // Room to log the forced-exit line and for the exit itself.
+    expect(unitMs - DEFAULT_BACKSTOP_MS).toBeGreaterThanOrEqual(10_000);
+  });
+});
+
+describe('an in-flight side effect is drained before exit (#317)', () => {
+  it('waits for a tracked webhook POST instead of exiting underneath it', async () => {
+    // `void fireStaleWebhook(...)` left the promise unheld, so a STALE POST in
+    // flight at stop time was dropped by exit(0) — the alert lost at exactly
+    // the moment it mattered.
+    const h = harness();
+    let finished = false;
+    let release!: () => void;
+    const work = new Promise<void>((resolve) => {
+      release = () => {
+        finished = true;
+        resolve();
+      };
+    });
+    h.controller.track(work);
+
+    let drained = false;
+    const drainedPromise = h.controller.drain().then(() => {
+      drained = true;
+    });
+
+    // Give the microtask queue a turn: an unheld promise would already be gone.
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    expect(h.exit).not.toHaveBeenCalled();
+
+    release();
+    await drainedPromise;
+    expect(finished).toBe(true);
+    expect(drained).toBe(true);
+  });
+
+  it('drains immediately when nothing is in flight', async () => {
+    const h = harness();
+    await expect(h.controller.drain()).resolves.toBeUndefined();
+  });
+
+  it('a REJECTED side effect still settles the drain and does not become unhandled', async () => {
+    // The webhook already catches internally, but a drain that hung on a
+    // rejection would wedge the shutdown, and an unhandled rejection is fatal
+    // under Node 22.
+    const h = harness();
+    const failed = h.controller.track(Promise.reject(new Error('webhook down')));
+    await expect(failed).rejects.toThrow('webhook down');
+    await expect(h.controller.drain()).resolves.toBeUndefined();
+    expect(h.exit).not.toHaveBeenCalled();
+  });
+
+  it('main.ts awaits the drain before it marks the loop exited', () => {
+    // Wiring assertion: the drain exists in shutdown.ts, but it only helps if
+    // the loop calls it. `main.ts` cannot be imported (it starts the loop), so
+    // this is a source check — the same technique `test/last-alarm.test.ts`
+    // uses for the alarm/treatments contract.
+    const main = readFileSync(path.resolve(__dirname, '..', 'src', 'main.ts'), 'utf8');
+    const drainAt = main.indexOf('await shutdown.drain()');
+    const markAt = main.indexOf('shutdown.markLoopExited()');
+    expect(drainAt).toBeGreaterThan(-1);
+    expect(markAt).toBeGreaterThan(drainAt);
+    expect(main).toMatch(/shutdown\.track\(fireStaleWebhook\(/);
+    expect(main).not.toMatch(/void fireStaleWebhook\(/);
   });
 });
 

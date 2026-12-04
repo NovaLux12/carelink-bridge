@@ -27,8 +27,16 @@
  * the wall clock is near the fixture date is not a test.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { transform } from '../src/transform/index.js';
+import { advanceDataAge, futureSkewMs } from '../src/data-age.js';
+import { decideStale } from '../src/stale-watchdog.js';
+import {
+  setNewestReading,
+  setReadingFutureSkewUntil,
+  renderPrometheus,
+  reset as resetMetrics,
+} from '../src/metrics.js';
 import type { CareLinkData } from '../src/types/carelink.js';
 
 const NOW = Date.UTC(2026, 10, 29, 20, 0, 0);
@@ -135,5 +143,91 @@ describe('staleness gate', () => {
     const r = transform(payload({ dataAgeMinutes: 5 }), 24);
     expect(r.entries).toHaveLength(1);
     expect(Number.isFinite(r.entries[0].date)).toBe(true);
+  });
+});
+
+/**
+ * #308, end to end: transform → advanceDataAge → decideStale.
+ *
+ * The unit tests pin the clamp inside `advanceDataAge()`. What the issue
+ * describes is the WIRING: the data-age clock is advanced with whatever the
+ * transform produced, and both the gauge and the watchdog clamp the age at 0.
+ * So the assertion here is on the whole chain, with a payload whose newest
+ * reading is 2 h in the future beside a real reading 30 min old.
+ *
+ * Pre-fix: `newestAcceptedReadingMs` = T+2h, `decideStale` → `{stale:false,
+ * readingAgeMs:0}`. Post-fix: the clock is clamped to the observation instant,
+ * the age is honest (30 min at T0, 50 min twenty minutes later) and the skew is
+ * carried separately, so "fresh" is never reported without the fault beside it.
+ */
+describe('a future-dated reading cannot pin the clock (#308)', () => {
+  function payloadWithFutureReading(): CareLinkData {
+    return {
+      lastConduitUpdateServerTime: NOW - 60_000,
+      lastMedicalDeviceDataUpdateServerTime: NOW - 60_000,
+      currentServerTime: NOW,
+      sMedicalTime: new Date(NOW - 60_000).toISOString(),
+      sMedicalDeviceTime: new Date(NOW - 60_000).toISOString(),
+      clientTimeZoneName: 'Europe/London',
+      sgs: [
+        {
+          sg: 120,
+          datetime: new Date(NOW - 30 * 60_000).toISOString(),
+          kind: 'SG',
+          version: 1,
+          timeChange: false,
+        },
+        {
+          sg: 140,
+          datetime: new Date(NOW + 2 * 3_600_000).toISOString(),
+          kind: 'SG',
+          version: 1,
+          timeChange: false,
+        },
+      ],
+      markers: [],
+    } as unknown as CareLinkData;
+  }
+
+  it('the clock, the gauge and the watchdog all report an honest age', () => {
+    const THRESH = 15 * 60_000;
+    const r = transform(payloadWithFutureReading(), 288);
+    expect(r.stale).toBeUndefined();
+    // The transform passes the future reading through by design — a pump clock
+    // hours fast is real data, and dropping it would lose readings.
+    expect(r.entries).toHaveLength(2);
+    expect(r.entries[1]!.date).toBe(NOW + 2 * 3_600_000);
+
+    const clock = advanceDataAge({ newestAcceptedReadingMs: null }, r.entries, true, NOW);
+    // Clamped to the instant the bridge saw it, NOT the future timestamp.
+    expect(clock.newestAcceptedReadingMs).toBe(NOW);
+    expect(futureSkewMs(clock, NOW)).toBe(2 * 3_600_000);
+
+    // Right now: age 0 (truthful — it was just accepted) but flagged future.
+    const atT0 = decideStale(NOW, NOW, THRESH, clock.newestAcceptedReadingMs, futureSkewMs(clock, NOW));
+    expect(atT0.readingAgeMs).toBe(0);
+    expect(atT0.futureDated).toBe(true);
+
+    // The gauge must agree with the decision, and must NOT read as a perfect
+    // feed just because the age clamps at 0.
+    // The gauge renders against the real clock; pin it to the test's NOW.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW));
+    setNewestReading(clock.newestAcceptedReadingMs!);
+    setReadingFutureSkewUntil(clock.futureSkewUntilMs ?? null);
+    const exposition = renderPrometheus();
+    const line = (p: string) => exposition.split('\n').find((l) => l.startsWith(p));
+    expect(Number(line('carelink_data_age_seconds ')!.split(' ')[1])).toBe(0);
+    expect(Number(line('carelink_reading_future_skew_seconds ')!.split(' ')[1])).toBe(7200);
+    vi.useRealTimers();
+    resetMetrics();
+
+    // Twenty minutes later with nothing accepted (Nightscout rejecting every
+    // write): pre-fix the clock was still at T+2h and this read 0 / not stale.
+    const later = NOW + 20 * 60_000;
+    const clockLater = advanceDataAge(clock, [], true, later);
+    const d = decideStale(later, later, THRESH, clockLater.newestAcceptedReadingMs, futureSkewMs(clockLater, later));
+    expect(d.readingAgeMs).toBe(20 * 60_000);
+    expect(d.stale).toBe(true);
   });
 });

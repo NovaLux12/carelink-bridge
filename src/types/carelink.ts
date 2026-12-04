@@ -8,7 +8,14 @@ export interface CareLinkSG {
   datetime?: string;
   version: number;
   timeChange: boolean;
-  kind: 'SG';
+  /**
+   * `'SG'` for a real sensor reading. NOT an invariant (#306): the wire also
+   * carries mutation rows here, tagged `CAL`, `CALIBRATION`, `BG` or `METER`,
+   * which `sgvEntries()` drops before publication. The type used to say `'SG'`
+   * only, and that false narrowness is part of why those rows were counted as
+   * unit evidence and could relabel a whole mmol/L payload as mg/dL.
+   */
+  kind?: string;
   // Per-reading optional fields (#85). `sensorState` lets a warm-up or
   // calibration-required reading be distinguished from a normal one, and is
   // published on the devicestatus `connect` block when present.

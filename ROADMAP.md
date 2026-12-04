@@ -61,6 +61,7 @@ on `devicestatus.carelink.bgTargets` (#148), `relativeOffset` consumed (#147), a
 | v0.5.6 | ✅ | **v0.5.6** (2026-11-30) | CI only: the macOS leg moves to tag pushes, because GitHub's macOS arm64 runners could not be acquired at all (three attempts, zero steps, ~54 min). No code change — this release verifies the new gate. |
 | v0.5.8 | ✅ | **v0.5.8** (2026-12-03) | A full audit of the data, duplication, reliability, observability, security and test surfaces: 25 fixes, 1,079-test suite. The three that changed what the bridge does with your data are the mmol/mg-dL unit decision (#238), marker timestamps that were an hour early (#251), and a frozen HTTP 200 that ended the carepartner endpoint search (#295). Also adds `docs/OPERATIONS.md`, a duplicate detector, and release tooling that refuses to run until the changelog section exists. |
 | v0.5.7 | ✅ | **v0.5.7** (2026-11-30) | A constant payload offset (`GMT+00:00`) could override a configured IANA zone, dating readings an hour wrong through BST without any error. Now a constant loses to `CARELINK_ASSUME_TIMEZONE`; a payload *IANA* zone still wins. 957-test suite. |
+| v0.5.9 | 🟡 | **v0.5.9** (not yet tagged) | One defect with many faces: a treatment's identifier was derived from how it happened to be assembled on a given poll, so a meal and its bolus arriving in different polls, or two boluses in the same minute, could each be stored twice under two ids. The identifier is now intrinsic to the marker (`minute \| marker.type \| content \| ordinal`), which also closes the window-drain renumbering. Forward-only: bolus ids are not recomputable from stored rows, so existing rows are left alone rather than deleted or duplicated (91% of a live window was that class). Plus eight poll-loop defects including a data-age gauge that a future-dated reading could pin at zero, alarms swallowed with the stale readings they arrived with, and the release-please manifest sitting a release behind. All 18 workflow actions SHA-pinned, `release.yml` split so no write token reaches a job that runs `npm ci`, and a weekly drift workflow so the docs cannot rot unseen. 1,241-test suite. |
 | v0.6.0 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
 `Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle
 (#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining:
@@ -410,7 +411,7 @@ a number yet, so the work below is unchanged and carries the next patch.
       against: verified is that the YAML parses, the image builds, and the
       entrypoint handles the `logindata.json` and `/data` problems; **unverified**
       is that the Supervisor accepts, builds and starts it. See
-      [ADR 0010](./docs/adr/0010-home-assistant-add-on-is-packaging-only.md).
+      [ADR 0011](./docs/adr/0011-home-assistant-add-on-is-packaging-only.md).
       Remains unticked: an untested app is not a shipped one.
 
 **What unblocks the single-binary work:** ~~confirming `puppeteer-core` (login

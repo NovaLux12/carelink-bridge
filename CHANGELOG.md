@@ -14,6 +14,147 @@ record, not reconstructed.
 
 _Nothing yet._
 
+## [0.5.9] — unreleased
+
+A correctness release across the transform, the poll loop and the release path.
+Every fix below has a regression test that fails against 0.5.8, and each was
+reproduced against the built `dist/` before it was changed.
+
+**No breaking changes to configuration.** One change IS visible in stored data:
+identifiers for events after this deploy are derived differently (see below), so
+read that section before deploying.
+
+### Read this first: treatment identifiers change
+
+The identifier on every newly published treatment is now derived from the marker
+itself rather than from the pairing outcome — `sha1(minute | marker.type |
+intrinsic content | ordinal)`. Three inputs left the hash: `eventType`, `carbs`
+and emission position. That is what stops the same physical event being stored
+twice under two ids.
+
+**Existing rows are not migrated, and cannot be.** For bolus rows the new inputs
+are not present in the stored document, so the value is not recomputable; 91% of a
+live window was this class. The scheme is therefore forward-only: events after the
+upgrade carry a correct identifier, events already stored keep theirs. No deletes,
+no duplicate doses. See #331 for the four options considered.
+
+### Data correctness
+
+- **A `255` sentinel on a mmol/L payload was published as 4595 mg/dL** (#324).
+  The value gate ran before the ×18 conversion, so the sentinel was inside the
+  plausibility ceiling. Now tested against the declared unit before converting;
+  a real 41 mmol/L DKA reading still publishes (739 mg/dL).
+- **Non-SG rows could flip a payload's unit** (#306). `CAL`/`BG` rows in `sgs[]`
+  were excluded from publication but still counted as evidence for the
+  mmol-vs-mg-dL majority vote. On a short payload five of them outvoted two real
+  readings. The majority-of-population protection that catches a genuinely
+  mislabelled payload is preserved.
+- **A zoneless value bound to the host time zone** (#307). When the clock anchor
+  carried an explicit offset, a zoneless reading or marker was parsed in the
+  host's zone — 9 hours apart between a London and a Tokyo host for the same
+  payload. The error cancelled when the anchor was also zoneless, which is why it
+  was never seen live; that case is deliberately unchanged.
+- **The `relativeOffset` fallback re-dated a reading by a second** (#325) when the
+  anchor's sub-second residue crossed .5 s. Latent: requires a reading with no
+  parseable time string.
+
+### Treatment identity
+
+- **A meal published before its bolus was datable was stored twice** (#301) —
+  once as `Carb Correction`, again as `Meal Bolus` — so COB counted the carbs
+  twice. Now one identifier across both.
+- **`nearestBolus()` chose one bolus and consumed another** (#302), misattributing
+  the dose when two boluses fell in the same minute.
+- **One bolus within 90 s of two meals went to whichever meal came first** (#303),
+  so reordering the wire array changed which meal got the insulin.
+- **Same-minute siblings got their `occurrence` from emission position** (#304,
+  #237), so a sibling draining out of the rolling window renumbered the survivor
+  and Nightscout stored the dose again.
+- **Index-carrying boluses paired by exact slot** (#305), splitting one meal+bolus
+  into two rows on a one-slot shift.
+- **A mid-delivery square-wave bolus was dropped** (#312), and `bolusSplit()`
+  fabricated a programmed extended tail once fast delivery had started.
+
+### The poll loop
+
+- **A future-dated reading pinned the data-age gauge at zero** (#308) and could
+  hold the stale watchdog down for up to 26 hours.
+- **`staleNotified` was cleared on every successful poll** (#309), so a
+  reading-age stall re-sent the same warning and webhook every poll.
+- **The accepted-reading watermark lived only in memory** (#311), so after a
+  restart a bridge whose writes were all failing reported healthy indefinitely.
+- **A future `lastSuccessTimestamp` on restore was accepted verbatim** (#314),
+  pinning the fetch-age watchdog after a backwards clock step.
+- **Breaker failures from a 200-with-unusable-payload were never persisted**
+  (#315). At the default 300 s interval the cooldown expires between polls, so a
+  restart reset the count and the breaker never stayed open for the whole outage.
+- **A partially-accepted Nightscout echo committed the whole batch** (#316).
+- **The 10 s shutdown backstop fired during a healthy 15 s request** and an
+  in-flight stale webhook was not drained (#317).
+- **A changed devicestatus payload was suppressed at a frozen device clock**
+  (#320), so a new alarm never reached Nightscout when the pump clock had not moved.
+- **A future-dated reading was offered twice** when wall time reached it (#328),
+  because the prune removed it from the future set without adding it to the
+  ordinary set.
+
+### Alarms
+
+- **A critical alarm was dropped with the stale readings it arrived with** (#321).
+  `transform()` returned before the alarm was evaluated, so a `STOP USING PUMP`
+  produced no alarm line at all. The stale verdict now stands and the alarm is
+  evaluated independently of it.
+- **The glucose an alarm fired at was dropped** (#323). `lastAlarm.sg` was typed,
+  observed on the wire, and read by nothing — "Urgent Low" with no indication of
+  how low.
+- **The reservoir pill rendered the raw percent** (#322), so a malformed value
+  showed as `250%` beside a validated `reservoirPercent` of `undefined`.
+
+### Auth and diagnostics
+
+- **`CumulusUpgradeRequiredError` told operators to change a setting that cannot
+  help** (#326). `206 "Upgrade application"` is a retired ROUTE, not a version
+  floor — raising `CARELINK_APP_VERSION` returns the same 206 at any value. The
+  message now says so, and a 400 whose body mentions "upgrade" no longer
+  masquerades as a 206.
+- **Any 4xx without `Retry-After` deleted `logindata.json`** (#319), including
+  `408`, `425` and `429`. A deletion also incremented no metric.
+- **A consumed refresh token could be replayed after a restart** (#327), which
+  Auth0 answers by revoking the whole token family.
+
+### Release path
+
+- **The release-please manifest sat a release behind** (#329): v0.5.8 was tagged
+  and published while the manifest still read 0.5.7, so the next release would be
+  computed from a stale base. `release-prepare.mjs` now writes it in the same
+  operation as `package.json`, and `check-version-sync.mjs` compares them.
+
+### Supply chain
+
+- **All 18 `uses:` are pinned to commit SHAs**, and `sha_pinning_required` is on
+  at the repository level, so a tag-pinned action is now rejected rather than
+  trusted.
+- **`release.yml` no longer grants `contents: write` to a job that runs
+  `npm ci`.** It is split `verify` → `publish`; the write token is scoped to a
+  job whose only step is `gh release create`, and it runs no install.
+- **`docker.yml` gained the ancestry check `release.yml` always had.** A tag on an
+  unreviewed branch could previously move `:latest`.
+- **Docker base image is tracked by dependabot**, and branch deletion on merge is
+  on, so merged branches stop accumulating.
+
+### Documentation and CI
+
+- **Two relative links were live 404s on `main`** — `ROADMAP.md` and
+  `deploy/README.md` both pointed at `docs/adr/0010-…` for a file that is `0011-…`.
+  `links:check` only ever resolved cross-repo URLs, so nothing caught it. It now
+  resolves relative `.md` links too.
+- **ADR 0008 listed a pre-Node-22 required check** two matrix bumps after Node 20
+  was dropped. `docs:claims` now catches stale required-check names.
+- **A weekly `drift` workflow** runs the link, claim and version checks on a
+  schedule, so the suite is no longer silent when the repo is quiet.
+- **CodeQL default setup is enabled**, issue templates no longer allow blank
+  issues, and a `config.yml` routes vulnerabilities to a private advisory rather
+  than a public issue.
+
 ## [0.5.8] — 2026-12-03
 
 A hardening release across the whole pipeline. Every fix below was found by a
@@ -1945,7 +2086,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.9...HEAD
+[0.5.9]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.5...v0.5.6

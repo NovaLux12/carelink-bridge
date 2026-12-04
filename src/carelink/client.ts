@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import axios, { type AxiosInstance } from 'axios';
 import * as logger from '../logger.js';
-import { loadLoginData, writeLoginDataAtomic, isTokenExpired, refreshToken, decodeTokenPayload } from './token.js';
+import { loadLoginData, writeLoginDataAtomic, isTokenExpired, refreshToken, decodeTokenPayload,
+  reconcilePendingRefresh, writePendingRefresh, clearPendingRefresh } from './token.js';
 import type { LoginData } from '../types/carelink.js';
 import { CircuitBreaker, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_COOLDOWN_MS } from '../circuit-breaker.js';
 import { isPermanentRefreshFailure } from '../refresh-failure.js';
@@ -174,7 +175,32 @@ export class CareLinkClient {
     // successful refresh already consumed — and re-sending it is what turns a
     // disk error into a revoked credential family.
     let loginData = this.tokenNotPersisted ? this.unpersistedLoginData : null;
-    loginData ??= loadLoginData(this.loginDataPath);
+    if (!loginData) {
+      loginData = loadLoginData(this.loginDataPath);
+      if (loginData) {
+        // #327: a refresh in a previous process may have consumed the refresh
+        // token this file holds. The pending-refresh sidecar is the durable
+        // record of that; consult it BEFORE anything can send the token. Its
+        // absence means the file is the newest state (the successful primary
+        // write removes the record).
+        const reconciled = reconcilePendingRefresh(this.loginDataPath, loginData);
+        if (reconciled.kind === 'refuse') {
+          // Do NOT delete logindata.json and do NOT send the token. The
+          // operator's one action is `npm run login`, which writes a fresh
+          // token and clears the record.
+          logger.error(reconciled.message, { component: 'token', path: this.loginDataPath });
+          throw new Error(reconciled.message);
+        }
+        loginData = reconciled.loginData;
+        if (reconciled.adopted) {
+          // The sidecar held the tokens the last refresh obtained but could not
+          // save. Use them from memory (they are the newest), and let the next
+          // successful primary write re-arm the file.
+          this.tokenNotPersisted = true;
+          this.unpersistedLoginData = loginData;
+        }
+      }
+    }
     if (!loginData) {
       throw new Error(
         'No logindata.json found. Run "npm run login" first to authenticate with CareLink.',
@@ -182,6 +208,25 @@ export class CareLinkClient {
     }
 
     if (forceRefresh || isTokenExpired(loginData.access_token)) {
+      // The token this refresh is about to spend. Captured before the POST
+      // because after it returns, `loginData` is the NEW token set.
+      const sentRefreshToken = loginData.refresh_token;
+      // #327: record the refresh INTENT before the POST. If the process dies
+      // after Auth0 has consumed this token but before the replacement is
+      // durable, the next process can see that this exact token was sent and
+      // must not send it again. Best-effort in one direction only: if the record
+      // cannot be written the disk is already failing, the primary write below
+      // will fail too, and refusing to refresh would stop data delivery — which
+      // is the outcome #243 deliberately accepted. Log it loudly instead.
+      try {
+        writePendingRefresh(this.loginDataPath, 'intent', sentRefreshToken);
+      } catch (e) {
+        logger.error(
+          'Could not record the refresh intent (#327) — a restart between the token request ' +
+            'and its save could replay a consumed refresh token. Fix the disk problem.',
+          { component: 'token', error: (e as Error).message, path: this.loginDataPath },
+        );
+      }
       try {
         loginData = await refreshToken(loginData);
         this.lastRefreshAt = Date.now();
@@ -193,29 +238,53 @@ export class CareLinkClient {
         // a succeeded refresh that fails to persist is still a refresh.
         incTokenRefresh('success');
       } catch (e) {
-        // Permanent auth failure (any 4xx from the refresh endpoint
-        // without Retry-After — see src/refresh-failure.ts) means the
-        // refresh token is dead and the operator must re-login. The
-        // canonical case is HTTP 400 + invalid_grant / invalid_client,
-        // but Auth0 has also been seen returning HTTP 401/403 with
-        // empty bodies when the refresh token is revoked out-of-band
-        // (issue #65). Any other error (transport, 5xx, 4xx with
-        // Retry-After, local exception) is treated as recoverable: the
-        // refresh token may still be valid, so retain the file and
-        // rethrow for the retry loop to handle.
+        // Counted BEFORE the permanent branch. This counter is the one signal
+        // built for a token outage, and it used to sit only on the recoverable
+        // path — so the permanent branch, the one that deletes the credential
+        // and stops the feed, incremented nothing (found while fixing #319).
+        incTokenRefresh('failure');
+        // Permanent auth failure: an Auth0 400/422 naming `invalid_grant` /
+        // `invalid_client`, or an observed 401/403 revocation (#65) — see
+        // src/refresh-failure.ts for the exact rule. The refresh token is dead
+        // and the operator must re-login. Everything else (transport, 5xx,
+        // throttling, 4xx that says nothing about the credential, local
+        // exceptions) keeps the file and is rethrown for the retry loop.
         if (isPermanentRefreshFailure(e)) {
           try { fs.unlinkSync(this.loginDataPath); } catch { /* ignore */ }
+          // The sidecar's `sentRefreshTokenSha256` refers to a token that is
+          // gone with the file; leaving it would make a later start refuse for
+          // no reason once `npm run login` has not yet run.
+          clearPendingRefresh(this.loginDataPath);
           logger.error('Deleted logindata.json — refresh token rejected. Run "npm run login" to re-authenticate.', { component: 'token' });
           throw new Error('Refresh token rejected. Run "npm run login" to log in again.');
         }
         // Recoverable — rethrow the original error verbatim so the retry
-        // loop in fetch() can apply its own backoff policy.
-        incTokenRefresh('failure');
+        // loop in fetch() can apply its own backoff policy. The intent record
+        // stays: a 5xx/transport failure does not prove the token was consumed,
+        // but if it actually was, the next process must not send it again.
         throw e;
+      }
+
+      // #327: the refresh succeeded, so the token just sent is consumed. Make
+      // the replacement durable in the sidecar BEFORE the primary write, which
+      // is the one that can fail. Recording is best-effort here — the in-memory
+      // copy below keeps the CURRENT process correct either way — but if the
+      // primary write then fails too, a restart is only safe because of this
+      // record, so a failure to write it is logged at error level.
+      try {
+        writePendingRefresh(this.loginDataPath, 'replacement', sentRefreshToken, loginData);
+      } catch (e) {
+        logger.error(
+          'Refreshed tokens could not be recorded in the pending-refresh sidecar either — ' +
+            'a restart before the next successful write could replay a consumed refresh token.',
+          { component: 'token', error: (e as Error).message, path: this.loginDataPath },
+        );
       }
       try {
         writeLoginDataAtomic(this.loginDataPath, loginData);
         // The write landed: this copy is now on disk, so stop preferring it.
+        // `writeLoginDataAtomic` has also cleared the pending-refresh sidecar —
+        // the successful write is what makes it redundant.
         this.tokenNotPersisted = false;
       } catch (e) {
         // ⚠ A REFRESH THAT SUCCEEDED BUT COULD NOT BE SAVED MUST NOT BE RETRIED
@@ -241,8 +310,8 @@ export class CareLinkClient {
         this.unpersistedLoginData = loginData;
         logger.error(
           'Refreshed token could not be written to logindata.json — continuing on the ' +
-            'in-memory token. The new refresh token will be LOST on restart, so fix ' +
-            'the disk problem before then.',
+            'in-memory token. The pending-refresh sidecar keeps the new refresh token for a ' +
+            'restart, but fix the disk problem so the primary file is re-armed.',
           { component: 'token', error: (e as Error).message, path: this.loginDataPath },
         );
       }

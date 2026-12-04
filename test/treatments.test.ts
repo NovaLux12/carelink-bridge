@@ -336,14 +336,19 @@ describe('mapMarkers', () => {
   });
 
   it('distinguishes a meal from a carb correction at the same time', () => {
-    // Same instant, same carbs, different event type — must not collide, or one
-    // would overwrite the other.
+    // Same instant, same carbs, but a different MARKER type — must not collide,
+    // or one would overwrite the other.
     //
     // #223: this used to read `treatmentId(ANCHOR, …)` — raw milliseconds. The
     // id is now hashed from `identityOf()`'s string, because hashing the derived
     // millisecond was what let a ±1 s pump wobble mint a new row every poll.
-    expect(treatmentId('29000000', 'Meal Bolus', 40, undefined))
-      .not.toBe(treatmentId('29000000', 'Carb Correction', 40, undefined));
+    //
+    // #301: the third argument is the MARKER's wire type, not the emitted
+    // `eventType`. A MEAL published as `Meal Bolus` and the same MEAL published
+    // as `Carb Correction` now hash IDENTICALLY, on purpose — that is what lets
+    // the later, paired payload replace the earlier bare row.
+    expect(treatmentId('29000000', 'MEAL', '', 0))
+      .not.toBe(treatmentId('29000000', 'INSULIN', '', 0));
   });
 
   it('stamps enteredBy and notes so the provenance is visible downstream', () => {

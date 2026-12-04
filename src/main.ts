@@ -11,14 +11,27 @@ import { loadConfig } from './config.js';
 import { CareLinkClient } from './carelink/client.js';
 import { transform } from './transform/index.js';
 import { makeRecencyFilter } from './filter.js';
-import { upload } from './nightscout/upload.js';
+import { uploadWithEcho } from './nightscout/upload.js';
+import {
+  alarmOnRefusedPayload,
+  alarmSignature,
+  alarmOnlyDeviceStatus,
+  suspendLevelAfterDelivery,
+  selectAccepted,
+  sgvSignature,
+  deviceStatusSignature,
+  deviceStatusContentSignature,
+  includeOnContentChange,
+  stripTrendOnEmptyNewestSlot,
+} from './poll-cycle.js';
+import { logLastAlarm } from './last-alarm.js';
 import { classifyPayloadShape } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
 import { describeStale, shouldClearStaleFlag } from './stale-message.js';
 import { fireStaleWebhook } from './stale-webhook.js';
 import { advanceDataAge } from './data-age.js';
-import { createShutdown } from './shutdown.js';
+import { createShutdown, DEFAULT_BACKSTOP_MS } from './shutdown.js';
 import * as logger from './logger.js';
 import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
@@ -78,6 +91,18 @@ let staleNotified = false;
 // level is carried here — and in state.json, so a restart cannot manufacture an
 // onset for an episode already in progress.
 let suspended: boolean | null = persisted.suspended ?? null;
+
+// #320: the last devicestatus CONTENT signature actually delivered. The recency
+// filter keys on `created_at` alone, so a changed alarm at a frozen device clock
+// looks identical to the row already sent; this notices the difference.
+// In-memory only, deliberately: a restart re-offers everything, which Nightscout
+// upserts on `_id`.
+let lastDeviceStatusContent: string | null = null;
+
+// #321: the signature of the last alarm PUBLISHED from a payload the staleness
+// gate refused. `transform()` re-serves the same payload each poll, so this
+// keeps the `[LastAlarm]` line and the annotation to once per alarm occurrence.
+let lastRefusedAlarm: string | null = null;
 
 function persistState(): void {
   try {
@@ -139,7 +164,11 @@ function checkStale(): void {
       // successful fetch. Sending the fetch time on a reading-age stall told a
       // webhook consumer the outage began seconds ago.
       if (msg.sinceMs !== null) {
-        void fireStaleWebhook(config.staleWebhookUrl, msg.sinceMs, config.staleThresholdMs);
+        // #317: the promise must be HELD, not just started. `void` here meant an
+        // in-flight STALE POST at stop time was dropped by `exit(0)` — the one
+        // alert that matters most, lost at the one moment it is most likely.
+        // `track` registers it with the shutdown controller's drain.
+        shutdown.track(fireStaleWebhook(config.staleWebhookUrl, msg.sinceMs, config.staleThresholdMs));
       }
     }
   } else if (staleNotified && shouldClearStaleFlag(decision)) {
@@ -187,13 +216,14 @@ if (config.metricsPort > 0) {
 const shutdown = createShutdown(
   {
     onSignal: (signal) => {
-      logger.info(`Received ${signal} — finishing the current poll (max 10s)`, {
+      logger.info(`Received ${signal} — finishing the current poll (max ${DEFAULT_BACKSTOP_MS / 1000}s)`, {
         component: 'bridge',
         signal,
       });
       // Wake `sleep()` so an idle loop notices immediately. Without this the
       // stop waits up to the full poll interval (300 s) — see the note on
-      // `abortSignal`. systemd's TimeoutStopSec is 15 s.
+      // `abortSignal`. systemd's TimeoutStopSec is now 90 s: the backstop is
+      // 60 s, which must exceed a 30 s Nightscout POST plus a 15 s fetch (#317).
       abortSignal.aborted = true;
     },
     onForced: (reason) =>
@@ -232,14 +262,18 @@ process.on('SIGINT', () => shutdown.signal('SIGINT'));
 // `sleep()` lives in ./sleep.ts so it can be tested; importing this file starts
 // the loop, which is why nothing here is unit-testable directly.
 
-async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean> {
+async function uploadIfNew(
+  items: unknown[],
+  endpoint: string,
+  keyOf: (row: never) => string,
+): Promise<{ ok: boolean; accepted: unknown[] }> {
   if (items.length === 0) {
     logger.log('No new items for', endpoint);
     // Nothing to send is not a failure: there is nothing to retry.
-    return true;
+    return { ok: true, accepted: [] };
   }
   try {
-    const stored = await upload(items, endpoint, config.nsSecret);
+    const { stored, echoed } = await uploadWithEcho(items, endpoint, config.nsSecret);
     // Derive the metric label from the endpoint we actually posted to. The
     // previous shape was a two-way `entries` / not-`entries` test, so treatments
     // were counted as devicestatus the moment they became a third target.
@@ -257,22 +291,24 @@ async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean>
     // — `lib/server/treatments.js:163` returns `objOrArray`,
     // `devicestatus.js:159,170` returns `statuses` including the re-sent copies
     // it did not insert, and `entries` returns `docs`. So `stored` equals
-    // `items.length` in the normal case and the gap branch below is
-    // effectively unreachable.
+    // `items.length` in the normal case.
     //
-    // The load-bearing check lives in `upload()`: it throws when Nightscout
-    // answers 200 but stores none of a non-empty payload, which is the
-    // silent-discard case that matters. This log is accounting, not proof.
+    // CORRECTED AGAIN (#316): the gap branch is not merely accounting. A short
+    // echo is a shorter, non-empty array, which `upload()` returns normally by
+    // design — so the caller must commit exactly the rows the server echoed,
+    // and re-offer the rest. `selectAccepted` does that by identity, because a
+    // count cannot say WHICH rows came back.
+    const accepted = selectAccepted(items, echoed, keyOf as (row: unknown) => string);
     if (stored !== items.length) {
       logger.info(
         'Nightscout accepted ' + stored + ' of ' + items.length + ' item(s) in the ' +
-          'response — the remainder were dropped server-side',
-        { endpoint, sent: items.length, accepted: stored },
+          'response — the remainder were dropped server-side and will be re-offered',
+        { endpoint, sent: items.length, accepted: stored, reoffer: items.length - stored },
       );
     } else {
       logger.info('Upload accepted', { endpoint, count: stored });
     }
-    return true;
+    return { ok: true, accepted };
   } catch (err) {
     // Continue even if Nightscout can't be reached, but COUNT it. Before this
     // the failure existed only as a log line, so a Nightscout that had started
@@ -290,8 +326,74 @@ async function uploadIfNew(items: unknown[], endpoint: string): Promise<boolean>
     logger.error('Upload failed', { endpoint, reason, error: (err as Error).message });
     // The caller must NOT commit these to the recency filter: a failed POST
     // used to lose the batch permanently (issue #212).
-    return false;
+    return { ok: false, accepted: [] };
   }
+}
+
+/**
+ * Publish the alarm carried by a payload the staleness gate REFUSED (#321).
+ *
+ * The gate exists to stop publishing READINGS whose clock is frozen; it is not
+ * a statement that the pump is fine. `transform()` returns before
+ * `deviceStatusEntry()`, so `evaluateLastAlarm()` — whose only caller lives
+ * there — never ran, and a code-24 "STOP USING PUMP" on a 30-minute-old data
+ * clock produced no `[LastAlarm]` line and no annotation at all. Measured: the
+ * generic `Stale CareLink data … payload refused` WARN appeared, the
+ * pump-specific line did not.
+ *
+ * So the alarm is evaluated here, independently of the verdict, and BOTH are
+ * reported: the stale warning is untouched, and the alarm gets the log line the
+ * journald contract requires plus a minimal devicestatus row carrying
+ * `last_alarm`.
+ *
+ * Logged and annotated once per alarm OCCURRENCE, not once per poll: the same
+ * refused payload is re-served until the clock recovers, and a line a minute
+ * for 20 minutes trains the operator to ignore the one that matters. A new
+ * alarm — a new datetime, a new code — is a new signature and reports again.
+ * A delivery failure does NOT consume the signature, so the next poll retries.
+ */
+async function publishRefusedAlarm(data: Parameters<typeof transform>[0]): Promise<void> {
+  const evaluation = alarmOnRefusedPayload(data);
+  if (!evaluation) return;
+
+  const signature = alarmSignature(evaluation);
+  if (signature === lastRefusedAlarm) return;
+
+  logLastAlarm(evaluation);
+
+  // Benign chatter (code 62 "New notification received from CareLink" and the
+  // like) is logged — `logLastAlarm` handles the tiering — but it does not mint
+  // a devicestatus row on a payload whose readings were refused: an annotation
+  // of "nothing happened" adds a document per notification while telling a
+  // reader nothing. Only tiers that mean something about the pump are published.
+  if (evaluation.severity === 'other') {
+    lastRefusedAlarm = signature;
+    return;
+  }
+
+  const row = alarmOnlyDeviceStatus(data, evaluation);
+  if (!row) {
+    // No usable alarm time, so no truthful `created_at`. The log line above is
+    // the whole record; say so rather than inventing a timestamp.
+    logger.warn('Alarm on a stale payload has no usable time — logged, not annotated', {
+      component: 'bridge',
+      code: evaluation.annotation.code,
+    });
+    lastRefusedAlarm = signature;
+    return;
+  }
+
+  const result = await uploadIfNew([row], devicestatusUrl, deviceStatusSignature);
+  if (result.ok) {
+    lastRefusedAlarm = signature;
+    logger.warn('Alarm published from a refused (stale) payload', {
+      component: 'bridge',
+      code: evaluation.annotation.code,
+      severity: evaluation.severity,
+    });
+  }
+  // On failure the signature is not consumed: the next poll re-offers the same
+  // row, which Nightscout upserts on `_id`.
 }
 
 async function requestLoop(): Promise<void> {
@@ -341,6 +443,12 @@ async function requestLoop(): Promise<void> {
           metrics.observeFetchDuration(Date.now() - t0);
           metrics.setCircuitOpen(client.isCircuitOpen());
           metrics.setStale(true);
+          // #321: the stale verdict is about the READINGS, not the pump.
+          // `transform()` returns before `deviceStatusEntry()`, which is the
+          // only caller of `evaluateLastAlarm()`, so a fresh critical alarm on a
+          // frozen data clock used to be neither logged nor annotated. Do both
+          // here, ALONGSIDE the stale verdict — never instead of it.
+          await publishRefusedAlarm(data);
           checkStale();
           if (isShuttingDown()) break;
           await sleep(config.interval, abortSignal);
@@ -351,16 +459,24 @@ async function requestLoop(): Promise<void> {
         metrics.setLastSuccess(Date.now());
         metrics.observeFetchDuration(Date.now() - t0);
 
-        // Advance the suspend level only when this payload actually said
-        // something about it. A payload with no LGS marker reports `null`
+        // Advance the suspend level only AFTER delivery (#310) — see the note
+        // at the assignment below. A payload with no LGS marker reports `null`
         // ("learned nothing"), and writing that through would look like a
         // resume and manufacture an onset on the next poll.
-        if (transformed.suspendLevel !== null && transformed.suspendLevel !== undefined) {
-          suspended = transformed.suspendLevel;
-        }
 
-        const newSgvs = filterSgvs(transformed.entries);
-        const newDeviceStatuses = filterDeviceStatus(transformed.devicestatus);
+        const newSgvs = stripTrendOnEmptyNewestSlot(filterSgvs(transformed.entries), data);
+        // #320: the devicestatus filter keys on `created_at`, which derives only
+        // from the device clock — so a CHANGED alarm at a frozen clock compares
+        // equal to the row already sent and is suppressed. Offer the payload's
+        // rows whenever their CONTENT (clock + alarm) differs from last time.
+        const contentDecision = includeOnContentChange(
+          filterDeviceStatus(transformed.devicestatus),
+          transformed.devicestatus,
+          deviceStatusContentSignature,
+          lastDeviceStatusContent,
+        );
+        const newDeviceStatuses = contentDecision.rows;
+        const nextDeviceStatusContent = contentDecision.signature;
         // Treatments carry a deterministic _id (see transform/treatments.ts), so
         // Nightscout's own _id dedup makes a re-post an UPDATE rather than a
         // duplicate. No local filter is applied: a marker we already sent must
@@ -393,27 +509,59 @@ async function requestLoop(): Promise<void> {
         // they were suppressed until they aged out of the window entirely.
         // Nightscout upserts, so a re-send is an update, not a duplicate — the
         // early commit bought nothing and cost the data.
-        if (await uploadIfNew(newSgvs, entriesUrl)) {
-          filterSgvs.commit(newSgvs);
-          // ⚠ Advance the data-age clock ONLY now, and only for readings the
-          // transport ACCEPTED (#244). See src/data-age.ts for why: setting it
-          // before the upload made a Nightscout rejecting every write read as a
-          // perfectly fresh feed.
+        //
+        // #316: and only the rows the server ECHOED, not the whole batch. A
+        // short echo is a normal return from `upload()`; committing the whole
+        // batch anyway marked the dropped rows forwarded, so they were never
+        // re-offered and aged out of CareLink's window un-sent.
+        const entriesResult = await uploadIfNew(newSgvs, entriesUrl, sgvSignature);
+        if (entriesResult.ok) {
+          const acceptedSgvs = entriesResult.accepted as typeof newSgvs;
+          filterSgvs.commit(acceptedSgvs);
+          // ⚠ Advance the data-age clock ONLY for readings the transport
+          // ACCEPTED (#244), and only the ones it echoed (#316). See
+          // src/data-age.ts for why: setting it before the upload made a
+          // Nightscout rejecting every write read as a perfectly fresh feed.
           const nextAge = advanceDataAge(
             { newestAcceptedReadingMs: metrics.getSnapshot().newestReadingTimestampMs },
-            newSgvs,
+            acceptedSgvs,
             true,
           );
           if (nextAge.newestAcceptedReadingMs !== null) {
             metrics.setNewestReading(nextAge.newestAcceptedReadingMs);
           }
         }
-        if (await uploadIfNew(newDeviceStatuses, devicestatusUrl)) {
-          filterDeviceStatus.commit(newDeviceStatuses);
+        const deviceStatusResult = await uploadIfNew(
+          newDeviceStatuses,
+          devicestatusUrl,
+          deviceStatusSignature,
+        );
+        if (deviceStatusResult.ok) {
+          filterDeviceStatus.commit(deviceStatusResult.accepted as typeof newDeviceStatuses);
+          // Remember content only once it got through; otherwise a failed POST
+          // would look "already sent" on the next identical poll.
+          if (nextDeviceStatusContent !== null) {
+            lastDeviceStatusContent = nextDeviceStatusContent;
+          }
         }
         // Treatments carry a deterministic `_id` and are re-sent every poll on
-        // purpose, so they are not filtered and have nothing to commit.
-        await uploadIfNew(newTreatments, treatmentsUrl);
+        // purpose, so they are not filtered and have nothing to commit. The LGS
+        // level now follows DELIVERY, not the fetch (#310).
+        const treatmentsResult = await uploadIfNew(
+          newTreatments,
+          treatmentsUrl,
+          (row: unknown) => String((row as { _id?: string })._id ?? ''),
+        );
+        if (transformed.suspendLevel !== null && transformed.suspendLevel !== undefined) {
+          suspended = suspendLevelAfterDelivery(
+            suspended,
+            transformed.suspendLevel,
+            treatmentsResult.ok,
+          );
+          // Re-persist, so a restart cannot re-emit an onset that was accepted
+          // nor forget one that was not.
+          persistState();
+        }
       }
     } catch (error) {
       metrics.incFetch('failure');
@@ -430,6 +578,11 @@ async function requestLoop(): Promise<void> {
   }
 
   // The loop has finished. If a stop was requested, THIS is what exits cleanly.
+  //
+  // #317: drain first. A stale-webhook POST started by `checkStale()` is not
+  // part of the poll, so `exit(0)` here would truncate it. The drain is bounded
+  // by the shutdown backstop, which is why the backstop had to grow too.
+  await shutdown.drain();
   shutdown.markLoopExited();
 }
 

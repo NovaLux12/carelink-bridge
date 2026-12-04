@@ -771,6 +771,149 @@ describe('unit decision is a population test, not a maximum (#238)', () => {
 });
 
 /**
+ * A non-SG row is not evidence about the payload's UNIT (#306).
+ *
+ * `sgvEntries()` drops `CAL`/`CALIBRATION`/`BG`/`METER` rows before publication,
+ * but `unitDeclarationIsImplausible` counted their `sg` as unit evidence. On a
+ * SHORT payload that is enough to flip the majority: 2 real mmol readings plus
+ * 5 calibration rows at mg/dL-scale values made 5 of 7 "above the ceiling" and
+ * relabelled the whole payload mg/dL — every real reading published 18x low, a
+ * flat line of lethal hypos. Nightscout upserts on (sysTime, type), so the same
+ * stored document flipped value when those rows rotated out of the window.
+ *
+ * Pre-fix output of the payload below: `[7.2, 6.5]` (unconverted). Post-fix:
+ * `[130, 117]`.
+ */
+describe('non-SG rows do not vote on the unit (#306)', () => {
+  const twoReadingsFiveCals = () => {
+    const sgs: unknown[] = [
+      makeSG(6.5, 'Oct 20, 2015 11:09:00'),
+      makeSG(7.2, 'Oct 20, 2015 11:14:00'),
+    ];
+    for (let i = 0; i < 5; i++) {
+      sgs.push({
+        sg: 120,
+        kind: 'CAL',
+        datetime: `Oct 20, 2015 11:${String(19 + i).padStart(2, '0')}:00`,
+        version: 1,
+        timeChange: false,
+      });
+    }
+    return data({
+      bgunits: 'MMOL_L',
+      bgUnits: 'MMOL_L',
+      sgBelowLimit: 3.8,
+      aboveHyperLimit: 10,
+      sgs: sgs as never,
+    });
+  };
+
+  it('does not let 5 CAL rows outvote 2 real mmol readings', () => {
+    const r = transform(twoReadingsFiveCals());
+    // Ascending by time: 6.5 then 7.2.
+    expect(r.entries.map((e) => e.sgv)).toEqual([117, 130]);
+  });
+
+  it('publishes only the two SG rows', () => {
+    expect(transform(twoReadingsFiveCals()).entries).toHaveLength(2);
+  });
+
+  it('still relabels a genuinely mislabelled payload (majority of SG rows)', () => {
+    // Removing non-SG evidence must not blunt the guard: when the SG POPULATION
+    // itself is mg/dL under an MMOL_L label, the majority still fires.
+    const r = transform(
+      data({
+        bgunits: 'MMOL_L',
+        bgUnits: 'MMOL_L',
+        sgBelowLimit: 68,
+        sgs: [120, 140, 160, 180, 200].map((v, i) =>
+          makeSG(v, `Oct 20, 2015 11:${String(9 + i).padStart(2, '0')}:00`),
+        ),
+      }),
+    );
+    expect(r.entries.map((e) => e.sgv)).toEqual([120, 140, 160, 180, 200]);
+  });
+
+  it('counts an unknown kind as a reading, matching sgvEntries()', () => {
+    // `sgvEntries()` falls through to the SGV path on an unrecognised kind, so
+    // that row IS published and must be unit evidence. A strict
+    // `kind === 'SG'` filter here would silently drop real readings' votes.
+    const sgs = [
+      makeSG(6.5, 'Oct 20, 2015 11:09:00'),
+      makeSG(7.2, 'Oct 20, 2015 11:14:00'),
+      { sg: 120, kind: 'HISTORIC_BG', datetime: 'Oct 20, 2015 11:19:00', version: 1, timeChange: false },
+      { sg: 130, kind: 'HISTORIC_BG', datetime: 'Oct 20, 2015 11:24:00', version: 1, timeChange: false },
+      { sg: 140, kind: 'HISTORIC_BG', datetime: 'Oct 20, 2015 11:29:00', version: 1, timeChange: false },
+    ];
+    const r = transform(data({ bgunits: 'MMOL_L', bgUnits: 'MMOL_L', sgs: sgs as never }));
+    // 3 of the 5 voting rows exceed the ceiling, so the majority fires and
+    // nothing converts — including the two real mmol readings. (No limits here:
+    // they would add their own evidence to the population.)
+    expect(r.entries.map((e) => e.sgv).sort((a, b) => a - b)).toEqual([6.5, 7.2, 120, 130, 140]);
+  });
+});
+
+/**
+ * `sg: 255` on a mmol/L payload is an unset slot, not a 255 mmol/L glucose
+ * (#324). The value gate ran against `MAX_SG_MGDL` BEFORE conversion, so 255
+ * passed there and multiplied to 4595 mg/dL — a fabricated extreme high.
+ *
+ * ⚠ The judgement is UNIT-DEPENDENT and must be taken pre-conversion:
+ * 255 mg/dL is a plausible (high) glucose, so a blanket `sg === 255` drop would
+ * be wrong. 255 mmol/L is physically impossible.
+ */
+describe('the 255 unset slot must not reach the mg/dL path (#324)', () => {
+  const mmol = (sgs: number[]) =>
+    data({
+      bgunits: 'MMOL_L',
+      bgUnits: 'MMOL_L',
+      sgBelowLimit: 3.8,
+      aboveHyperLimit: 10,
+      sgs: sgs.map((sg, i) =>
+        makeSG(sg, `Oct 20, 2015 11:${String(9 + i).padStart(2, '0')}:00`),
+      ),
+    });
+
+  it('drops the sentinel instead of publishing 4595', () => {
+    const r = transform(mmol([6.5, 7.2, 255]));
+    expect(r.entries.map((e) => e.sgv)).toEqual([117, 130]);
+  });
+
+  it('still publishes a real 41 mmol/L DKA reading as 739 mg/dL', () => {
+    const r = transform(mmol([6.5, 7.2, 41]));
+    expect(r.entries.map((e) => e.sgv)).toEqual([117, 130, 739]);
+  });
+
+  it('leaves 255 mg/dL alone on an mg/dL payload', () => {
+    const r = transform(
+      data({
+        bgunits: 'MGDL',
+        sgs: [120, 255, 300].map((v, i) =>
+          makeSG(v, `Oct 20, 2015 11:${String(9 + i).padStart(2, '0')}:00`),
+        ),
+      }),
+    );
+    expect(r.entries.map((e) => e.sgv)).toEqual([120, 255, 300]);
+  });
+
+  it('leaks no sentinel from a 288-slot payload carrying 10 of them', () => {
+    // The live shape: 288 slots, ten of which carry the vendor's unset value.
+    // Pre-fix this published ten 4595 rows.
+    const sgs = Array.from({ length: 288 }, (_, i) => {
+      const v = i < 10 ? 255 : 6.5 + (i % 10) * 0.3;
+      const at = new Date(Date.UTC(2026, 11, 1, 0, 0, 0) + i * 5 * 60_000).toISOString();
+      return makeSG(v, at);
+    });
+    const out = transform(
+      data({ bgunits: 'MMOL_L', bgUnits: 'MMOL_L', sgBelowLimit: 3.8, sgs }),
+    ).entries;
+    expect(out.filter((e) => e.sgv > 1000)).toHaveLength(0);
+    expect(out).toHaveLength(278);
+    expect(Math.max(...out.map((e) => e.sgv))).toBeLessThan(300);
+  });
+});
+
+/**
  * One unparseable cosmetic field must not take down the poll (#252).
  *
  * `timestampAsString()` throws by design on a non-finite value, which is right

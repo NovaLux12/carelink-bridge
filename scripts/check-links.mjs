@@ -15,7 +15,7 @@
 
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join, dirname, relative, resolve } from 'node:path';
+import { join, dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Classification lives in its own module so it can be tested without network
 // I/O. `cross-links` is a required context, so a wrong verdict blocks merges:
@@ -99,6 +99,50 @@ function targetPath(url) {
 }
 
 const files = [...walk(ROOT)];
+
+/**
+ * Relative markdown links, resolved against the filesystem.
+ *
+ * `links:check` only ever extracted `https://github.com/<research-repo>/…` URLs,
+ * so a link from one doc in THIS repo to another was never checked by anything.
+ * That is the class that rotted: `ROADMAP.md` and `deploy/README.md` both pointed
+ * at `docs/adr/0010-home-assistant-add-on-is-packaging-only.md` while that file
+ * is `0011-…`, and `0010` is the SEA spike. Two live 404s on `main`, invisible to
+ * CI because no check resolves a relative path.
+ *
+ * Deliberately narrow, because a false positive here is worse than a miss:
+ *   - only `[text](target)` where target does not start with a scheme or `/`
+ *   - only `.md` targets, and only from `.md` sources
+ *   - `#anchor` fragments and `mailto:` are skipped
+ *   - `.github/PULL_REQUEST_TEMPLATE.md` is resolved from the REPO ROOT, because
+ *     that is where GitHub renders it; resolving from its own directory would
+ *     report a false positive on a correct `./docs/…` link.
+ */
+function relativeMarkdownLinks(list) {
+  const missing = [];
+  const LINK = /\[[^\]]*\]\((?!https?:|mailto:|#|\/)([^)\s]+\.md)(?:#[^)]*)?\)/g;
+  for (const abs of list) {
+    // `walk()` yields ABSOLUTE paths; `relative` is only for reporting.
+    if (!abs.endsWith('.md')) continue;
+    const rel = relative(ROOT, abs);
+    const text = readFileSync(abs, 'utf8');
+    for (const m of text.matchAll(LINK)) {
+      const target = m[1];
+      // GitHub renders .github/*.md rooted at the repo, so those resolve from ROOT.
+      const base = rel.startsWith('.github' + sep) || rel.startsWith('.github/') ? ROOT : dirname(abs);
+      if (!existsSync(join(base, target))) missing.push({ from: rel, target });
+    }
+  }
+  return missing;
+}
+
+const missingLinks = relativeMarkdownLinks(files);
+if (missingLinks.length > 0) {
+  console.error(`links:check FAILED — ${missingLinks.length} relative link target(s) do not exist:\n`);
+  for (const { from, target } of missingLinks) console.error(`  ${from} -> ${target}`);
+  console.error('\nA relative .md link that 404s is a reader hitting a dead end. Fix the path.');
+  process.exit(1);
+}
 
 const urls = extract(files);
 

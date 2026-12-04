@@ -19,7 +19,13 @@ WorkingDirectory=%h/carelink-bridge
 ExecStart=/usr/bin/node %h/carelink-bridge/dist/main.js
 Restart=on-failure
 RestartSec=30
-TimeoutStopSec=15
+# 90s, not 15s (#317). The bridge's own backstop is 60s
+# (src/shutdown.ts DEFAULT_BACKSTOP_MS), which must exceed the longest HEALTHY
+# blocking wait: a Nightscout POST is 30s (src/nightscout/upload.ts) and a
+# CareLink request 15s, so a 15s TimeoutStopSec killed a poll mid-POST and the
+# "graceful" stop never completed. This must stay above DEFAULT_BACKSTOP_MS —
+# test/shutdown.test.ts reads this file and asserts the ordering.
+TimeoutStopSec=90
 
 # Env file holds the secrets (CARELINK_*, API_SECRET). The "-" prefix
 # means missing-file-is-OK at startup, so the unit still loads even

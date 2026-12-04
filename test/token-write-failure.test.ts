@@ -37,6 +37,15 @@ const tokenModule = vi.hoisted(() => ({
   isTokenExpired: vi.fn(() => true),
   refreshToken: vi.fn(),
   decodeTokenPayload: vi.fn(() => ({ exp: Math.floor(Date.now() / 1000) + 3600 })),
+  // #327's durable sidecar. Pass-through here: this suite is about the
+  // in-process #243 guard, and a mock keeps the real filesystem out of it.
+  reconcilePendingRefresh: vi.fn((_path: string, onDisk: unknown) => ({
+    kind: 'ok',
+    loginData: onDisk,
+    adopted: false,
+  })),
+  writePendingRefresh: vi.fn(),
+  clearPendingRefresh: vi.fn(),
 }));
 
 vi.mock('../src/carelink/token.js', () => tokenModule);

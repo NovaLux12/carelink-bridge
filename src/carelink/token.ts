@@ -1,10 +1,378 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
 import * as logger from '../logger.js';
 import axios from 'axios';
 import qs from 'qs';
 import type { LoginData } from '../types/carelink.js';
 
 const SECRET_FILE_MODE = 0o600;
+
+/**
+ * Sidecar that prevents a consumed refresh token from being replayed after a
+ * restart (#327).
+ *
+ * THE PROBLEM
+ * -----------
+ * A refresh succeeds on the token endpoint: Auth0 rotates the refresh token and
+ * invalidates the old one. Writing the new tokens to `logindata.json` then fails
+ * (EACCES / ENOSPC / ENOENT). The process keeps serving from memory, but the
+ * file on disk still holds the OLD, already-consumed refresh token. If the
+ * process restarts before a later write succeeds, it reads that file and sends
+ * the consumed token. Auth0's reuse detection treats that as theft, revokes the
+ * whole credential family, and the bridge deletes its token file — a manual
+ * `npm run login` away from recovery.
+ *
+ * THE MECHANISM: a write-ahead record
+ * -----------------------------------
+ * `logindata.json.pending` is written BEFORE the refresh POST and rewritten
+ * after the response, then removed by the successful primary write. Three
+ * phases, each a total order with no waiting on anything:
+ *
+ *   1. `writePendingRefresh(..., 'intent')` — records the SHA-256 of the refresh
+ *      token about to be sent. Written before the POST.
+ *   2. `writePendingRefresh(..., 'replacement', newTokens)` — after a 2xx,
+ *      records the tokens that could not (yet) be written to the primary file.
+ *   3. `writeLoginDataAtomic` — a successful primary write clears the record.
+ *
+ * On startup `reconcilePendingRefresh()` compares the record's digest with the
+ * refresh token actually on disk:
+ *
+ *   - digest differs → the primary file already holds something newer than the
+ *     record (the clear failed, or `npm run login` replaced the tokens), so the
+ *     record is stale and is discarded.
+ *   - digest matches, `replacement` present → the on-disk token is the one that
+ *     refresh consumed and the replacement is durable: adopt it. No replay, no
+ *     revocation, no re-login.
+ *   - digest matches, only `intent` → it is unknown whether the POST reached
+ *     Auth0, so sending the on-disk token could revoke the family. Refuse, and
+ *     tell the operator to re-login.
+ *   - unreadable / malformed → refuse for the same reason; `npm run login`
+ *     clears it (the primary write clears the record), so this cannot deadlock.
+ *
+ * WHY NOT THE ALTERNATIVES
+ * ------------------------
+ * - "Persist the new refresh token atomically before it is used" is what the
+ *   client already does; it is the write that fails, so it cannot help.
+ * - "Record the consumed token's hash and refuse to replay it" without the
+ *   intent phase leaves a window: a crash between the POST and the response.
+ *   The intent record closes it.
+ * - A best-effort in-memory flag cannot survive the restart that is the whole
+ *   failure mode.
+ *
+ * The record is a secret (phase 2 carries a full token set), so it inherits the
+ * ADR 0003 threat model exactly: `O_CREAT|O_EXCL` at mode 0600, `fsync` before
+ * `rename`, atomic replacement, fresh sibling temp path.
+ */
+export type PendingRefreshPhase = 'intent' | 'replacement';
+
+export interface PendingRefreshRecord {
+  version: 1;
+  phase: PendingRefreshPhase;
+  /** SHA-256 of the refresh token this refresh sent to the token endpoint. */
+  sentRefreshTokenSha256: string;
+  /** Phase `replacement` only: the tokens the refresh returned. */
+  data?: LoginData;
+  /** Epoch ms the record was written; diagnosis only, never compared. */
+  createdAt: number;
+}
+
+export const PENDING_REFRESH_SUFFIX = '.pending';
+
+/**
+ * Primary sidecar path — a sibling of the token file, so it shares the same
+ * filesystem and (under the systemd unit) the same `ReadWritePaths=` grant.
+ */
+export function pendingRefreshPath(filePath: string): string {
+  return filePath + PENDING_REFRESH_SUFFIX;
+}
+
+/**
+ * Every place a record may live, in preference order.
+ *
+ * The sibling path is primary and is the only one that matters on a healthy
+ * host. The fallback exists because the failure this guards against is a disk
+ * path the bridge cannot write — a *directory-level* EACCES has to be
+ * survivable, or the guard is absent exactly when it is needed. `os.tmpdir()`
+ * is world-writable, so a directory permission problem cannot take it away;
+ * the record is 0600 and its filename carries the uid.
+ *
+ * Reading consults every candidate, so a record written to the fallback is
+ * still found by the next process — the path is derived, not remembered.
+ *
+ * Override: `CARELINK_PENDING_REFRESH_FILE` (single path) for an operator who
+ * needs the record on a specific volume.
+ */
+export function pendingRefreshPaths(filePath: string): string[] {
+  const paths: string[] = [];
+  const override = process.env['CARELINK_PENDING_REFRESH_FILE'];
+  if (override) paths.push(override);
+  paths.push(pendingRefreshPath(filePath));
+  // Fallback filename carries a digest of the token path, so two bridges on one
+  // host (or two test instances) cannot read each other's records.
+  const tag = createHash('sha256').update(filePath, 'utf8').digest('hex').slice(0, 16);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  paths.push(path.join(os.tmpdir(), `carelink-bridge-refresh-pending-${uid}-${tag}.json`));
+  return [...new Set(paths)];
+}
+
+/** SHA-256 hex of a refresh token. Only the digest is ever stored. */
+export function refreshTokenDigest(refreshToken: string): string {
+  return createHash('sha256').update(refreshToken, 'utf8').digest('hex');
+}
+
+/**
+ * Result of reading the sidecar. `corrupt` is distinct from `none` on purpose:
+ * a record that exists but cannot be trusted proves a refresh was attempted and
+ * that its outcome is unknown, so replaying the on-disk token is exactly the
+ * wrong move. The caller must refuse and tell the operator to re-login.
+ */
+export type PendingRefreshLoad =
+  | { kind: 'none' }
+  | { kind: 'record'; record: PendingRefreshRecord; path: string }
+  | { kind: 'corrupt'; reason: string; path: string };
+
+function isValidPendingRefresh(data: unknown): data is PendingRefreshRecord {
+  if (!data || typeof data !== 'object') return false;
+  const d = data as Record<string, unknown>;
+  if (d['version'] !== 1) return false;
+  if (d['phase'] !== 'intent' && d['phase'] !== 'replacement') return false;
+  const digest = d['sentRefreshTokenSha256'];
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) return false;
+  if (typeof d['createdAt'] !== 'number') return false;
+  if (d['phase'] === 'replacement') {
+    const tokens = d['data'];
+    if (!tokens || typeof tokens !== 'object') return false;
+    const t = tokens as Record<string, unknown>;
+    for (const field of ['access_token', 'refresh_token', 'client_id', 'token_url']) {
+      if (typeof t[field] !== 'string' || t[field] === '') return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Reads every candidate without ever throwing. A missing file everywhere is
+ * `none`; an unparseable or shape-invalid one anywhere is `corrupt` and must
+ * stop a replay (it is the only indication that a refresh was in flight).
+ */
+export function loadPendingRefresh(filePath: string): PendingRefreshLoad {
+  for (const candidate of pendingRefreshPaths(filePath)) {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(candidate, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      // Unreadable for another reason (EACCES on a folder we could not read):
+      // we cannot rule out a record there, so treat it as corrupt.
+      return { kind: 'corrupt', reason: (e as Error).message, path: candidate };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      return {
+        kind: 'corrupt',
+        reason: 'not valid JSON: ' + (e as Error).message,
+        path: candidate,
+      };
+    }
+    if (!isValidPendingRefresh(parsed)) {
+      return { kind: 'corrupt', reason: 'shape is not a valid pending refresh record', path: candidate };
+    }
+    return { kind: 'record', record: parsed, path: candidate };
+  }
+  return { kind: 'none' };
+}
+
+/**
+ * Writes (or overwrites) the sidecar atomically via the ADR 0003 sequence:
+ * mode 0600 at open, `fsync` before `rename`, sibling temp path so a planted
+ * symlink is replaced rather than written through.
+ *
+ * Tries each candidate in turn, because the failure being guarded against is a
+ * directory the bridge cannot write. Throws only when no candidate accepted the
+ * record — which is the one case where a restart can no longer be made safe.
+ */
+export function writePendingRefresh(
+  filePath: string,
+  phase: PendingRefreshPhase,
+  sentRefreshToken: string,
+  data?: LoginData,
+): void {
+  const record: PendingRefreshRecord = {
+    version: 1,
+    phase,
+    sentRefreshTokenSha256: refreshTokenDigest(sentRefreshToken),
+    ...(data ? { data } : {}),
+    createdAt: Date.now(),
+  };
+  const payload = JSON.stringify(record, null, 4);
+
+  let lastError: unknown;
+  for (const candidate of pendingRefreshPaths(filePath)) {
+    try {
+      writeSecretFileAtomic(candidate, payload);
+      return;
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('no writable pending-refresh path');
+}
+
+/** True when any candidate holds a record. Used only for logging/tests. */
+export function hasPendingRefresh(filePath: string): boolean {
+  return loadPendingRefresh(filePath).kind !== 'none';
+}
+
+/**
+ * Removes every candidate. Best-effort — a record that survives a successful
+ * primary write is harmless (startup discards it as stale once the digest no
+ * longer matches), so a failed unlink is logged and never fails the token write
+ * that just succeeded.
+ */
+export function clearPendingRefresh(filePath: string): void {
+  for (const candidate of pendingRefreshPaths(filePath)) {
+    try {
+      fs.unlinkSync(candidate);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        logger.warn('Could not remove the pending-refresh record', {
+          component: 'token',
+          error: (e as Error).message,
+          path: candidate,
+        });
+      }
+    }
+  }
+}
+
+export type PendingReconcile =
+  | { kind: 'ok'; loginData: LoginData; adopted: boolean }
+  | { kind: 'refuse'; message: string };
+
+/**
+ * Decides what a starting process may do with the token file on disk, given any
+ * pending-refresh record. Pure apart from one stale-record unlink.
+ *
+ * Called with the freshly loaded `logindata.json`. Returns `refuse` when the
+ * on-disk refresh token is (or may be) one Auth0 has already consumed — in that
+ * case the caller MUST NOT send it. Never deletes `logindata.json` itself:
+ * deleting the only credential is not a recovery.
+ */
+export function reconcilePendingRefresh(filePath: string, onDisk: LoginData): PendingReconcile {
+  const pending = loadPendingRefresh(filePath);
+
+  if (pending.kind === 'none') return { kind: 'ok', loginData: onDisk, adopted: false };
+
+  if (pending.kind === 'corrupt') {
+    return {
+      kind: 'refuse',
+      message:
+        'Refusing to refresh: the pending-refresh record (' +
+        pending.path +
+        ') is unreadable (' +
+        pending.reason +
+        '), so it cannot be ruled out that the refresh token on disk has already been ' +
+        'consumed. Sending it could revoke the whole credential family. Run ' +
+        '"npm run login" to re-authenticate.',
+    };
+  }
+
+  const { record } = pending;
+  const onDiskDigest = refreshTokenDigest(onDisk.refresh_token);
+
+  if (record.sentRefreshTokenSha256 !== onDiskDigest) {
+    // The primary file moved past this record — a later write succeeded but the
+    // clear did not, or `npm run login` replaced the tokens. Nothing to guard.
+    clearPendingRefresh(filePath);
+    logger.info('Discarded a stale pending-refresh record (token file is newer)', {
+      component: 'token',
+      path: pending.path,
+    });
+    return { kind: 'ok', loginData: onDisk, adopted: false };
+  }
+
+  if (record.data) {
+    // The replacement tokens are durable: adopt them instead of replaying the
+    // consumed token. This is the case the sidecar exists for.
+    logger.warn(
+      'Recovered unpersisted refreshed tokens from the pending-refresh record — ' +
+        'the primary token file was behind, and replaying it would have revoked the credential family.',
+      { component: 'token', path: pending.path },
+    );
+    return { kind: 'ok', loginData: record.data, adopted: true };
+  }
+
+  return {
+    kind: 'refuse',
+    message:
+      'Refusing to refresh: a token refresh was started but its result was never saved, ' +
+      'so the refresh token on disk may already be consumed. Sending it could revoke the ' +
+      'whole credential family. Run "npm run login" to re-authenticate.',
+  };
+}
+
+/**
+ * Atomic 0600 write of a JSON payload — the shared implementation behind
+ * `writeLoginDataAtomic` and `writePendingRefresh`.
+ *
+ * See ADR 0003 for the threat model: the window between creating the file and
+ * it becoming world-readable does not exist because the mode is applied at
+ * `open()`, and the destination is replaced by `rename` so it is never partial.
+ */
+function writeSecretFileAtomic(filePath: string, payload: string): void {
+  const tmpPath = filePath + '.tmp';
+
+  // 1. Pre-clear any stale sidecar from a previous crash (between temp write
+  //    and rename). Without this, O_EXCL below would error on a leftover
+  //    sidecar and turn a one-off crash into a permanent save failure.
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw e;
+    }
+  }
+
+  // 2. O_CREAT|O_EXCL|O_WRONLY so we never truncate an existing destination and
+  //    the mode is set atomically at file creation. POSIX applies `mode` at
+  //    open time — no chmod-after-create gap. O_EXCL also defends against a
+  //    symlinked tmpPath: the open fails rather than writing through it.
+  //
+  //    These come from fs.constants, NOT hardcoded octals.
+  //
+  //    CORRECTED 2026-11-14: this used to declare `const O_CREAT = 0o100` and
+  //    friends, with a comment asserting Node "does not expose a numeric
+  //    constants export for these flags". That was false — `fs.constants`
+  //    exists — and the hardcoded values were the Linux numbers, so they
+  //    happened to work only there. On macOS O_CREAT is 512, not 64, and
+  //    O_EXCL is 2048, not 128; passing the Linux bitmask meant `open` got no
+  //    valid create flag and returned ENOENT against a perfectly writable
+  //    directory. Found by running `npm run login` on a Mac: the whole OAuth
+  //    flow succeeded, real tokens came back, and the token could not be saved
+  //    — an ENOENT that looks like a permissions problem and is not.
+  const { O_CREAT, O_WRONLY, O_EXCL } = fs.constants;
+  const fd = fs.openSync(tmpPath, O_CREAT | O_WRONLY | O_EXCL, SECRET_FILE_MODE);
+
+  try {
+    fs.writeSync(fd, payload);
+    // Force the bytes (and the mode metadata) to disk before the rename so a
+    // crash before rename does not leave a partial temp file as the only
+    // recoverable token state.
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // 3. POSIX rename is atomic w.r.t. concurrent readers and replaces the
+  //    destination in-place. If the destination was a loose file (upgrade
+  //    path), tighten the new file too so subsequent loads get a clean mode.
+  fs.renameSync(tmpPath, filePath);
+  tightenLoginDataIfLoose(filePath);
+}
 
 /**
  * Tightens an existing logindata.json to mode 0600 in-place. Safe to call on
@@ -70,57 +438,13 @@ export function loadLoginData(filePath: string): LoginData | null {
  * path cannot redirect the token write to a location they can read.
  */
 export function writeLoginDataAtomic(filePath: string, data: LoginData): void {
-  const tmpPath = filePath + '.tmp';
-
-  // 1. Pre-clear any stale sidecar from a previous crash (between temp write
-  //    and rename). Without this, O_EXCL below would error on a leftover
-  //    sidecar and turn a one-off crash into a permanent save failure.
-  try {
-    fs.unlinkSync(tmpPath);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw e;
-    }
-  }
-
-  // 2. Open the temp file with O_CREAT|O_EXCL|O_WRONLY so we never truncate an
-  //    existing destination and the mode is set atomically at file creation.
-  //    POSIX applies `mode` at open time — no chmod-after-create gap. O_EXCL
-  //    also defends against a symlinked tmpPath (in the unlikely event a
-  //    pre-existing logindata.json.tmp is itself a symlink, the open fails
-  //    rather than silently writing through it).
-  //
-  //    These come from fs.constants, NOT hardcoded octals.
-  //
-  //    CORRECTED 2026-11-14: this used to declare `const O_CREAT = 0o100` and
-  //    friends, with a comment asserting Node "does not expose a numeric
-  //    constants export for these flags". That was false — `fs.constants`
-  //    exists — and the hardcoded values were the Linux numbers, so they
-  //    happened to work only there. On macOS O_CREAT is 512, not 64, and
-  //    O_EXCL is 2048, not 128; passing the Linux bitmask meant `open` got no
-  //    valid create flag and returned ENOENT against a perfectly writable
-  //    directory. Found by running `npm run login` on a Mac: the whole OAuth
-  //    flow succeeded, real tokens came back, and the token could not be saved
-  //    — an ENOENT that looks like a permissions problem and is not.
-  const { O_CREAT, O_WRONLY, O_EXCL } = fs.constants;
-  const fd = fs.openSync(tmpPath, O_CREAT | O_WRONLY | O_EXCL, SECRET_FILE_MODE);
-
-  try {
-    const payload = JSON.stringify(data, null, 4);
-    fs.writeSync(fd, payload);
-    // Force the bytes (and the mode metadata) to disk before the rename so a
-    // crash before rename does not leave a partial temp file as the only
-    // recoverable token state.
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-
-  // 3. POSIX rename is atomic w.r.t. concurrent readers and replaces the
-  //    destination in-place. If the destination was a loose file (upgrade
-  //    path), tighten the new file too so subsequent loads get a clean mode.
-  fs.renameSync(tmpPath, filePath);
-  tightenLoginDataIfLoose(filePath);
+  writeSecretFileAtomic(filePath, JSON.stringify(data, null, 4));
+  // A successful primary write makes any pending-refresh record obsolete: the
+  // file now holds the newest tokens, so the #327 guard has nothing left to
+  // protect. Done here (not only in the refresh path) so `npm run login` also
+  // clears a record left by a previous run — otherwise a fresh login could be
+  // followed by a spurious refusal.
+  clearPendingRefresh(filePath);
 }
 
 /**

@@ -1,0 +1,66 @@
+name: Drift
+
+# Every check in this repo was PR-time or push-time, which means the suite is
+# silent exactly when the repo is quiet — and this repo's quiet periods are weeks,
+# not hours. That is how two relative links rotted to 404 on `main` (ROADMAP.md and
+# deploy/README.md both pointed at `docs/adr/0010-home-assistant-…` when the file is
+# `0011-…`) and how ADR 0008 sat two Node-matrix bumps behind, listing `ci (20)` as
+# a required check when the contexts are `ci (22)`, `ci (24)` and `cross-links`.
+#
+# The dominant drift source is the SIBLING repo: `carelink-api-research` renames its
+# `docs/0x-*.md` files, and `cross-links` only notices on the next PR. Here it is
+# noticed weekly.
+#
+# Deliberately NOT a `schedule:` on ci.yml. That would run the full Node 22/24 suite
+# plus a Docker image build every week to check prose and links. One job, read-only.
+on:
+  schedule:
+    # 06:37 Monday — off the hour, so it is not queued behind the Monday dependabot
+    # run and not competing for runners at :00 like every other scheduled job.
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drift
+  cancel-in-progress: true
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - run: npm ci
+
+      # Relative-link resolution (added with #332) plus the cross-repo URLs. The
+      # --online flag makes the cross-repo half actually fetch; without it the run
+      # would only prove the regex still matches, which is not the question.
+      - name: Cross-repo and relative links resolve
+        run: npm run links:check -- --online
+
+      - name: No stale claims in user-facing docs
+        run: npm run docs:claims
+
+      # The version carriers must agree even when nobody is releasing. This is the
+      # check that would have caught #329 (the release-please manifest sitting at
+      # 0.5.7 while v0.5.8 was tagged and published) the week it happened rather
+      # than at the next release.
+      - name: Version carriers agree
+        run: npm run verify:sync
+
+      # Report, do not fail, on a repo that has drifted from the framework's own
+      # expectations. Deliberately last: the three above are the ones worth a red
+      # run, and a failing advisory check would mask them.
+      - name: Advisory — lockfile and engines sanity
+        continue-on-error: true
+        run: |
+          node -e "const p=require('./package.json'); console.log('engines.node:', p.engines && p.engines.node)"
+          npm ls --depth=0 >/dev/null 2>&1 || echo "::warning::npm ls reported an unmet dependency"

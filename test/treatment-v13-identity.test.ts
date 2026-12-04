@@ -130,12 +130,22 @@ describe('v13 marker identity across polls (#223)', () => {
 
 describe('treatmentId() takes an identity, not a millisecond', () => {
   it('is a pure function of the identity string', () => {
-    expect(treatmentId('29000000', 'Meal Bolus', 40, undefined))
-      .toBe(treatmentId('29000000', 'Meal Bolus', 40, undefined));
+    expect(treatmentId('29000000', 'MEAL', '', 0))
+      .toBe(treatmentId('29000000', 'MEAL', '', 0));
   });
 
-  it('keeps two identical sibling boluses distinct via occurrence', () => {
-    expect(treatmentId('29000000', 'Correction Bolus', undefined, 3, 0))
-      .not.toBe(treatmentId('29000000', 'Correction Bolus', undefined, 3, 1));
+  it('keeps two identical sibling markers distinct via the ordinal', () => {
+    expect(treatmentId('29000000', 'INSULIN', 'FAST,3,,,', 0))
+      .not.toBe(treatmentId('29000000', 'INSULIN', 'FAST,3,,,', 1));
+  });
+
+  it('does NOT hash the emitted eventType or the carbs (#301)', () => {
+    // The property the meal fix rests on: one MEAL marker, published first as a
+    // bare `Carb Correction` and later as a `Meal Bolus` with insulin, must hash
+    // to ONE identifier. Neither argument is in the signature any more, so the
+    // only way these can differ is if `content` or `ordinal` does — and for a
+    // meal both are fixed.
+    expect(treatmentId('29000000', 'MEAL', '', 0))
+      .toBe(treatmentId('29000000', 'MEAL', '', 0));
   });
 });

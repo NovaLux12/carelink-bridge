@@ -1,0 +1,429 @@
+/**
+ * Treatment identity, second scheme (#237, #301, #302, #303, #304, #305, #312).
+ *
+ * THESE SEVEN ISSUES ARE ONE BUG WITH SEVEN FACES: the treatment `identifier`
+ * was derived from things that are NOT intrinsic to the event — its position in
+ * the payload, the pairing outcome, the delivered amount as it landed. Every
+ * test here asserts that a property of the ARRAY or the POLL cannot move an
+ * identifier, and each one fails against the v0.5.8 scheme.
+ *
+ * The scheme under test:
+ *
+ *   identifier = sha1(`${minute}|${marker.type}|${intrinsicContent}|${ordinal}`)[:24]
+ *
+ * with the marker's own wire `type` rather than the emitted `eventType`, carbs
+ * excluded, the delivered figure excluded, and `ordinal` a CONTENT rank among
+ * markers indistinguishable on everything else.
+ */
+import { describe, expect, it } from 'vitest';
+import { mapMarkers, markerTimeOrOffset } from '../src/transform/treatments.js';
+
+const ANCHOR = Date.parse('2026-12-02T09:30:00Z');
+
+/** Resolve by the pump's own `dateTime` where present, slot arithmetic otherwise. */
+const resolver = (anchorMs: number) => (m: { dateTime?: string }) =>
+  typeof m.dateTime === 'string' ? Date.parse(m.dateTime) : markerTimeOrOffset(m, anchorMs);
+
+type M = Record<string, unknown>;
+const map = (markers: M[], anchor = ANCHOR) =>
+  mapMarkers(markers as Parameters<typeof mapMarkers>[0], anchor, resolver(anchor));
+
+const idsOf = (markers: M[], anchor = ANCHOR) =>
+  map(markers, anchor).treatments.map((t) => t._id as string);
+
+/** carbs|insulin keyed by identifier, for content-swap assertions. */
+const contentById = (markers: M[]) => {
+  const out = new Map<string, string>();
+  for (const t of map(markers).treatments) {
+    out.set(t._id as string, `${t.carbs ?? ''}|${t.insulin ?? ''}`);
+  }
+  return out;
+};
+
+// ---------------------------------------------------------------------------
+// #237 — a sibling that drains out of the rolling window must not renumber
+// ---------------------------------------------------------------------------
+describe('#237 a window drain does not renumber a survivor', () => {
+  // Both inside ONE wall-clock minute (:10 and :20 both round to :00 of the
+  // same minute), which is the condition the old counter keyed on. Times chosen
+  // a minute apart would land in different buckets and pass even on v0.5.8.
+  const early = { dateTime: '2026-12-02T09:00:10.000Z', type: 'INSULIN', amount: 3 };
+  const late = { dateTime: '2026-12-02T09:00:20.000Z', type: 'INSULIN', amount: 2 };
+
+  it('keeps the 2 U dose on ONE identifier when the 3 U drains out', () => {
+    // FAILS on v0.5.8: `occurrence` was the emission position, so the surviving
+    // marker moved from occurrence 1 to 0 and got a new identifier. The preimage
+    // pair quoted in the issue was `…|Correction Bolus||0` and `…||1`.
+    const both = map([early, late]).treatments;
+    const drained = map([late]).treatments;
+
+    const twoBefore = both.find((t) => t.insulin === 2)!;
+    const twoAfter = drained.find((t) => t.insulin === 2)!;
+    expect(twoBefore).toBeDefined();
+    expect(twoAfter).toBeDefined();
+    expect(twoAfter._id).toBe(twoBefore._id);
+    expect(drained).toHaveLength(1);
+  });
+
+  it('reordering two same-minute siblings does not swap their content (#304)', () => {
+    // FAILS on v0.5.8: occurrence came from emission order, so reversing the
+    // array gave each marker the other's occurrence — and therefore the other's
+    // identifier. Nightscout then overwrote both rows with the swapped payload.
+    const a = { dateTime: '2026-12-02T09:00:10.000Z', type: 'MEAL', amount: 45 };
+    const b = { dateTime: '2026-12-02T09:00:20.000Z', type: 'MEAL', amount: 12 };
+
+    const forward = contentById([a, b]);
+    const reversed = contentById([b, a]);
+    expect(new Set(forward.keys())).toEqual(new Set(reversed.keys()));
+    for (const [id, content] of forward) expect(reversed.get(id)).toBe(content);
+  });
+
+  it('an unrelated event type in the same minute cannot steal the occurrence (#304)', () => {
+    // FAILS on v0.5.8, measured: a lone BG_READING hashes to `…ee2c4462`; add a
+    // TIME_CHANGE note in the same minute and the SAME reading becomes
+    // `…3ef86864`, because the `seen` counter keyed on `identityOf()` alone
+    // while `eventType` was a separate hash input. Nothing about the reading
+    // changed except what else the payload happened to contain.
+    const bg = { dateTime: '2026-12-02T09:00:10.000Z', type: 'BG_READING', value: 118 };
+    const clockEdit = {
+      dateTime: '2026-12-02T09:00:20.000Z', type: 'TIME_CHANGE',
+      previousDateTime: '2026-12-02T08:00:00.000Z',
+    };
+
+    const alone = map([bg]).treatments;
+    expect(alone).toHaveLength(1);
+    const together = map([clockEdit, bg]).treatments;
+    const check = together.find((t) => t.eventType === 'BG Check')!;
+    expect(check).toBeDefined();
+    expect(check._id).toBe(alone[0]._id);
+    // And the note is still published, not merely suppressed to make that true.
+    expect(together.some((t) => t.eventType === 'Note')).toBe(true);
+  });
+
+  it('collapses a calibration restated a second apart into ONE row', () => {
+    // THE SECOND HALF OF #237, and a DECISION, not an omission.
+    //
+    // The pump re-states a marker it has not touched with a ±1 s wobble. Two
+    // CALIBRATION markers at the same slot with the same value and
+    // relativeOffset 0 and −1 are one calibration, and v0.5.8 published TWO
+    // `BG Check` rows for it — the counter manufactured the duplicate while
+    // disambiguating a restatement.
+    //
+    // Chosen behaviour: collapse. Two IDENTICAL readings (same minute, type and
+    // glucose value) become one row. A reading is not additive, so the cost of
+    // being wrong is one missing duplicate reading — not a missing dose or meal.
+    // A DIFFERENT value in the same minute is a different reading and is kept;
+    // that is asserted below so the collapse cannot become a black hole.
+    const out = map([
+      { type: 'CALIBRATION', index: 287, relativeOffset: 0, value: 150 },
+      { type: 'CALIBRATION', index: 287, relativeOffset: -1, value: 150 },
+    ]).treatments;
+    expect(out).toHaveLength(1);
+    expect(out[0].eventType).toBe('BG Check');
+    expect(out[0].glucose).toBe(150);
+  });
+
+  it('still keeps two DIFFERENT readings in one minute', () => {
+    const out = map([
+      { type: 'CALIBRATION', index: 287, relativeOffset: 0, value: 150 },
+      { type: 'CALIBRATION', index: 287, relativeOffset: -1, value: 152 },
+    ]).treatments;
+    expect(out).toHaveLength(2);
+    expect(new Set(out.map((t) => t._id)).size).toBe(2);
+    expect(out.map((t) => t.glucose).sort()).toEqual([150, 152]);
+  });
+
+  it('does NOT collapse two identical boluses: a dose is additive', () => {
+    // The asymmetry that makes the calibration decision safe. Two 3 U boluses in
+    // one minute are 6 U delivered, not one bolus restated; collapsing them
+    // would under-count insulin, which is the dangerous direction.
+    const out = map([
+      { type: 'INSULIN', index: 287, amount: 3 },
+      { type: 'INSULIN', index: 287, amount: 3 },
+    ]).treatments;
+    expect(out).toHaveLength(2);
+    expect(new Set(out.map((t) => t._id)).size).toBe(2);
+    expect(out.reduce((n, t) => n + (t.insulin as number), 0)).toBe(6);
+  });
+
+  it('keeps identifiers attached to their dose when two same-minute boluses are reordered', () => {
+    // Same programmed split, different delivered dose — the one pair the hash
+    // alone cannot separate (the delivered figure is excluded, #202). The
+    // ordinal is ranked on the DOSE, so reversing the array does not move either
+    // identifier onto the other dose.
+    const three = { type: 'INSULIN', index: 280, bolusType: 'FAST',
+      deliveredFastAmount: 3, deliveredExtendedAmount: 0 };
+    const four = { type: 'INSULIN', index: 280, bolusType: 'FAST',
+      deliveredFastAmount: 4, deliveredExtendedAmount: 0 };
+    const keyed = (markers: M[]) => {
+      const out = new Map<string, number>();
+      for (const t of map(markers).treatments) out.set(t._id as string, t.insulin as number);
+      return [...out].sort();
+    };
+    expect(keyed([four, three])).toEqual(keyed([three, four]));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #301 — a meal's identifier must not depend on whether its bolus was found
+// ---------------------------------------------------------------------------
+describe('#301 a meal keeps ONE identifier across the pairing outcome', () => {
+  const MEAL = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
+
+  it('Carb Correction then Meal Bolus share one identifier', () => {
+    // FAILS on v0.5.8: `eventType` was a hash input, so the unpaired poll and the
+    // paired poll hashed to different identifiers and Nightscout kept both rows —
+    // COB counted the 45 g twice.
+    const unpaired = map([MEAL, { dateTime: '2026-12-02T09:00:01.000Z', type: 'INSULIN', deliveredFastAmount: 0 }]);
+    const paired = map([MEAL, { dateTime: '2026-12-02T09:00:01.000Z', type: 'INSULIN', deliveredFastAmount: 3 }]);
+
+    expect(unpaired.treatments).toHaveLength(1);
+    expect(unpaired.treatments[0].eventType).toBe('Carb Correction');
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.treatments[0]._id).toBe(unpaired.treatments[0]._id);
+    expect(paired.treatments[0].insulin).toBe(3);
+  });
+
+  it('a meal that arrives without an amount then with one shares its identifier', () => {
+    // FAILS on v0.5.8: `carbs` was the third hash input, so an eventType-only
+    // fix would have left this re-iding.
+    const later = { ...MEAL, dateTime: '2026-12-02T09:00:00.000Z' };
+    delete (later as M).amount;
+    // No amount and no bolus emits nothing at all (the bridge refuses to assert a
+    // meal with no size), so the poll where the amount APPEARS is compared with
+    // the poll where it CHANGES — both must carry the same identifier.
+    const forty = idsOf([{ ...MEAL, amount: 40 }]);
+    const fortyFive = idsOf([{ ...MEAL, amount: 45 }]);
+    expect(forty).toHaveLength(1);
+    expect(fortyFive).toEqual(forty);
+  });
+
+  it('a corrected carb figure does not re-id the row', () => {
+    const a = idsOf([MEAL]);
+    const b = idsOf([{ ...MEAL, amount: 60 }]);
+    expect(b).toEqual(a);
+  });
+
+  it('hashes the MARKER type, so a meal and a bolus at one instant differ', () => {
+    const meal = idsOf([{ dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 }]);
+    const bolus = idsOf([{ dateTime: '2026-12-02T09:00:00.000Z', type: 'INSULIN', amount: 4 }]);
+    expect(meal).toHaveLength(1);
+    expect(bolus).toHaveLength(1);
+    expect(meal[0]).not.toBe(bolus[0]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #302 — the bolus the pairing CHOSE is the bolus it consumes
+// ---------------------------------------------------------------------------
+describe('#302 nearestBolus consumes the marker it selected', () => {
+  it('pairs the CLOSER bolus even when the further one is first in the array', () => {
+    // FAILS on v0.5.8: `nearestBolus()` picked the 6 U bolus (1 s away), then
+    // re-derived its minute bucket and `takeBolus()` returned the bucket's FIRST
+    // positive bolus, which was the 2 U one 19 s away.
+    const out = map([
+      { dateTime: '2026-12-02T09:19:24.000Z', type: 'MEAL', amount: 30 },
+      { dateTime: '2026-12-02T09:19:05.000Z', type: 'INSULIN', amount: 2 },
+      { dateTime: '2026-12-02T09:19:25.000Z', type: 'INSULIN', amount: 6 },
+    ]).treatments;
+
+    const meal = out.find((t) => t.eventType === 'Meal Bolus')!;
+    expect(meal.insulin).toBe(6);
+    const correction = out.find((t) => t.eventType === 'Correction Bolus')!;
+    expect(correction.insulin).toBe(2);
+  });
+
+  it('pairs the closer bolus whichever way the two boluses are ordered', () => {
+    const a = { dateTime: '2026-12-02T09:19:05.000Z', type: 'INSULIN', amount: 2 };
+    const b = { dateTime: '2026-12-02T09:19:25.000Z', type: 'INSULIN', amount: 6 };
+    const meal = { dateTime: '2026-12-02T09:19:24.000Z', type: 'MEAL', amount: 30 };
+    for (const markers of [[meal, a, b], [meal, b, a], [b, meal, a]]) {
+      const out = map(markers).treatments;
+      expect(out.find((t) => t.eventType === 'Meal Bolus')!.insulin).toBe(6);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #303 — one bolus, two meals in range: deterministic in either wire order
+// ---------------------------------------------------------------------------
+describe('#303 one bolus within range of two meals is arbitrated deterministically', () => {
+  // THE RULE, stated: nearest meal wins on distance. Ties break on the earlier
+  // meal, then the lower carb figure. All three are properties of the markers, so
+  // no wire order can change the answer.
+  const meal30 = { dateTime: '2026-12-02T09:27:59.000Z', type: 'MEAL', amount: 30 }; // 11 s away
+  const meal45 = { dateTime: '2026-12-02T09:28:20.000Z', type: 'MEAL', amount: 45 }; // 10 s away
+  const bolus = { dateTime: '2026-12-02T09:28:10.000Z', type: 'INSULIN', amount: 4 };
+
+  const orderings = [
+    [meal30, meal45, bolus],
+    [meal45, meal30, bolus],
+    [bolus, meal45, meal30],
+    [bolus, meal30, meal45],
+  ];
+
+  it('gives the bolus to the NEARER meal in every wire order', () => {
+    // FAILS on v0.5.8: whichever meal came first in the array took the bolus.
+    for (const markers of orderings) {
+      const out = map(markers).treatments;
+      const paired = out.find((t) => t.eventType === 'Meal Bolus')!;
+      expect(paired.carbs).toBe(45);   // 10 s away beats 11 s away
+      expect(paired.insulin).toBe(4);
+      const bare = out.find((t) => t.eventType === 'Carb Correction')!;
+      expect(bare.carbs).toBe(30);
+      expect(bare.insulin).toBeUndefined();
+    }
+  });
+
+  it('produces identical identifiers for both rows in every wire order', () => {
+    // FAILS on v0.5.8: reversing the array minted four identifiers for two meals
+    // and one dose, so Nightscout kept four rows and COB counted the carbs twice.
+    const shapes = orderings.map((markers) =>
+      map(markers).treatments
+        .map((t) => `${t._id}|${t.carbs ?? ''}|${t.insulin ?? ''}`)
+        .sort()
+        .join(';'),
+    );
+    expect(new Set(shapes).size).toBe(1);
+  });
+
+  it('does not double-count carbs or insulin for the pair', () => {
+    const out = map([meal30, meal45, bolus]).treatments;
+    const carbs = out.reduce((n, t) => n + ((t.carbs as number) ?? 0), 0);
+    const insulin = out.reduce((n, t) => n + ((t.insulin as number) ?? 0), 0);
+    expect(carbs).toBe(75);
+    expect(insulin).toBe(4);
+  });
+
+  it('reserves a bolus for the meal that needs it, not just the one served first', () => {
+    // THE REASON THE ASSIGNMENT IS GLOBAL rather than one pass over `meals` in
+    // array order. Meal A is 10 s from b1; meal B is 8 s from b1 but 3 s from
+    // b2. Serving meals by distance-to-their-nearest gives A→b2 and B→b1, so
+    // BOTH pair. A single pass taking A first would have given A→b1 (10 s) and
+    // left b2 (3 s from B) unused with B publishing a bare `Carb Correction`.
+    const out = map([
+      { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 30 },
+      { dateTime: '2026-12-02T09:00:02.000Z', type: 'MEAL', amount: 45 },
+      { dateTime: '2026-12-02T09:00:10.000Z', type: 'INSULIN', amount: 4 },
+      { dateTime: '2026-12-02T08:59:57.000Z', type: 'INSULIN', amount: 2 },
+    ]).treatments;
+    expect(out.filter((t) => t.eventType === 'Meal Bolus')).toHaveLength(2);
+    expect(out.some((t) => t.eventType === 'Carb Correction')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #305 — one slot of index shift must not split one meal+bolus into two rows
+// ---------------------------------------------------------------------------
+describe('#305 index-carrying boluses tolerate an index/time disagreement', () => {
+  it('pairs on the pump time when the bolus index is one slot below the meal', () => {
+    // FAILS on v0.5.8: index-carrying markers paired on exact `index` equality
+    // only, so this published `Carb Correction` + `Correction Bolus` — COB and
+    // IOB both doubled.
+    const out = map([
+      { dateTime: '2026-12-02T09:20:03.000Z', type: 'MEAL', amount: 34, index: 280 },
+      { dateTime: '2026-12-02T09:20:01.000Z', type: 'INSULIN', amount: 4, index: 279 },
+    ]).treatments;
+    expect(out).toHaveLength(1);
+    expect(out[0].eventType).toBe('Meal Bolus');
+    expect(out[0].carbs).toBe(34);
+    expect(out[0].insulin).toBe(4);
+  });
+
+  it('pairs the SAME WAY whichever index each marker carries', () => {
+    // The identifier must be a function of time and content, not of `index`,
+    // which is the field measured to slide between polls.
+    const at = (mealIndex: number, bolusIndex: number) =>
+      map([
+        { dateTime: '2026-12-02T09:20:03.000Z', type: 'MEAL', amount: 34, index: mealIndex },
+        { dateTime: '2026-12-02T09:20:01.000Z', type: 'INSULIN', amount: 4, index: bolusIndex },
+      ]).treatments.map((t) => t._id);
+
+    expect(at(280, 279)).toEqual(at(280, 280));
+    expect(at(280, 281)).toEqual(at(280, 280));
+  });
+
+  it('does NOT pair a bolus at the far end of the 288-slot window', () => {
+    // The tolerance is 90 s, not "any index near". A bolus 24 h away must stay a
+    // correction, or a meal would absorb a dose from a different day.
+    const anchor = Date.UTC(2026, 10, 11, 12, 0, 0);
+    const out = map(
+      [
+        { type: 'MEAL', amount: 34, index: 280 },
+        { type: 'INSULIN', amount: 4, index: 0 },
+      ],
+      anchor,
+    ).treatments;
+    expect(out.map((t) => t.eventType).sort()).toEqual(['Carb Correction', 'Correction Bolus']);
+  });
+
+  it('does not pair a bolus minutes away from the meal', () => {
+    const out = map([
+      { dateTime: '2026-12-02T09:20:00.000Z', type: 'MEAL', amount: 34, index: 280 },
+      { dateTime: '2026-12-02T09:25:00.000Z', type: 'INSULIN', amount: 4, index: 280 },
+    ]).treatments;
+    expect(out.map((t) => t.eventType).sort()).toEqual(['Carb Correction', 'Correction Bolus']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #312 — a mid-delivery square-wave bolus must not be dropped, and its split
+//        must not fabricate an extended tail that has not been delivered
+// ---------------------------------------------------------------------------
+describe('#312 mid-delivery square-wave bolus', () => {
+  it('publishes a square-wave bolus with deliveredFastAmount 0 and no deliveredExtendedAmount', () => {
+    // FAILS on v0.5.8: `bolusDelivered()` returned undefined as soon as a
+    // delivered field was present and the sum was 0, so the programmed fallback
+    // below it was unreachable and the bolus vanished into
+    // `INSULIN(zero amount)` on the poll where IOB is most likely consulted.
+    const out = map([
+      { index: 280, type: 'INSULIN', bolusType: 'EXTENDED', deliveredFastAmount: 0,
+        programmedExtendedAmount: 3, programmedDuration: 120 },
+    ]);
+    expect(out.unmapped['INSULIN(zero amount)']).toBeUndefined();
+    expect(out.treatments).toHaveLength(1);
+    const t = out.treatments[0];
+    expect(t.eventType).toBe('Combo Bolus');
+    expect(t.enteredinsulin).toBe(3);
+    expect(t.duration).toBe(120);
+  });
+
+  it('keeps the identifier when the delivered figure later appears', () => {
+    const before = map([
+      { index: 280, type: 'INSULIN', bolusType: 'EXTENDED', deliveredFastAmount: 0,
+        programmedExtendedAmount: 3, programmedDuration: 120 },
+    ]).treatments[0];
+    const after = map([
+      { index: 280, type: 'INSULIN', bolusType: 'EXTENDED', deliveredFastAmount: 0,
+        deliveredExtendedAmount: 1.2, programmedExtendedAmount: 3, programmedDuration: 120 },
+    ]).treatments[0];
+    expect(after._id).toBe(before._id);
+    expect(after.enteredinsulin).toBe(1.2);
+  });
+
+  it('does NOT invent the programmed extended tail once fast delivery has started', () => {
+    // THE SYMMETRIC DEFECT. `{deliveredFastAmount: 2, programmedExtendedAmount: 3}`
+    // used to publish `enteredinsulin: 5` — the delivered fast half plus a
+    // PROGRAMMED extended tail that had not been delivered. FAILS on v0.5.8.
+    const t = map([
+      { index: 280, type: 'INSULIN', bolusType: 'COMBO', deliveredFastAmount: 2,
+        programmedExtendedAmount: 3, programmedDuration: 120 },
+    ]).treatments[0];
+    expect(t.enteredinsulin).toBe(2);
+    expect(t.insulin).toBe(2);
+    expect(t.duration).toBe(120);          // programmed, and still true
+    expect(t.splitExt).toBeUndefined();    // not a delivered statement
+  });
+
+  it('still emits nothing for a bolus the pump says delivered zero', () => {
+    // The line #312 says must not be crossed: both delivered fields explicitly
+    // zero is a cancelled bolus, not a mid-delivery one.
+    const out = map([
+      { index: 280, type: 'INSULIN', programmedFastAmount: 4.4,
+        deliveredFastAmount: 0, programmedExtendedAmount: 0, deliveredExtendedAmount: 0 },
+    ]);
+    expect(out.treatments).toHaveLength(0);
+    expect(out.unmapped['INSULIN(zero amount)']).toBe(1);
+  });
+});

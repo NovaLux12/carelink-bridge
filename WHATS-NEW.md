@@ -14,6 +14,64 @@ worked at all, so their entries are short on purpose.
 
 ---
 
+## v0.5.9 — unreleased
+
+Most of this release is one story: **the same thing could be stored twice.** A
+meal and its bolus arriving in different polls, or two boluses in the same
+minute, could each end up as two rows in Nightscout under two different ids. You
+would see the carbs counted twice, or the same dose counted twice in your IOB.
+
+That is fixed. The identifier on a treatment is now derived from the event itself
+rather than from how it happened to be assembled on a given poll.
+
+**Do you need to do anything?** No re-login, no config change, no schema change.
+But read the next bit, because it affects what you will see.
+
+### The one thing that looks different
+
+Treatments published *after* you upgrade get new-style ids. Treatments already in
+your record keep the ids they have. That is deliberate: for bolus rows the new id
+cannot be worked out from what is stored, so there is no way to rewrite them — and
+the only alternatives were deleting medical rows or accepting duplicate doses.
+Instead the scheme is forward-only. Nothing is deleted, nothing is duplicated, and
+the fix applies to everything from the upgrade onward.
+
+If you compare ids before and after, they will not match. That is expected.
+
+### Things that were quietly wrong, now fixed
+
+- **A sugar reading of 255 could appear as 4595.** On a mmol/L account, a slot the
+  pump marks as "no reading here" was published as a real, extreme-high value. It
+  sat at the newest slot, so it was the number your apps showed as *current*.
+- **Your whole graph could read 18× low.** A run of calibration rows in the payload
+  could outvote the real readings and flip the units. It needed a quiet day with
+  few readings to happen, which is when you would least expect it.
+- **Times could be hours out.** Only on a payload that mixes two clock styles — it
+  is why this never showed up on the live bridge — but it was 9 hours between two
+  machines running the same code.
+- **A "stop using the pump" alarm could be swallowed.** If the readings that came
+  with it were stale, the alarm was discarded along with them and nothing was
+  logged. The stale verdict still stands; the alarm is now reported separately.
+- **A "urgent low" alarm did not say how low.** The pump sends the glucose at the
+  moment it fired; the bridge was dropping it.
+- **The bridge could claim to be healthy while writing nothing.** After a restart,
+  with Nightscout refusing every write, it reported `ok` indefinitely. The
+  watermark it used lived only in memory.
+- **A bad tag could republish the wrong Docker image.** The image build did not
+  check that the tagged commit was on `main`; the release job did.
+
+### Smaller things
+
+- The "reservoir level" pill no longer shows a raw malformed percent beside a
+  validated one.
+- A deleted credential file was accompanied by no metric, so the one counter built
+  to show it stayed flat. It now increments.
+- The failure message for `206 "Upgrade application"` told you to change
+  `CARELINK_APP_VERSION`. That cannot help — the route is retired, not the version
+  — and the message now says so.
+
+---
+
 ## v0.5.8 — 3 December 2026
 
 Everything below is in this release. Most of it fixed things that were quietly

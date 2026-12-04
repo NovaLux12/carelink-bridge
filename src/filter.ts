@@ -248,9 +248,29 @@ export function makeRecencyFilter<T>(
       if (t < floor) forwarded.delete(t);
     }
     // Entries in the future window that real time has now passed are no longer
-    // "future" — the ordinary set covers them from here on.
+    // "future": MIGRATE them into the ordinary set, then forget them there
+    // (#328).
+    //
+    // The previous version only deleted the entry, and the comment claimed "the
+    // ordinary set covers them from here on". It did not: `forwarded.add(t)`
+    // happens only in `commit()`, and a reading committed while still in the
+    // future was recorded ONLY in `forwardedFuture`. So the moment wall time
+    // crossed its timestamp, pruning erased the sole record of it, the
+    // forwardable test below found `forwarded.has(t) === false`, and the
+    // already-uploaded reading was offered — and uploaded — a second time.
+    // Reproduced at T0 (offered 1), T0+3h (offered 1 again, expected 0).
+    //
+    // Migrating instead of deleting keeps the one invariant the set exists for:
+    // a timestamp that was delivered once is never offered again. An entry that
+    // is already in `forwarded` is left alone (same instant, one bucket), and
+    // the ordinary pruning above evicts it on the ordinary window schedule —
+    // the migration cannot extend an item's lifetime past `now + forwardWindow`
+    // and so cannot grow the set without bound.
     for (const t of forwardedFuture) {
-      if (t <= nowMs) forwardedFuture.delete(t);
+      if (t <= nowMs) {
+        forwardedFuture.delete(t);
+        forwarded.add(t);
+      }
     }
 
     for (const item of items) {

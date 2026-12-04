@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildEndpointCandidates } from '../src/carelink/client.js';
+import { cumulusSiblingGeneration } from '../src/carelink/urls.js';
 
 /**
  * Ordering here is load-bearing, not cosmetic.
@@ -113,5 +114,46 @@ describe('buildEndpointCandidates()', () => {
     expect(buildEndpointCandidates('https://example.com/display/message')).toEqual([
       'https://example.com/display/message',
     ]);
+  });
+});
+
+/**
+ * #326: when a route is retired, the remedy is a base-URL change, not an
+ * appVersion change. v12 was measured live on 2026-12-04 serving the identical
+ * `{metadata, patientData}` envelope (HTTP 200, 64-key patientData, 288 slots),
+ * so this helper answers "what would the v12 URL be" — it does not decide to
+ * switch, because there is no config surface for that today.
+ */
+describe('cumulusSiblingGeneration()', () => {
+  it('rewrites a v13 base to v12, keeping host and path', () => {
+    expect(
+      cumulusSiblingGeneration('https://clcloud.minimed.eu/connect/carepartner/v13', 12),
+    ).toBe('https://clcloud.minimed.eu/connect/carepartner/v12');
+  });
+
+  it('tolerates a trailing slash, which the discovery document may carry', () => {
+    expect(
+      cumulusSiblingGeneration('https://clcloud.minimed.com/connect/carepartner/v13/', 12),
+    ).toBe('https://clcloud.minimed.com/connect/carepartner/v12');
+  });
+
+  it('rewrites a v11 base — the retired route the 206 came from', () => {
+    expect(
+      cumulusSiblingGeneration('https://clcloud.minimed.eu/connect/carepartner/v11', 12),
+    ).toBe('https://clcloud.minimed.eu/connect/carepartner/v12');
+  });
+
+  it('never changes the host, so the #259 vendor-host guard cannot be bypassed', () => {
+    const out = cumulusSiblingGeneration('https://clcloud-trials.minimed.com/connect/carepartner/v13', 12);
+    expect(new URL(out as string).hostname).toBe('clcloud-trials.minimed.com');
+  });
+
+  it('returns undefined for an absent base rather than inventing one', () => {
+    expect(cumulusSiblingGeneration(undefined, 12)).toBeUndefined();
+  });
+
+  it('returns undefined for a shape it does not recognise', () => {
+    expect(cumulusSiblingGeneration('https://example.com/display/message', 12)).toBeUndefined();
+    expect(cumulusSiblingGeneration('https://example.com/connect/carepartner/v13/discover', 12)).toBeUndefined();
   });
 });

@@ -9,8 +9,8 @@ import {
   CUMULUS_V13_PATH_SUFFIX,
   VERIFIED_AUTH0_V13_FAMILY,
 } from './discovery.js';
-import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, CumulusHttpError, CumulusUpgradeRequiredError } from './carelink/cumulus.js';
-import { resolveServerName, buildUrls } from './carelink/urls.js';
+import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, CumulusHttpError, cumulusRouteRetiredAdvice } from './carelink/cumulus.js';
+import { resolveServerName, buildUrls, cumulusSiblingGeneration } from './carelink/urls.js';
 import { newestReadingTimeMs, STALE_DATA_THRESHOLD_MINUTES } from './transform/index.js';
 import { siblingDataFile, isBundledBuild } from './data-paths.js';
 import type { LoginData, CareLinkData } from './types/carelink.js';
@@ -385,7 +385,9 @@ export async function checkNightscout(probe: Probe, baseUrl: string | undefined,
 //
 //   MFA / bad password  → "CareLink login attempt"   (attempts a token refresh)
 //   204 empty response  → "CareLink data (display/message)"  (CumulusHttpError)
-//   206 upgrade-needed  → same row, CumulusUpgradeRequiredError (named in #145)
+//   206 upgrade-needed  → same row: a RETIRED ROUTE, not a version floor (#326).
+//                         The row re-issues the request once at a high
+//                         appVersion and reports whether the answer moved.
 //   stale-but-200       → "CareLink newest SGV"
 //   wrong endpoint gen  → "CareLink cumulus track" (declared) + the data row
 //                         (which generation actually answered)
@@ -1002,13 +1004,56 @@ export async function checkCumulusData(
     };
   }
   if (status === 206) {
+    // #326: 206 "Upgrade application" is a RETIRED ROUTE, not a version floor.
+    //
+    // This row is the operator's FIRST diagnostic, so asserting the diagnosis
+    // here would put the wrong advice in the place it is most likely to be
+    // read — which is exactly what happened before (the same "set
+    // CARELINK_APP_VERSION >= 3.7" line as the thrown error). Instead, run the
+    // distinguishing test the issue asks for: a version floor is a testable
+    // claim, so re-issue the SAME request once at a high appVersion and see
+    // whether the answer moves.
+    //
+    // Cost: one extra POST, and only when the call has already failed. It can
+    // never run on a healthy fetch, so it adds no traffic in normal operation.
+    const probeVersion = '99.0.0';
+    let probe: { appVersion: string; status: number; identical: boolean } | undefined;
+    try {
+      const again = await http({
+        method: 'POST',
+        url,
+        headers: {
+          Authorization: 'Bearer ' + loginData.access_token,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: { ...body, appVersion: probeVersion },
+      });
+      probe = {
+        appVersion: probeVersion,
+        status: again.status,
+        identical:
+          again.status === status &&
+          JSON.stringify(again.data) === JSON.stringify(data),
+      };
+    } catch {
+      // The probe is a diagnosis aid, not a check. If it cannot be made, say
+      // the structural thing that is already known and do not fail twice.
+      probe = undefined;
+    }
+
     return {
       result: {
         name,
         status: 'fail',
         detail:
-          `HTTP 206 "Upgrade application" from ${answeredOn} with ${sentVersion} — the server refused ` +
-          `this client's declared version. Set CARELINK_APP_VERSION to >= 3.7 or unset it.`,
+          `From ${answeredOn}, ${sentVersion}: ` +
+          cumulusRouteRetiredAdvice({
+            sentAppVersion: body['appVersion'] as string,
+            baseUrl: base,
+            fallbackUrl: cumulusSiblingGeneration(base, 12),
+            probe,
+          }),
       },
     };
   }

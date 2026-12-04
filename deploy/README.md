@@ -260,7 +260,7 @@ a sibling service in `deploy/nightscout-docker-compose.yml`.
 > Supervised install — a plain `homeassistant/home-assistant` container cannot
 > run them. The app in `carelink_bridge/` exists for HA OS / Supervised users
 > only, and is `experimental`: it has never been installed against a real
-> Supervisor. See [ADR 0010](../docs/adr/0010-home-assistant-add-on-is-packaging-only.md)
+> Supervisor. See [ADR 0011](../docs/adr/0011-home-assistant-add-on-is-packaging-only.md)
 > and `carelink_bridge/DOCS.md`. Nothing below changes.
 
 **Inside the image, use the `:dist` scripts.** The runtime stage runs

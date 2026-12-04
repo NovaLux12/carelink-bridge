@@ -1,5 +1,5 @@
 import * as logger from '../logger.js';
-import type { CareLinkData } from '../types/carelink.js';
+import type { CareLinkData, CareLinkSG } from '../types/carelink.js';
 import { evaluateLastAlarm, logLastAlarm } from '../last-alarm.js';
 import { mapMarkers, markerTimeOrOffset, quantiseAnchor } from './treatments.js';
 import { normaliseMarkers } from './markers.js';
@@ -120,6 +120,30 @@ export function resetMislabelledUnitWarning(): void {
 const UNIT_EVIDENCE_SENTINELS: ReadonlySet<number> = new Set([255, 65535, -1]);
 
 /**
+ * Does this `sgs[]` row count as evidence about the payload's UNIT?
+ *
+ * Only rows the publication path will actually PLOT may vote (#306). Mutation
+ * rows tagged `CAL`/`CALIBRATION`/`BG`/`METER` are dropped by `sgvEntries()`
+ * before publication, yet they used to be counted here — so 5 calibration rows
+ * could outvote 2 real readings and relabel a correct mmol/L payload as mg/dL,
+ * publishing every reading 18x too low.
+ *
+ * The test mirrors `sgvEntries()` EXACTLY rather than requiring `kind === 'SG'`:
+ * an absent kind or an unrecognised token falls through to the SGV path there,
+ * so it is a reading and must count here too. A `kind` filter that disagreed
+ * with the publisher would move the defect rather than fix it.
+ */
+function isUnitEvidenceRow(sg: CareLinkSG | undefined): boolean {
+  const kind: unknown = sg?.kind;
+  if (kind === undefined || kind === null) return true;
+  if (typeof kind === 'string' && kind.toUpperCase() === 'SG') return true;
+  // Known non-SG kinds are excluded; unknown ones are accepted as glucose by
+  // `sgvEntries()` and therefore count as unit evidence here.
+  return !isNonSgKind(kind);
+}
+
+
+/**
  * True when a payload declaring mmol/L carries a POPULATION that cannot be
  * mmol/L.
  *
@@ -161,7 +185,13 @@ function unitDeclarationIsImplausible(data: CareLinkData): boolean {
     push(limit['lowLimit']);
     push(limit['highLimit']);
   }
-  for (const s of Array.isArray(data.sgs) ? data.sgs : []) push(s?.sg);
+  for (const s of Array.isArray(data.sgs) ? data.sgs : []) {
+    // #306: only rows the publisher will PLOT may vote on the unit. Counting
+    // calibration/meter rows here let 5 CAL slots outvote 2 real readings and
+    // flip a correct mmol/L payload to mg/dL.
+    if (!isUnitEvidenceRow(s)) continue;
+    push(s?.sg);
+  }
 
   if (readings.length === 0) return false;
 
@@ -218,8 +248,8 @@ function deviceName(data: CareLinkData): string {
   return family ? 'connect-' + family.toLowerCase() : 'connect-unknown';
 }
 
-function normalizeSgToMgdl(sg: number, data: CareLinkData): number {
-  if (!isMmolL(data)) return sg;
+function normalizeSgToMgdl(sg: number, mmolL: boolean): number {
+  if (!mmolL) return sg;
   // Round to the nearest integer mg/dL — Nightscout is mg/dL-native and
   // fractional entries are confusing downstream (Loop, xDrip, AAPS all
   // expect whole-number mg/dL).
@@ -362,6 +392,77 @@ function parseInZone(rawTime: string, zone: string): number {
   return instant;
 }
 
+/**
+ * Bind a zoneless wall-clock string to a DETERMINISTIC frame: the string's own
+ * offset when it has one, else the payload's `clientTimeZoneName`, else UTC.
+ *
+ * Never the host zone (#307). Returns NaN when the string is unparseable.
+ */
+function bindWallClock(rawTime: string, data: CareLinkData): number {
+  const trimmed = rawTime.trim();
+  const hasOwnOffset = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed);
+  if (hasOwnOffset) {
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const zone = data.clientTimeZoneName;
+  const assumed = process.env['CARELINK_ASSUME_TIMEZONE']?.trim();
+  // Same precedence `resolveReadingTime()` applies: a payload CONSTANT offset
+  // ("GMT+00:00") cannot follow DST, so a configured IANA zone wins over it. A
+  // payload IANA zone is real information and always wins.
+  if (zone && assumed && fixedOffsetZoneMs(zone) !== undefined) {
+    const configured = parseInZone(trimmed, assumed);
+    if (Number.isFinite(configured)) return configured;
+  }
+  if (zone) {
+    const zoned = parseInZone(trimmed, zone);
+    if (Number.isFinite(zoned)) return zoned;
+  }
+  if (assumed) {
+    const zoned = parseInZone(trimmed, assumed);
+    if (Number.isFinite(zoned)) return zoned;
+  }
+  return parseWallClockAsUtc(trimmed);
+}
+
+/**
+ * Is the payload's DEVICE clock an absolute instant (numeric, or a string
+ * carrying its own offset) rather than a zoneless wall clock?
+ *
+ * This decides how a zoneless READING beside it is parsed (#307). When the
+ * device clock is also zoneless, `Date.parse` binds both to the host zone and
+ * the error CANCELS — measured identical output under Europe/London and
+ * Asia/Tokyo on the live shape, so that case must be left alone. When the
+ * device clock is absolute the offset carries no host-zone error, so a
+ * host-bound reading would leak the host zone into the published instant.
+ */
+function deviceClockIsAbsolute(data: CareLinkData): boolean {
+  const reading = pumpClockReading(data);
+  if (!reading) return false;
+  const device = reading.deviceTime;
+  if (typeof device === 'number') return Number.isFinite(device);
+  return typeof device === 'string' && /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(device.trim());
+}
+
+/**
+ * Apply the inferred pump offset to a wall-clock string.
+ *
+ * The offset is `deviceClock − serverClock`, so a reading's instant is its own
+ * wall clock minus that delta. WHICH frame the wall clock is parsed in depends
+ * on the anchor's provenance:
+ *
+ *   - anchor absolute (numeric / explicit offset): parse deterministically,
+ *     because the offset has no host-zone component to cancel (#307);
+ *   - anchor zoneless: keep the host-bound parse — the identical error in both
+ *     strings cancels, and the measured live-shape output is host-independent.
+ */
+function applyPumpOffset(rawTime: string, offsetMilliseconds: number, data: CareLinkData): number {
+  if (deviceClockIsAbsolute(data)) {
+    return bindWallClock(rawTime, data) - offsetMilliseconds;
+  }
+  return parsePumpTime(rawTime, '', offsetMilliseconds);
+}
+
 function resolveReadingTime(
   rawTime: string,
   offsetMilliseconds: number,
@@ -388,7 +489,7 @@ function resolveReadingTime(
 
   const finiteOffset = Number.isFinite(offsetMilliseconds);
   if (finiteOffset) {
-    const parsed = parsePumpTime(rawTime, '', offsetMilliseconds);
+    const parsed = applyPumpOffset(rawTime, offsetMilliseconds, data);
     if (Number.isFinite(parsed)) return parsed;
   }
 
@@ -1046,8 +1147,15 @@ function deviceStatusEntry(
 
         // Reservoir as the pump's own percent — the units figure is on the pill
         // already; the percent is what the 780G actually reports.
-        const level = data.reservoirLevelPercent;
-        if (typeof level === 'number') rows['Reservoir level'] = `${level}%`;
+        //
+        // Use the VALIDATED `pct` computed once at the top of this function, not
+        // the raw field. `reservoirPercent()` rejects anything outside 0..100,
+        // because a malformed percent would read as "more than full" downstream
+        // — and the two consumers then disagree: `pump.reservoirPercent` omits a
+        // bad value while this row rendered it verbatim, so a payload carrying
+        // `250` produced a pill reading "250%" beside a `reservoirPercent` of
+        // undefined (issue #322). Both must emit the same value or both omit it.
+        if (pct !== undefined) rows['Reservoir level'] = `${pct}%`;
 
         // Sensor time REMAINING and calibration, in the units clinicians read.
         //
@@ -1193,6 +1301,10 @@ function sgvEntries(
 
   const sgvs: NightscoutSGVEntry[] = [];
   let countedOutSgv = 0;
+  // The unit decision is a PROPERTY OF THE PAYLOAD, not of a reading: evaluate
+  // it once. It gates both the sentinel check below and the conversion, so the
+  // two cannot disagree about whether this payload is mmol/L.
+  const mmolL = isMmolL(data);
   for (const sgv of data.sgs) {
     // `kind` is a GUESS: it is typed required in types/carelink.ts, but it has
     // never been observed on the display/message route — the route this bridge's
@@ -1236,7 +1348,16 @@ function sgvEntries(
     const rawSg: unknown = sgv.sg;
     const coercedSg =
       typeof rawSg === 'string' && rawSg.trim() !== '' ? Number(rawSg) : rawSg;
+    // The value gate runs in the PAYLOAD'S OWN UNIT, before any conversion
+    // (#324). `sg: 255` is the vendor's unset slot, and on an mg/dL payload it
+    // is also a real (if high) glucose — so the sentinel reading is only
+    // defensible for a payload that has genuinely declared mmol/L, where
+    // 255 mmol/L is physically impossible. Checking AFTER conversion let 255
+    // through as 4595 mg/dL because MAX_SG_MGDL applies to mg/dL.
+    const isMmolSentinel =
+      mmolL && typeof coercedSg === 'number' && UNIT_EVIDENCE_SENTINELS.has(coercedSg);
     if (
+      isMmolSentinel ||
       typeof coercedSg !== 'number' ||
       !Number.isFinite(coercedSg) ||
       coercedSg <= 0 ||
@@ -1280,12 +1401,23 @@ function sgvEntries(
       ? resolveReadingTime(rawTime, offsetMilliseconds, data)
       : NaN;
     if (!Number.isFinite(timestamp)) {
-      const byOffset = offsetTime(
-        sgv.relativeOffset,
-        Number.isFinite(data.lastMedicalDeviceDataUpdateServerTime)
-          ? (data.lastMedicalDeviceDataUpdateServerTime as number)
-          : NaN,
-      );
+      // #325: quantise the anchor HERE, at the reading call site, and not in
+      // `offsetTime()` — whose snap is load-bearing for marker `_id` identity
+      // (310 events measured poll-invariant) and must not move.
+      //
+      // `offsetTime()` snaps with `Math.round(anchor / 1000)`, so a raw anchor
+      // whose residue crosses .5 s between polls flips the derived time by
+      // exactly 1000 ms: measured anchors ...400 and ...503 with
+      // relativeOffset −300 gave 1766999700000 and 1766999701000 — the same
+      // reading stored as two Nightscout documents (upsert is on
+      // `(sysTime, type)`). FLOORING first makes `offsetTime()`'s round a
+      // no-op, so the derived instant depends only on the anchor's whole
+      // second, which the offset compensates for exactly.
+      const rawAnchor = data.lastMedicalDeviceDataUpdateServerTime;
+      const readingAnchor = Number.isFinite(rawAnchor)
+        ? Math.floor((rawAnchor as number) / 1000) * 1000
+        : NaN;
+      const byOffset = offsetTime(sgv.relativeOffset, readingAnchor);
       if (byOffset !== undefined) {
         logger.log(
           'Reading has no parseable time; dated from relativeOffset ' +
@@ -1299,9 +1431,20 @@ function sgvEntries(
       continue;
     }
 
+    const convertedSgv = normalizeSgToMgdl(coercedSg, mmolL);
+    // Second gate, in the PUBLISHED unit. The first gate runs against
+    // `MAX_SG_MGDL` on the raw value, which for a mmol payload checks a number
+    // that is not mg/dL at all: 255 slipped through as 4595 (#324), and any
+    // mmol value above ~55.5 would convert past 1000 the same way. 41 mmol
+    // (739 mg/dL, the real DKA reading) stays well clear.
+    if (convertedSgv > MAX_SG_MGDL) {
+      countedOutSgv++;
+      continue;
+    }
+
     sgvs.push({
       type: 'sgv' as const,
-      sgv: normalizeSgToMgdl(coercedSg, data),
+      sgv: convertedSgv,
       date: timestamp,
       dateString: timestampAsString(timestamp),
       device: deviceName(data),
@@ -1357,15 +1500,35 @@ function sgvEntries(
   //   - undated: a `sg: 0` entry at the array tail with no parseable time,
   //     which is positional — the wire array is slot-ordered.
   const newestReading = sgvs.length > 0 ? sgvs[sgvs.length - 1].date : NaN;
+
+  // ONE predicate for "this slot holds no reading", used by BOTH branches below.
+  //
+  // They used to compare `s.sg === 0` raw, while `sgvEntries()` had already
+  // learned (issue #213) that the vendor spells the same absence as `0`, `'0'`,
+  // `null`, `NaN` or a missing key. So the trend arrow was attached to the last
+  // GOOD reading whenever the empty newest slot arrived in any spelling other
+  // than the integer zero — measured, `'0'`, `null` and `undefined` all took the
+  // `DoubleUp` arrow that belongs to a slot with no value (issue #313).
+  //
+  // A sentinel is not a glucose value, so it is defined the same way the value
+  // gate defines an unusable one: not a finite number, or <= 0. Keeping this in
+  // one place is what stops the two branches drifting apart again.
+  const slotHoldsNoReading = (sg: unknown): boolean => {
+    const n = typeof sg === 'string' && sg.trim() !== '' ? Number(sg) : sg;
+    return typeof n !== 'number' || !Number.isFinite(n) || n <= 0;
+  };
+
   const rawTail = data.sgs[data.sgs.length - 1];
   const undatedEmptyTail =
-    rawTail !== undefined && rawTail.sg === 0 && !(rawTail.datetime ?? rawTail.timestamp);
+    rawTail !== undefined &&
+    slotHoldsNoReading(rawTail.sg) &&
+    !(rawTail.datetime ?? rawTail.timestamp);
 
   const newestSlotIsEmpty =
     sgvs.length > 0 &&
     (undatedEmptyTail ||
       data.sgs.some((s) => {
-        if (s.sg !== 0) return false;
+        if (!slotHoldsNoReading(s.sg)) return false;
         const raw = s.datetime ?? s.timestamp ?? '';
         if (!raw) return false;
         const t = resolveReadingTime(raw, offsetMilliseconds, data);
@@ -1385,7 +1548,7 @@ function sgvEntries(
   if (countedOutSgv > 0) {
     logger.warn(
       'Dropped ' + countedOutSgv + ' reading(s) with an unusable glucose value ' +
-        '(not a finite number in 1..' + MAX_SG_MGDL + ' mg/dL)',
+        '(not a finite number in 1..' + MAX_SG_MGDL + (mmolL ? ' mmol/L, or an unset sentinel' : ' mg/dL') + ')',
       { component: 'transform', dropped: countedOutSgv },
     );
   }
@@ -1547,8 +1710,11 @@ export function transform(
       // inferred device clock" — so the two paths now treat identical
       // provenance identically.
       const hasOwnOffset = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(marker.dateTime.trim());
+      // #307: a zoneless marker `dateTime` must not bind to the HOST zone when
+      // the clock pair beside it is absolute. `applyPumpOffset` keeps the
+      // host-bound parse only where the anchor's matching error cancels.
       const parsed = !hasOwnOffset && Number.isFinite(offsetMilliseconds)
-        ? parsePumpTime(marker.dateTime, '', offsetMilliseconds)
+        ? applyPumpOffset(marker.dateTime, offsetMilliseconds, data)
         : Date.parse(marker.dateTime);
       if (Number.isFinite(parsed)) {
         // Allow a couple of minutes of pump/server skew before calling it

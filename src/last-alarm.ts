@@ -456,6 +456,21 @@ export function evaluateLastAlarm(
   const wc = wireCode(alarm.code);
   const triggeredAt = alarmTriggeredAt(alarm, data);
 
+  // The glucose the alarm fired at (issue #323).
+  //
+  // Two carriers, and the alarm's own field wins: `lastAlarm.sg` is the value
+  // published with the alarm, while `notificationHistory[].sg` is the same event
+  // as recorded in the retained log. Both were typed and read by nothing, so a
+  // low-glucose alarm published "Urgent Low" with no indication of how low.
+  //
+  // ⚠ Already in the payload's unit — NOT normalised here, because this module
+  // has no access to `bgUnits` and guessing would turn a 3.9 mmol reading into a
+  // 3.9 mg/dL one. The caller (`transform`) converts with the same unit decision
+  // it uses for readings, so a mmol account publishes mg/dL consistently.
+  const sg = typeof alarm.sg === 'number' && Number.isFinite(alarm.sg) && alarm.sg > 0
+    ? alarm.sg
+    : undefined;
+
   return {
     annotation: {
       code,
@@ -463,6 +478,7 @@ export function evaluateLastAlarm(
       datetime: triggeredAt ?? alarm.datetime,
       text,
       severity,
+      ...(sg !== undefined ? { sg } : {}),
       /**
        * Only set when it DIFFERS from the published `datetime`, i.e. when the
        * true trigger was recovered. Nightscout readers that know nothing of

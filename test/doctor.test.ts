@@ -667,11 +667,65 @@ describe('checkCumulusData()', () => {
     expect(result.detail).toContain('role');
   });
 
-  it('names 206 as the app-version refusal and says how to fix it', async () => {
-    const { result } = await checkCumulusData(httpReturning(206, { message: 'Upgrade application' }), deepDoc, 'eu', user, {}, liveLogin());
+  it('names 206 as a RETIRED ROUTE and does NOT tell the operator to change CARELINK_APP_VERSION (#326)', async () => {
+    const http = httpReturning(206, { message: 'Upgrade application' });
+    const { result } = await checkCumulusData(http, deepDoc, 'eu', user, {}, liveLogin());
     expect(result.status).toBe('fail');
     expect(result.detail).toContain('206');
-    expect(result.detail).toContain('CARELINK_APP_VERSION');
+    expect(result.detail).toMatch(/retired route/i);
+    // The old, wrong advice — must be gone.
+    expect(result.detail).not.toMatch(/set CARELINK_APP_VERSION to >= 3\.7/i);
+    expect(result.detail).not.toMatch(/>= 3\.7 or unset/i);
+    // It may name the variable only to say it will not help.
+    expect(result.detail).toMatch(/do not change CARELINK_APP_VERSION/i);
+    expect(result.detail).toMatch(/v12/);
+    expect(result.detail).toMatch(/no (environment variable|env var)/i);
+    // The exact v12 URL, derived from the base actually called.
+    expect(result.detail).toContain('https://clcloud.minimed.eu/connect/carepartner/v12');
+  });
+
+  it('proves the 206 is not a version gate by re-issuing at 99.0.0 and reporting the identical answer', async () => {
+    // Both calls answer the same 206 body, which is exactly what the live probe
+    // measured. The row must say so rather than assert a floor.
+    const http = vi.fn(async () => ({ status: 206, data: { message: 'Upgrade application' } })) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(http, deepDoc, 'eu', user, {}, liveLogin());
+
+    const calls = (http as any).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0].body.appVersion).toBe('99.0.0');
+    expect(result.detail).toContain('99.0.0');
+    expect(result.detail).toMatch(/byte-identical/i);
+    expect(result.detail).toMatch(/there is no floor here to satisfy/i);
+  });
+
+  it('reports a 206 that DOES move at 99.0.0 as the signature of a real version gate', async () => {
+    // If raising the version changes the answer, the verdict must change too —
+    // otherwise the check would be a fixed script rather than a test.
+    let call = 0;
+    const http = vi.fn(async () => {
+      call += 1;
+      return call === 1
+        ? { status: 206, data: { message: 'Upgrade application' } }
+        : { status: 200, data: { patientData: payload() } };
+    }) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(http, deepDoc, 'eu', user, {}, liveLogin());
+    expect(result.status).toBe('fail');
+    expect(result.detail).toMatch(/DIFFERENT answer/i);
+    expect(result.detail).toMatch(/real version gate/i);
+  });
+
+  it('still reports the retired route when the confirmation request cannot be made', async () => {
+    let call = 0;
+    const http = vi.fn(async () => {
+      call += 1;
+      if (call === 1) return { status: 206, data: { message: 'Upgrade application' } };
+      throw new Error('network down');
+    }) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(http, deepDoc, 'eu', user, {}, liveLogin());
+    expect(result.status).toBe('fail');
+    expect(result.detail).toMatch(/retired route/i);
+    // Falls back to the recorded measurement, not to a floor claim.
+    expect(result.detail).toMatch(/10\.0\.0/);
   });
 
   it('sends appVersion and os in the body, like the production path does', async () => {

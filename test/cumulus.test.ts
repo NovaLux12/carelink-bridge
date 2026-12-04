@@ -6,8 +6,10 @@ import {
   fetchDisplayMessage,
   CumulusHttpError,
   CumulusUpgradeRequiredError,
+  CumulusRouteRetiredError,
   cumulusBodyRole,
 } from '../src/carelink/cumulus.js';
+import { decideRetry } from '../src/retry-policy.js';
 import type { DiscoverResponse, CareLinkData } from '../src/types/carelink.js';
 
 const DISCOVERY: DiscoverResponse = {
@@ -176,11 +178,18 @@ describe('fetchDisplayMessage', () => {
   });
 });
 
-describe('appVersion floor (the gate most likely to bite)', () => {
-  // Measured against a live account by the reference implementation:
+describe('appVersion in the request body', () => {
+  // THIRD-PARTY report (CarlosJPV), for a different plane (cumulus v2):
   // <= 3.6.9 -> 206 {"message":"Upgrade application"} and NO data;
-  // >= 3.7.0 -> 200 + data. The body field is not a header.
-  const FLOOR = '3.7.0';
+  // >= 3.7.0 -> 200 + data.
+  //
+  // MEASURED 2026-12-04 on the v13 route this bridge calls, same token, only
+  // this field varied: 3.6.9, 3.7, 3.8.0, 4.0.0, 10.0.0, 99.0.0 and ABSENT all
+  // returned 200 with a full envelope, byte-identical except currentServerTime.
+  // So there is no observed floor here (#326). The default stays at 3.8.0
+  // because the third-party plane may still gate on it and changing it would be
+  // an unmeasured change — not because this route has a floor.
+  const THIRD_PARTY_FLOOR = '3.7.0';
 
   function cmp(a: string, b: string): number {
     const pa = a.split('.').map(Number);
@@ -192,7 +201,7 @@ describe('appVersion floor (the gate most likely to bite)', () => {
     return 0;
   }
 
-  it('the default appVersion is at or above the documented floor', async () => {
+  it('the default appVersion is at or above the third-party-reported floor', async () => {
     const post = vi.fn().mockResolvedValue({
       status: 200,
       data: flatPayload(),
@@ -203,7 +212,7 @@ describe('appVersion floor (the gate most likely to bite)', () => {
       getUser: async () => ({ username: 'u', role: 'PATIENT' }) as never,
     });
     const sent = (post.mock.calls[0][1] as Record<string, string>).appVersion;
-    expect(cmp(sent, FLOOR)).toBeGreaterThanOrEqual(0);
+    expect(cmp(sent, THIRD_PARTY_FLOOR)).toBeGreaterThanOrEqual(0);
   });
 
   it('honours CARELINK_APP_VERSION when set', async () => {
@@ -256,37 +265,141 @@ describe('deterministic sgs ordering', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 206 is a NAMED error (issue #145).
+// 206 is a NAMED error (issue #145), split into two kinds by issue #326.
 //
-// Before this, `206 {"message":"Upgrade application"}` was thrown as the generic
-// "rejected the request", so the one listed failure whose cause sits in this
-// repo's own config (CARELINK_APP_VERSION below the server's 3.7 floor) could
-// not be grepped apart from a transient vendor rejection. Doctor's deep data row
-// relies on this class existing, which is why it is pinned here.
+// Before #145, `206 {"message":"Upgrade application"}` was thrown as the
+// generic "rejected the request", so the listed failure could not be grepped
+// apart from a transient vendor rejection.
+//
+// Before #326, that one class carried advice aimed at a version floor that does
+// not exist on this route: the v11 path answers the identical 206 at appVersion
+// "3.8.0" AND "10.0.0", so "raise CARELINK_APP_VERSION" is inert. The status is
+// a ROUTE signal. The same words on a 400 are a different failure and keep
+// their 400. Doctor's deep data row relies on these classes existing.
 // ---------------------------------------------------------------------------
-describe('CumulusUpgradeRequiredError', () => {
-  it('throws the NAMED error on 206 Upgrade application', () => {
+describe('CumulusRouteRetiredError (206)', () => {
+  it('throws the ROUTE-RETIRED error on 206 Upgrade application', () => {
     try {
-      unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.6.9');
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.8.0');
       throw new Error('expected a throw');
     } catch (e) {
+      expect(e).toBeInstanceOf(CumulusRouteRetiredError);
+      // Still catchable as the #145 class and the HttpError parent, so no
+      // existing caller breaks.
       expect(e).toBeInstanceOf(CumulusUpgradeRequiredError);
-      expect(e).toBeInstanceOf(CumulusHttpError); // callers catching the parent still catch it
+      expect(e).toBeInstanceOf(CumulusHttpError);
+      expect((e as Error).name).toBe('CumulusRouteRetiredError');
+      expect((e as CumulusRouteRetiredError).kind).toBe('route-retired');
+      expect((e as CumulusRouteRetiredError).status).toBe(206);
+    }
+  });
+
+  it('names the ROUTE interpretation and does NOT tell the operator to change CARELINK_APP_VERSION', () => {
+    // The load-bearing assertion of #326: the advice that cannot work must not
+    // be there, and the advice that can must be.
+    let message = '';
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.8.0');
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toMatch(/retired route/i);
+    expect(message).toMatch(/route/i);
+    expect(message).not.toMatch(/set (it )?to a version >= 3\.7/i);
+    expect(message).not.toMatch(/unset CARELINK_APP_VERSION/i);
+    // The variable may be MENTIONED only to say it will not help.
+    expect(message).toMatch(/do not change CARELINK_APP_VERSION/i);
+  });
+
+  it('names the appVersion that was sent, so the reader can see it was not the variable', () => {
+    expect(() => unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.8.0'))
+      .toThrow(/appVersion="3\.8\.0"/);
+  });
+
+  it('names the v12 fallback and admits there is no env override for it', () => {
+    let message = '';
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.8.0', 'https://x/connect/carepartner/v13');
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toMatch(/v12/);
+    expect(message).toMatch(/no (environment variable|env var)/i);
+    expect(message).toContain('https://x/connect/carepartner/v13');
+  });
+
+  it('attaches a response-shaped field so the retry policy can see the status', () => {
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.8.0');
+      throw new Error('expected a throw');
+    } catch (e) {
+      const resp = (e as CumulusHttpError).response;
+      expect(resp).toBeDefined();
+      expect(resp.status).toBe(206);
+      expect(resp.data).toEqual({ message: 'Upgrade application' });
+    }
+  });
+
+  it('makes decideRetry see the real status instead of "unknown local error"', () => {
+    // The doc comment used to claim `retry-policy.ts` keys off
+    // `error.response.status`. It could not: `response` did not exist, so every
+    // throw from this module was classified `fail-fast / unknown-error` and the
+    // status was invisible. This pins the claim itself, not just the field —
+    // a 400 must reach the policy's permanent-status branch.
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 400);
+      throw new Error('expected a throw');
+    } catch (e) {
+      expect(decideRetry(e, { attempt: 1, maxAttempts: 3 })).toEqual({
+        kind: 'fail-fast',
+        reason: 'permanent-status',
+      });
+    }
+  });
+
+  it('still fails fast on the 206, which is the correct outcome for a dead route', () => {
+    // 206 sits in the 2xx band, so the policy calls it unknown and fails fast.
+    // That is right: retrying a withdrawn route hammers a host with nothing to
+    // give. The point of the attached response is that the status is READABLE,
+    // not that 206 becomes retryable.
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 206);
+      throw new Error('expected a throw');
+    } catch (e) {
+      expect(decideRetry(e, { attempt: 1, maxAttempts: 3 })).toEqual({
+        kind: 'fail-fast',
+        reason: 'unknown-error',
+      });
+    }
+  });
+});
+
+describe('CumulusUpgradeRequiredError (non-206 upgrade wording)', () => {
+  it('keeps a 400 carrying "upgrade" as a 400, not a 206', () => {
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 400, '3.8.0');
+      throw new Error('expected a throw');
+    } catch (e) {
+      // The defect: the old constructor hardcoded 206 on every subclass.
+      expect((e as CumulusHttpError).status).toBe(400);
+      expect((e as CumulusHttpError).response.status).toBe(400);
+      expect(e).not.toBeInstanceOf(CumulusRouteRetiredError);
+      expect(e).toBeInstanceOf(CumulusUpgradeRequiredError);
+      expect((e as CumulusUpgradeRequiredError).kind).toBe('version-rejected');
       expect((e as Error).name).toBe('CumulusUpgradeRequiredError');
     }
   });
 
-  it('names the appVersion that was sent, so a vendor-side floor move is distinguishable', () => {
-    // A sent value already >= 3.7 means the vendor raised the floor; a value
-    // below it means this box's .env is stale. The message has to carry the
-    // value to tell those apart.
-    expect(() => unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.6.9'))
-      .toThrow(/appVersion="3\.6\.9"/);
-  });
-
-  it('tells the operator how to fix it', () => {
-    expect(() => unwrapDisplayMessage({ message: 'Upgrade application' }, 206, '3.6.9'))
-      .toThrow(/CARELINK_APP_VERSION/);
+  it('does not serve the retired-route advice on a 400 — it says the claim is untested', () => {
+    let message = '';
+    try {
+      unwrapDisplayMessage({ message: 'Upgrade application' }, 400, '3.8.0');
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toMatch(/400/);
+    expect(message).not.toMatch(/RETIRED ROUTE/i);
+    expect(message).toMatch(/testable/i);
   });
 
   it('leaves a non-upgrade rejection as the generic CumulusHttpError', () => {
@@ -296,6 +409,18 @@ describe('CumulusUpgradeRequiredError', () => {
     } catch (e) {
       expect(e).toBeInstanceOf(CumulusHttpError);
       expect(e).not.toBeInstanceOf(CumulusUpgradeRequiredError);
+    }
+  });
+
+  it('does not treat a 206 with no upgrade wording as a version/route problem', () => {
+    // A partial-content 206 is a transport-level bug; it must not borrow the
+    // retired-route diagnosis. Before #326, `status === 206` alone matched.
+    try {
+      unwrapDisplayMessage({ message: 'Partial content' }, 206);
+      throw new Error('expected a throw');
+    } catch (e) {
+      expect(e).not.toBeInstanceOf(CumulusUpgradeRequiredError);
+      expect((e as CumulusHttpError).status).toBe(206);
     }
   });
 

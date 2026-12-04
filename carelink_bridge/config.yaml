@@ -1,5 +1,5 @@
 name: "CareLink Bridge"
-version: "0.5.8"
+version: "0.5.9"
 slug: "carelink_bridge"
 description: >-
   Bridge Medtronic CareLink pump and CGM data to Nightscout.
