@@ -83,7 +83,7 @@ no entrypoint, runs as `USER node`, pins its token to `/app/logindata.json`, and
 cannot write a root-owned `/data` (measured: `EACCES`). So pointing `image:` at
 it would produce an app that starts and then fails on both counts.
 
-The Dockerfile here is `FROM ghcr.io/novalux12/carelink-bridge:0.5.7` plus an
+The Dockerfile here is `FROM ghcr.io/novalux12/carelink-bridge:0.5.9` plus an
 entrypoint script. No bridge code is rebuilt; the version pin is the `FROM` line.
 The follow-up that removes this wrinkle is a separately-published app image at
 its own path, tagged with the same semver — see
@@ -155,7 +155,7 @@ volume mount, then copy the file out. **Do not mount a host directory over
 ```bash
 # On a laptop or any Docker host, once:
 docker run -it --name carelink-login \
-  ghcr.io/novalux12/carelink-bridge:0.5.7 \
+  ghcr.io/novalux12/carelink-bridge:0.5.9 \
   node dist/login.js
 
 # It prints a URL. Open it in a browser, log in, copy the redirect URL with the
@@ -230,7 +230,7 @@ account fails in a way that looks like a bad password. `npm run doctor` reports
 | Option | Env var | Default | Notes |
 |---|---|---|---|
 | `carelink_interval` | `CARELINK_INTERVAL` | `300` | Fetch interval in **seconds**. |
-| `carelink_sgv_limit` | `CARELINK_SGV_LIMIT` | `24` | SGV entries uploaded per fetch. |
+| `carelink_sgv_limit` | `CARELINK_SGV_LIMIT` | `288` | SGV entries uploaded per fetch. 288 = CareLink's whole 24 h rolling window. Lower values cap how far back the bridge can recover after an outage, because the limit is applied before de-duplication. |
 | `carelink_quiet` | `CARELINK_QUIET` | `true` | `false` enables `info`-level logs. **Warnings and errors are logged either way** — this only controls chatter. |
 | `log_format` | `LOG_FORMAT` | `pretty` | `pretty` or `json`. `pretty` reads better in the app log; `json` if you forward logs. |
 | `carelink_assume_timezone` | `CARELINK_ASSUME_TIMEZONE` | unset (UTC) | IANA zone, e.g. `Europe/London`. **Set this if you are not on UTC.** Without it, a reading CareLink sends with no timezone is interpreted as UTC and every value is offset — and the warning that says so is invisible at the default quiet setting. |
@@ -240,7 +240,7 @@ account fails in a way that looks like a bad password. `npm run doctor` reports
 | Option | Env var | Default | Notes |
 |---|---|---|---|
 | `carelink_data_path` | `CARELINK_DATA_PATH` | `auto` | `auto`, `cumulus`, `legacy`. `auto` tries the current endpoint then falls back. |
-| `carelink_app_version` | `CARELINK_APP_VERSION` | `3.8.0` | `appVersion` sent with the request. Must be ≥ `3.7` or the server answers `206 Upgrade application` and sends no data. |
+| `carelink_app_version` | `CARELINK_APP_VERSION` | `3.8.0` | `appVersion` sent with the request. **No version floor exists** — a live account accepted `3.6.9` through `99.0.0`. A `206 Upgrade application` means the route was retired; changing this value cannot fix it (#326). |
 | `carelink_patient` | `CARELINK_PATIENT` | unset | Only for a care-partner account with multiple patients. |
 | `carelink_circuit_threshold` | `CARELINK_CIRCUIT_THRESHOLD` | `5` | Consecutive failed fetches before the circuit opens. |
 | `carelink_circuit_cooldown_s` | `CARELINK_CIRCUIT_COOLDOWN_S` | `60` | Seconds the circuit stays open. |
@@ -278,7 +278,7 @@ Being precise about this matters more than the feature list.
 
 - Both YAML files parse. `config.yaml` defaults satisfy their own schema, and
   the only keys without defaults are the four required credentials.
-- `ghcr.io/novalux12/carelink-bridge:0.5.7` exists as a **multi-arch** manifest
+- `ghcr.io/novalux12/carelink-bridge:0.5.9` exists as a **multi-arch** manifest
   with exactly two platforms: `linux/amd64`, `linux/arm64`. There is **no
   armv7**, which is why `arch` here lists only `aarch64` and `amd64`.
 - The published image runs as `USER node` (uid 1000), `WORKDIR /app`,

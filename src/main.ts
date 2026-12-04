@@ -10,12 +10,10 @@ dotenv.config();
 import { loadConfig } from './config.js';
 import { CareLinkClient } from './carelink/client.js';
 import { transform } from './transform/index.js';
-import { makeRecencyFilter } from './filter.js';
+import { makeRecencyFilter, MAX_FUTURE_SKEW_MS, DEFAULT_FORWARD_WINDOW_MS } from './filter.js';
 import { uploadWithEcho } from './nightscout/upload.js';
 import {
-  alarmOnRefusedPayload,
-  alarmSignature,
-  alarmOnlyDeviceStatus,
+  makeRefusedAlarmPublisher,
   suspendLevelAfterDelivery,
   selectAccepted,
   sgvSignature,
@@ -24,7 +22,6 @@ import {
   includeOnContentChange,
   stripTrendOnEmptyNewestSlot,
 } from './poll-cycle.js';
-import { logLastAlarm } from './last-alarm.js';
 import { classifyPayloadShape } from './payload-shape.js';
 import { decideStale } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
@@ -98,11 +95,6 @@ let suspended: boolean | null = persisted.suspended ?? null;
 // In-memory only, deliberately: a restart re-offers everything, which Nightscout
 // upserts on `_id`.
 let lastDeviceStatusContent: string | null = null;
-
-// #321: the signature of the last alarm PUBLISHED from a payload the staleness
-// gate refused. `transform()` re-serves the same payload each poll, so this
-// keeps the `[LastAlarm]` line and the annotation to once per alarm occurrence.
-let lastRefusedAlarm: string | null = null;
 
 function persistState(): void {
   try {
@@ -262,11 +254,11 @@ process.on('SIGINT', () => shutdown.signal('SIGINT'));
 // `sleep()` lives in ./sleep.ts so it can be tested; importing this file starts
 // the loop, which is why nothing here is unit-testable directly.
 
-async function uploadIfNew(
-  items: unknown[],
+async function uploadIfNew<T>(
+  items: T[],
   endpoint: string,
-  keyOf: (row: never) => string,
-): Promise<{ ok: boolean; accepted: unknown[] }> {
+  keyOf: (row: T) => string,
+): Promise<{ ok: boolean; accepted: T[] }> {
   if (items.length === 0) {
     logger.log('No new items for', endpoint);
     // Nothing to send is not a failure: there is nothing to retry.
@@ -333,77 +325,30 @@ async function uploadIfNew(
 /**
  * Publish the alarm carried by a payload the staleness gate REFUSED (#321).
  *
- * The gate exists to stop publishing READINGS whose clock is frozen; it is not
- * a statement that the pump is fine. `transform()` returns before
- * `deviceStatusEntry()`, so `evaluateLastAlarm()` — whose only caller lives
- * there — never ran, and a code-24 "STOP USING PUMP" on a 30-minute-old data
- * clock produced no `[LastAlarm]` line and no annotation at all. Measured: the
- * generic `Stale CareLink data … payload refused` WARN appeared, the
- * pump-specific line did not.
+ * The gate exists to stop publishing READINGS whose clock is frozen; it is not a
+ * statement that the pump is fine. `transform()` returns before
+ * `deviceStatusEntry()` — the only caller of `evaluateLastAlarm()` — so a code-24
+ * "STOP USING PUMP" on a 30-minute-old data clock produced no `[LastAlarm]` line
+ * and no annotation at all. Measured: the generic `Stale CareLink data … payload
+ * refused` WARN appeared, the pump-specific line did not.
  *
- * So the alarm is evaluated here, independently of the verdict, and BOTH are
- * reported: the stale warning is untouched, and the alarm gets the log line the
- * journald contract requires plus a minimal devicestatus row carrying
- * `last_alarm`.
- *
- * Logged and annotated once per alarm OCCURRENCE, not once per poll: the same
- * refused payload is re-served until the clock recovers, and a line a minute
- * for 20 minutes trains the operator to ignore the one that matters. A new
- * alarm — a new datetime, a new code — is a new signature and reports again.
- * A delivery failure does NOT consume the signature, so the next poll retries.
+ * The state machine (log once per alarm occurrence, annotate, retry on a failed
+ * POST) lives in `poll-cycle.ts` so it can be tested; this only supplies the
+ * transport. The stale verdict is untouched — both are reported.
  */
-async function publishRefusedAlarm(data: Parameters<typeof transform>[0]): Promise<void> {
-  const evaluation = alarmOnRefusedPayload(data);
-  if (!evaluation) return;
-
-  const signature = alarmSignature(evaluation);
-  if (signature === lastRefusedAlarm) return;
-
-  logLastAlarm(evaluation);
-
-  // Benign chatter (code 62 "New notification received from CareLink" and the
-  // like) is logged — `logLastAlarm` handles the tiering — but it does not mint
-  // a devicestatus row on a payload whose readings were refused: an annotation
-  // of "nothing happened" adds a document per notification while telling a
-  // reader nothing. Only tiers that mean something about the pump are published.
-  if (evaluation.severity === 'other') {
-    lastRefusedAlarm = signature;
-    return;
-  }
-
-  const row = alarmOnlyDeviceStatus(data, evaluation);
-  if (!row) {
-    // No usable alarm time, so no truthful `created_at`. The log line above is
-    // the whole record; say so rather than inventing a timestamp.
-    logger.warn('Alarm on a stale payload has no usable time — logged, not annotated', {
-      component: 'bridge',
-      code: evaluation.annotation.code,
-    });
-    lastRefusedAlarm = signature;
-    return;
-  }
-
-  const result = await uploadIfNew([row], devicestatusUrl, deviceStatusSignature);
-  if (result.ok) {
-    lastRefusedAlarm = signature;
-    logger.warn('Alarm published from a refused (stale) payload', {
-      component: 'bridge',
-      code: evaluation.annotation.code,
-      severity: evaluation.severity,
-    });
-  }
-  // On failure the signature is not consumed: the next poll re-offers the same
-  // row, which Nightscout upserts on `_id`.
-}
+const publishRefusedAlarm = makeRefusedAlarmPublisher({
+  upload: async (row) => (await uploadIfNew([row], devicestatusUrl, (r) => r._id)).ok,
+});
 
 async function requestLoop(): Promise<void> {
   // ⚠ THIS FLAG MUST BE SET ON A STOP REQUEST (#279).
   //
   // It was created here and read by `sleep()`, but nothing ever set it — so a
   // signal arriving during the inter-poll delay left the loop sleeping for the
-  // full interval (300 s by default) before it noticed the stop. systemd's
-  // TimeoutStopSec is 15 s, so the process was SIGKILLed long before then and
-  // the "graceful" path never ran at all.
+  // full interval (300 s by default) before it noticed the stop. At the time
+  // TimeoutStopSec was 15 s, so the process was SIGKILLed long before then and
+  // the "graceful" path never ran at all. (It is 90 s now, against a 60 s
+  // backstop — see src/shutdown.ts — but a 300 s sleep would still outlast it.)
   //
   // Hoisted to module scope so the signal handler can reach it; the loop is the
   // only reader, and it only ever reads.
@@ -464,7 +409,13 @@ async function requestLoop(): Promise<void> {
         // ("learned nothing"), and writing that through would look like a
         // resume and manufacture an onset on the next poll.
 
-        const newSgvs = stripTrendOnEmptyNewestSlot(filterSgvs(transformed.entries), data);
+        // #313: apply the guard to the TRANSFORM's entries, before the recency
+        // filter — the arrow is on `transform()`'s last entry, and the filter
+        // drops already-forwarded readings, so filtering first could hand this
+        // a different array than the one the arrow was merged into.
+        const newSgvs = filterSgvs(
+          stripTrendOnEmptyNewestSlot(transformed.entries, data),
+        );
         // #320: the devicestatus filter keys on `created_at`, which derives only
         // from the device clock — so a CHANGED alarm at a frozen clock compares
         // equal to the row already sent and is suppressed. Offer the payload's
@@ -474,6 +425,16 @@ async function requestLoop(): Promise<void> {
           transformed.devicestatus,
           deviceStatusContentSignature,
           lastDeviceStatusContent,
+          // Same window the filter applies. A content override must never
+          // resurrect a row the filter rejected as unplottable (too old, or a
+          // clock fault beyond the future bound).
+          (row) => {
+            const t = new Date(row.created_at).getTime();
+            const now = Date.now();
+            return (
+              Number.isFinite(t) && t >= now - DEFAULT_FORWARD_WINDOW_MS && t <= now + MAX_FUTURE_SKEW_MS
+            );
+          },
         );
         const newDeviceStatuses = contentDecision.rows;
         const nextDeviceStatusContent = contentDecision.signature;

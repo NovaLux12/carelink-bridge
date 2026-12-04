@@ -20,6 +20,7 @@ import {
   alarmOnRefusedPayload,
   alarmSignature,
   alarmOnlyDeviceStatus,
+  makeRefusedAlarmPublisher,
   suspendLevelAfterDelivery,
   selectAccepted,
   sgvSignature,
@@ -32,7 +33,6 @@ import {
 } from '../src/poll-cycle.js';
 import { makeRecencyFilter } from '../src/filter.js';
 import { mapMarkers } from '../src/transform/treatments.js';
-import { logLastAlarm } from '../src/last-alarm.js';
 
 const NOW = Date.UTC(2026, 11, 4, 12, 0, 0);
 
@@ -111,21 +111,71 @@ describe('#321: a critical alarm is logged and annotated even when the payload i
     expect(evaluation!.severity).toBe('stop_using_pump');
   });
 
-  it('AFTER: the [LastAlarm] STOP USING PUMP line is emitted, and the payload is STILL stale', () => {
+  it('AFTER: the [LastAlarm] STOP USING PUMP line is emitted, and the payload is STILL stale', async () => {
     const input = staleAlarmPayload();
-    // Reproduce main.ts's stale branch: the verdict stands, the alarm is added.
+    // The verdict is still computed and still refuses the readings.
     const out = transform(input, undefined);
     expect(out.stale).toBe(true);
 
-    const evaluation = alarmOnRefusedPayload(input)!;
-    // `logLastAlarm` is what main.ts calls; import it lazily so the spy is live.
-    logLastAlarm(evaluation);
+    // ...and the SAME payload now also goes through the alarm path.
+    const publish = makeRefusedAlarmPublisher({ upload: async () => true });
+    const result = await publish(input);
 
     const lines = loggedLines();
     expect(lines.some((l: string) => /\[LastAlarm\] STOP USING PUMP/.test(l))).toBe(true);
-    // Not silenced: the stale verdict still reports.
+    // Not silenced: the stale verdict still reported.
     expect(lines.some((l: string) => /Stale CareLink data/.test(l))).toBe(true);
+    expect(result.severity).toBe('stop_using_pump');
     expect(out.stale).toBe(true);
+  });
+
+  it('AFTER: the annotation is POSTed, and only ONCE per alarm occurrence', async () => {
+    const upload = vi.fn(async () => true);
+    const publish = makeRefusedAlarmPublisher({ upload });
+
+    // Poll 1 and poll 2 carry the SAME alarm on the same frozen clock.
+    const first = await publish(staleAlarmPayload());
+    const second = await publish(staleAlarmPayload());
+    expect(first.published).toBe(true);
+    expect(second.published).toBe(false);
+    expect(upload).toHaveBeenCalledTimes(1);
+    // One journal line, not one a minute.
+    expect(loggedLines().filter((l: string) => /\[LastAlarm\]/.test(l))).toHaveLength(1);
+  });
+
+  it('AFTER: a FAILED annotation POST is retried on the next poll', async () => {
+    const upload = vi
+      .fn<(row: unknown) => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const publish = makeRefusedAlarmPublisher({ upload });
+
+    expect((await publish(staleAlarmPayload())).published).toBe(false);
+    expect((await publish(staleAlarmPayload())).published).toBe(true);
+    expect(upload).toHaveBeenCalledTimes(2);
+    // Same deterministic _id, so the second attempt UPDATES rather than appends.
+    const [a, b] = upload.mock.calls.map((c) => c[0] as { _id: string });
+    expect(a._id).toBe(b._id);
+  });
+
+  it('AFTER: a benign code is logged but not annotated', async () => {
+    const upload = vi.fn(async () => true);
+    const publish = makeRefusedAlarmPublisher({ upload });
+    const benign = payload([sg(120, '2026-12-04T09:05:00.000Z')], {
+      lastMedicalDeviceDataUpdateServerTime: NOW - 30 * 60_000,
+      lastAlarm: {
+        type: 'ALARM',
+        version: 1,
+        flash: false,
+        datetime: new Date(NOW - 10_000).toISOString(),
+        kind: 'Alarm',
+        code: 62, // "New notification received from CareLink"
+      },
+    });
+    const result = await publish(benign);
+    expect(result.logged).toBe(true);
+    expect(result.published).toBe(false);
+    expect(upload).not.toHaveBeenCalled();
   });
 
   it('AFTER: the alarm is annotated on a devicestatus row that dates from the ALARM', () => {
@@ -280,6 +330,37 @@ describe('#313: the trend arrow never attaches to a reading that is not the newe
     expect(stripTrendOnEmptyNewestSlot(out.entries, mixed)).toEqual(out.entries);
   });
 
+  it('AFTER: the guard removes an arrow from the exact SHAPE the pre-fix gate produced', () => {
+    // Built by hand, not from `transform()`, so this pins the guard itself: the
+    // pre-fix transform returned the last good reading with the arrow merged in
+    // (`{sgv:120, trend:1, direction:'DoubleUp'}`) for '0'/null/undefined.
+    const preFixShaped = [
+      { type: 'sgv' as const, sgv: 121, date: Date.parse('2026-12-04T08:55:00.000Z'), dateString: '', device: 'x' },
+      {
+        type: 'sgv' as const,
+        sgv: 120,
+        date: Date.parse('2026-12-04T09:00:00.000Z'),
+        dateString: '',
+        device: 'x',
+        trend: 1,
+        direction: 'DoubleUp',
+      },
+    ];
+    for (const [label, value] of SENTINELS) {
+      const input = payload([
+        sg(121, '2026-12-04T08:55:00.000Z'),
+        sg(120, '2026-12-04T09:00:00.000Z'),
+        sg(value, '2026-12-04T09:05:00.000Z'),
+      ]);
+      const guarded = stripTrendOnEmptyNewestSlot(preFixShaped, input);
+      expect(guarded[guarded.length - 1].trend, label).toBeUndefined();
+      expect(guarded[guarded.length - 1].direction, label).toBeUndefined();
+      // The reading itself and its arrow-bearing sibling survive untouched.
+      expect(guarded[guarded.length - 1].sgv).toBe(120);
+      expect(guarded).toHaveLength(2);
+    }
+  });
+
   it('AFTER: the guard is idempotent and does not mutate its input', () => {
     const dated = payload([
       sg(121, '2026-12-04T08:55:00.000Z'),
@@ -291,6 +372,15 @@ describe('#313: the trend arrow never attaches to a reading that is not the newe
     const twice = stripTrendOnEmptyNewestSlot(once, dated);
     expect(twice).toEqual(once);
     expect(out.entries).toEqual(frozen);
+  });
+
+  it('main.ts applies the guard to the transform output before the recency filter', () => {
+    const main = readFileSync(path.resolve(__dirname, '..', 'src', 'main.ts'), 'utf8');
+    const stripAt = main.indexOf('stripTrendOnEmptyNewestSlot(transformed.entries, data)');
+    const filterAt = main.indexOf('const newSgvs = filterSgvs(');
+    expect(stripAt).toBeGreaterThan(-1);
+    expect(filterAt).toBeGreaterThan(-1);
+    expect(stripAt).toBeGreaterThan(filterAt);
   });
 
   it('the transform gate itself now uses ONE sentinel predicate for both branches', () => {
@@ -351,6 +441,18 @@ describe('#310: the LGS onset note survives a failed treatment POST', () => {
     expect(suspendLevelAfterDelivery(true, null, true)).toBe(true);
     expect(suspendLevelAfterDelivery(false, undefined, true)).toBe(false);
   });
+
+  it('AFTER: main.ts persists the level only after the treatment POST, and via the rule', () => {
+    // The helper existing is not the fix: the ORDERING was the defect. `main.ts`
+    // must not assign `suspended` from the payload before the upload, and the
+    // assignment must go through `suspendLevelAfterDelivery`.
+    const main = readFileSync(path.resolve(__dirname, '..', 'src', 'main.ts'), 'utf8');
+    expect(main).not.toMatch(/suspended = transformed\.suspendLevel/);
+    const uploadAt = main.indexOf('const treatmentsResult = await uploadIfNew(');
+    const assignAt = main.indexOf('suspended = suspendLevelAfterDelivery(');
+    expect(uploadAt).toBeGreaterThan(-1);
+    expect(assignAt).toBeGreaterThan(uploadAt);
+  });
 });
 
 /* ══════════════════════════════  #316  ══════════════════════════════════ */
@@ -404,6 +506,17 @@ describe('#316: only the rows Nightscout ECHOED are committed', () => {
       { type: 'sgv' as const, sgv: 120, date: NOW - 600_000, dateString: '', device: 'x' },
     ];
     expect(selectAccepted(twins, [twins[0]], sgvSignature)).toHaveLength(1);
+  });
+
+  it('AFTER: a full-length echo this side cannot read commits the batch rather than re-posting for ever', () => {
+    // Safety valve: if the server echoes as many documents as we sent but none
+    // match (an unreadable/new echo shape), refusing everything would re-post
+    // the whole batch every poll indefinitely. The count is then the only
+    // evidence and it says nothing was dropped.
+    const unreadable = [{ unknown: 1 }, { unknown: 2 }, { unknown: 3 }];
+    expect(selectAccepted(rows, unreadable, sgvSignature)).toHaveLength(3);
+    // ...but a SHORTER unreadable echo is still treated as a gap.
+    expect(selectAccepted(rows, [{ unknown: 1 }], sgvSignature)).toHaveLength(0);
   });
 
   it('AFTER: devicestatus matches on the deterministic _id', () => {
@@ -515,6 +628,27 @@ describe('#320: a CHANGED devicestatus payload is not suppressed by a frozen dev
     expect(filter(poll2)).toHaveLength(0);
     expect(d2.rows).toHaveLength(1);
     expect(d2.rows[0].last_alarm?.code).toBe(24);
+  });
+
+  it('AFTER: a content override never resurrects a row outside the filter window', () => {
+    // A changed alarm must not turn into a permanent re-post of a row the filter
+    // rejected as unplottable (too old, or beyond the future-skew bound).
+    const filter = makeRecencyFilter<NightscoutDeviceStatus>(
+      (item) => new Date(item.created_at).getTime(),
+      { now: () => NOW },
+    );
+    const ancient = { ...statusWith(alarm), _id: 'd'.repeat(24), created_at: '2026-12-01T00:00:00.000Z' };
+    const d = includeOnContentChange(
+      filter([ancient]),
+      [ancient],
+      deviceStatusContentSignature,
+      null,
+      (row) => {
+        const t = new Date(row.created_at).getTime();
+        return t >= NOW - 6 * 3_600_000 && t <= NOW + 26 * 3_600_000;
+      },
+    );
+    expect(d.rows).toHaveLength(0);
   });
 
   it('AFTER: an unchanged payload is NOT re-sent on every poll', () => {

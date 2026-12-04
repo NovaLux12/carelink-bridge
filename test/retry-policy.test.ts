@@ -212,6 +212,33 @@ describe('decideRetry', () => {
     });
   });
 
+  describe('transport-shaped 4xx (retry with backoff, not fail-fast) (#319)', () => {
+    for (const status of [408, 425]) {
+      it(`retries on HTTP ${status}`, () => {
+        const result = decideRetry(
+          axiosError({ code: 'ERR_BAD_REQUEST', status }),
+          { ...DEFAULT, baseDelayMs: 2_000, maxDelayMs: 30_000 },
+        );
+        expect(result.kind).toBe('retry');
+        if (result.kind === 'retry') {
+          expect(result.reason).toBe('transport');
+          // Attempt 1, base 2s: jitter range [0, 4000).
+          expect(result.delayMs).toBeGreaterThanOrEqual(0);
+          expect(result.delayMs).toBeLessThan(4_000);
+        }
+      });
+    }
+
+    it('still fails fast on the last attempt', () => {
+      expect(
+        decideRetry(axiosError({ code: 'ERR_BAD_REQUEST', status: 408 }), {
+          attempt: 3,
+          maxAttempts: 3,
+        }),
+      ).toEqual({ kind: 'fail-fast', reason: 'unknown-error' });
+    });
+  });
+
   describe('last-attempt safety', () => {
     it('fails fast when attempt >= maxAttempts, regardless of error type', () => {
       expect(

@@ -158,6 +158,54 @@ function bodySignalsDeadToken(data: unknown): boolean {
 }
 
 /**
+ * True when a refresh failure leaves it genuinely UNKNOWN whether the token
+ * endpoint processed the request — i.e. whether the refresh token we sent has
+ * been consumed and replaced.
+ *
+ * This decides whether the durable "I sent this token" record (#327) may be
+ * cleared after a failed refresh:
+ *
+ *   - Any HTTP response, even a 5xx: the endpoint answered and did not issue a
+ *     replacement, so the token was not rotated. Clear the record; a restart may
+ *     safely send the same token again.
+ *   - No response, but an error code that proves the request never reached the
+ *     host (DNS failure, connection refused, unparseable URL): also clear — the
+ *     token certainly was not spent.
+ *   - Anything else with no response (timeout, connection reset mid-flight):
+ *     UNKNOWN. Keep the record: on the next start the bridge must not send a
+ *     token that may already have been consumed.
+ *
+ * Deliberately conservative on the last case. The cost of guessing wrong is a
+ * revoked credential family; the cost of keeping the record is a re-login the
+ * operator would have needed anyway.
+ */
+export function refreshOutcomeUnknown(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { response?: unknown; code?: unknown; cause?: { code?: unknown } };
+
+  if (e.response && typeof e.response === 'object') return false;
+
+  const code = typeof e.code === 'string'
+    ? e.code
+    : typeof e.cause?.code === 'string' ? e.cause.code : '';
+
+  // Codes that prove no connection was established to the token endpoint.
+  const NEVER_SENT: ReadonlySet<string> = new Set([
+    'ENOTFOUND',      // DNS: host does not resolve
+    'EAI_AGAIN',      // DNS: temporary resolver failure
+    'ECONNREFUSED',   // nothing listening
+    'EHOSTUNREACH',   // no route to the host
+    'ENETUNREACH',    // no route to the network
+    'ERR_INVALID_URL',// request never built
+  ]);
+  if (NEVER_SENT.has(code)) return false;
+
+  // No response and no proof it was never sent: the request may have been
+  // processed and the response lost.
+  return true;
+}
+
+/**
  * Reads the `Retry-After` header from an Axios response.headers bag.
  *
  * We don't parse the value here (we don't need the delay in milliseconds;

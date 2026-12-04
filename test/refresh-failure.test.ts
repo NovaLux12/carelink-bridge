@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isPermanentRefreshFailure } from '../src/refresh-failure.js';
+import { isPermanentRefreshFailure, refreshOutcomeUnknown } from '../src/refresh-failure.js';
 
 /**
  * Refresh-failure classification contract.
@@ -254,6 +254,36 @@ describe('isPermanentRefreshFailure', () => {
 
     it('returns false for ENOTFOUND (DNS failure)', () => {
       expect(isPermanentRefreshFailure(transportError('ENOTFOUND'))).toBe(false);
+    });
+  });
+
+  describe('refreshOutcomeUnknown — did the token endpoint possibly consume it?', () => {
+    it('is false when the endpoint answered, whatever the status', () => {
+      // A 5xx means Auth0 did NOT issue a replacement, so the token was not
+      // rotated and a restart may safely retry it.
+      expect(refreshOutcomeUnknown(axiosError(500, null))).toBe(false);
+      expect(refreshOutcomeUnknown(axiosError(429, null))).toBe(false);
+      expect(refreshOutcomeUnknown(axiosError(400, { error: 'invalid_grant' }))).toBe(false);
+    });
+
+    it('is false when the request provably never reached the host', () => {
+      for (const code of ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH']) {
+        expect(refreshOutcomeUnknown({ code }), code).toBe(false);
+      }
+    });
+
+    it('is true when a request may have been processed and the response lost', () => {
+      // Timeout / mid-flight reset: the token may already be consumed.
+      expect(refreshOutcomeUnknown({ code: 'ECONNABORTED' })).toBe(true);
+      expect(refreshOutcomeUnknown({ code: 'ETIMEDOUT' })).toBe(true);
+      expect(refreshOutcomeUnknown({ code: 'ECONNRESET' })).toBe(true);
+      expect(refreshOutcomeUnknown(new Error('socket hang up'))).toBe(true);
+      // Axios 1.x wraps some of these in `cause`.
+      expect(refreshOutcomeUnknown({ cause: { code: 'ETIMEDOUT' } })).toBe(true);
+    });
+
+    it('is true for a bare object with no response and no recognised code', () => {
+      expect(refreshOutcomeUnknown({})).toBe(true);
     });
   });
 

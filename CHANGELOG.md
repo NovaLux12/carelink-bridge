@@ -130,9 +130,9 @@ no duplicate doses. See #331 for the four options considered.
 
 ### Supply chain
 
-- **All 18 `uses:` are pinned to commit SHAs**, and `sha_pinning_required` is on
-  at the repository level, so a tag-pinned action is now rejected rather than
-  trusted.
+- **All 20 `uses:` across the four workflows are pinned to commit SHAs**, and
+  `sha_pinning_required` is on at the repository level, so a tag-pinned action is
+  now rejected rather than trusted.
 - **`release.yml` no longer grants `contents: write` to a job that runs
   `npm ci`.** It is split `verify` → `publish`; the write token is scoped to a
   job whose only step is `gh release create`, and it runs no install.

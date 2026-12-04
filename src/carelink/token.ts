@@ -153,11 +153,21 @@ function isValidPendingRefresh(data: unknown): data is PendingRefreshRecord {
 }
 
 /**
- * Reads every candidate without ever throwing. A missing file everywhere is
- * `none`; an unparseable or shape-invalid one anywhere is `corrupt` and must
- * stop a replay (it is the only indication that a refresh was in flight).
+ * Reads every candidate without ever throwing.
+ *
+ * A missing file everywhere is `none`. An unparseable or shape-invalid one
+ * ANYWHERE is `corrupt` and must stop a replay: it is the only indication that a
+ * refresh was in flight, and a record we cannot read cannot be ruled out.
+ *
+ * When several candidates hold a record, a `replacement` record wins over an
+ * `intent` one, and the newest `createdAt` breaks a tie. That ordering is not
+ * cosmetic: the primary path can already hold the `intent` record from before a
+ * POST while the fallback receives the `replacement` written after it, and the
+ * caller must see the replacement — the record that makes replay unnecessary.
  */
 export function loadPendingRefresh(filePath: string): PendingRefreshLoad {
+  const found: Array<{ record: PendingRefreshRecord; path: string }> = [];
+
   for (const candidate of pendingRefreshPaths(filePath)) {
     let raw: string;
     try {
@@ -181,9 +191,17 @@ export function loadPendingRefresh(filePath: string): PendingRefreshLoad {
     if (!isValidPendingRefresh(parsed)) {
       return { kind: 'corrupt', reason: 'shape is not a valid pending refresh record', path: candidate };
     }
-    return { kind: 'record', record: parsed, path: candidate };
+    found.push({ record: parsed, path: candidate });
   }
-  return { kind: 'none' };
+
+  if (found.length === 0) return { kind: 'none' };
+
+  found.sort((a, b) => {
+    const phaseRank = (r: PendingRefreshRecord) => (r.phase === 'replacement' ? 1 : 0);
+    const byPhase = phaseRank(b.record) - phaseRank(a.record);
+    return byPhase !== 0 ? byPhase : b.record.createdAt - a.record.createdAt;
+  });
+  return { kind: 'record', record: found[0]!.record, path: found[0]!.path };
 }
 
 /**
@@ -220,11 +238,6 @@ export function writePendingRefresh(
     }
   }
   throw lastError instanceof Error ? lastError : new Error('no writable pending-refresh path');
-}
-
-/** True when any candidate holds a record. Used only for logging/tests. */
-export function hasPendingRefresh(filePath: string): boolean {
-  return loadPendingRefresh(filePath).kind !== 'none';
 }
 
 /**

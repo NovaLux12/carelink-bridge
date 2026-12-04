@@ -123,6 +123,19 @@ export function decideRetry(
       return { kind: 'fail-fast', reason: 'permanent-status' };
     }
 
+    // 408 Request Timeout and 425 Too Early are transport-shaped 4xx: the
+    // server gave up waiting for us, or refused a replay of a request it is
+    // still processing. Neither says anything about the resource being
+    // requested, so retry with backoff rather than failing the whole poll
+    // (#319 — the same statuses must not delete the cached refresh token).
+    if (status === 408 || status === 425) {
+      return {
+        kind: 'retry',
+        delayMs: jitteredBackoff(options.attempt, baseMs, capMs),
+        reason: 'transport',
+      };
+    }
+
     if (status >= 500) {
       return {
         kind: 'retry',

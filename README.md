@@ -21,9 +21,16 @@ uploading what it gets.
 That third row is the one that matters if you have a pump: CareLink
 records every meal, bolus and fingerstick in `markers[]`, and a bridge
 that drops them leaves Nightscout looking like a CGM with no insulin
-history. Treatments carry a deterministic `_id`, so CareLink's rolling
+history. Treatments carry a deterministic identifier, so CareLink's rolling
 re-send **updates** an existing record instead of appending a duplicate
 meal every poll.
+
+> **Upgrading to v0.5.9+ changes that identifier for NEW events only.** Rows
+> already in your Nightscout keep the identifier they have — they cannot be
+> re-keyed, because the value is not recoverable from a stored row (ADR 0014).
+> Nothing is deleted, nothing is duplicated, and no re-login or config change is
+> needed. The visible effect is that ids before and after the upgrade do not
+> match. Read [WHATS-NEW.md](./WHATS-NEW.md) before you compare any.
 
 > **Medtronic publishes no API documentation.** The surface this bridge talks to
 > is reverse-engineered, and the map of it lives in a separate, continuously
@@ -121,7 +128,10 @@ the whole thing:
 git clone https://github.com/NovaLux12/carelink-bridge.git
 cd carelink-bridge
 npm install && npm run build
-cp .env.example .env       # then fill in CARELINK_USERNAME, CARELINK_PASSWORD, API_SECRET, NS
+cp .env.example .env
+chmod 600 .env             # NOT optional: .env holds your CareLink password and
+                           # Nightscout API secret, and `cp` creates it world-readable
+# then fill in CARELINK_USERNAME, CARELINK_PASSWORD, API_SECRET, NS
 npm run doctor             # pre-flight check
 npm run login              # one-time OAuth login
 npm start                  # fetch loop

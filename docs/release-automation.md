@@ -106,9 +106,22 @@ maintainer makes in prose today.
 
 ### The blocker: it cannot coexist with `release.yml`
 
+> **⚠ SNAPSHOT, 2026-12-03.** This document is the research record that led to
+> the release-automation decision. Two of its statements have since been
+> overtaken and are corrected inline below: `release.yml` is no longer a single
+> job, and `docs/OPERATIONS.md` has been merged. Read it for the REASONING; for
+> the current procedure use CONTRIBUTING.md §"Releasing".
+
 `release.yml` triggers on `push: tags: ['v*.*.*']`, verifies ancestry, checks the
 CHANGELOG section, re-runs typecheck/test/build/dist, and then runs
 `gh release create`.
+
+> **Updated 2026-12-04.** It is now **two jobs**, not one: `verify`
+> (`contents: read`, runs `npm ci` and the whole gate) and `publish`
+> (`contents: write`, `needs: verify`, whose only step is `gh release create` and
+> which runs no install). The point was to stop a write-scoped token existing in
+> a job that executes `npm ci`. Also, all `uses:` are SHA-pinned and
+> `sha_pinning_required` is on at the repository level.
 
 release-please creates the tag **and** the release itself. The only lever that
 sounds like it decouples them, `skip-github-release`, does not: per
@@ -227,8 +240,8 @@ so the decision is reversible in one PR, not so it is half-taken.
 | 7 | README → ADR index | 13 ADRs were reachable only by knowing `docs/adr/` exists. | done | none | **yes** (committed) |
 | 8 | `npm run branches:triage` (content-based branch classifier) | `git branch --merged` says 4 of 42 are merged; the real answer is 19. Every PR is squash-merged, so ancestry never matches. The script classifies by whether the added lines exist in `main`. | done | low | **yes** (committed) |
 | 9 | Delete the 19 merged + 5 superseded local branches | 31 local branches for ~7 with real content. Run the tool; it prints the command and deletes nothing. | 5 min | none | **yes** (run locally) |
-| 10 | `docs/OPERATIONS.md` | Written on `docs/post-audit-update` (235 lines: the 2026-12-02 incident, how to read `/healthz`), never merged, and linked from nowhere. | 2 min | low | **yes** — merge that branch's file |
-| 11 | `origin/fix/carepartner-stale-200` | **The most important unmerged item.** `src/carelink/client.ts` still returns the first carepartner endpoint that answers HTTP 200 without checking whether the payload contains *current* data — and a device family that backend doesn't know gets 200 with records frozen at pairing day. The branch gates acceptance on the payload's own clock and keeps the newest stale payload as a floor, so it can only improve. 397 lines, 5 behavioural tests, 2 of which fail unfixed. | review | med | **yes** — review and merge |
+| 10 | `docs/OPERATIONS.md` | Written on `docs/post-audit-update` (235 lines: the 2026-12-02 incident, how to read `/healthz`), never merged, and linked from nowhere. **✅ DONE — merged, and linked from `README.md` and `USER-GUIDE.md`.** | 2 min | low | done |
+| 11 | `origin/fix/carepartner-stale-200` | **✅ DONE — merged in v0.5.8 (#295).** `src/carelink/client.ts` now gates on `payloadAge()` and keeps the freshest stale payload as a floor. Historically: **The most important unmerged item.** `src/carelink/client.ts` returned the first carepartner endpoint that answered HTTP 200 without checking whether the payload contained *current* data — and a device family that backend doesn't know gets 200 with records frozen at pairing day. The branch gates acceptance on the payload's own clock and keeps the newest stale payload as a floor, so it can only improve. 397 lines, 5 behavioural tests, 2 of which fail unfixed. | review | med | **yes** — review and merge |
 | 12 | `AGENTS.md` / `CLAUDE.md` un-gitignore | Currently ignored with the rationale "the maintainer may keep them locally". A repo whose ADR index says "future maintainer (human or AI)" and which ships 65k of ARCHITECTURE reasoning would benefit from a committed entry-point file. | 30 min | low | **ask** — it is a policy choice, not a bug |
 | 13 | Require `image` in branch protection | CONTRIBUTING says it is not a required context since 2026-11-16, so a red `image` does not block a merge. Settings-only; cannot be done from a PR. | 1 min | low | **yes** — maintainer action |
 | 14 | CODEOWNERS granularity | `*  @NovaLux12` is correct for a solo maintainer; no change needed. | — | — | **no** |

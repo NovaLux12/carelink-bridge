@@ -153,9 +153,10 @@ of these, the ADR is the place to start the conversation.
   the next retry** rather than waiting for natural
   expiry. This is the v0.1.4 fix.
 - **A permanent Auth0 refresh failure deletes `logindata.json` and
-  forces a re-login.** The rule is **any 4xx from the refresh endpoint
-  with no `Retry-After` header** — not just `HTTP 400` with
-  `invalid_grant` / `invalid_client`. Auth0 also returns `401`/`403`
+  forces a re-login.** The rule is *positive evidence that the token
+  itself is dead*, not "any 4xx": `HTTP 401` / `403`, or `400` / `422`
+  whose body carries the OAuth error `invalid_grant` / `invalid_client`.
+  The body cannot be required for 401/403 because Auth0 returns those
   with an *empty body* when a refresh token is revoked out of band
   (the usual trigger: logging into the same CareLink account on the
   phone app), and those were previously misclassified as recoverable,
@@ -164,12 +165,20 @@ of these, the ADR is the place to start the conversation.
   [issue #65](https://github.com/NovaLux12/carelink-bridge/issues/65),
   fixed in
   [PR #68](https://github.com/NovaLux12/carelink-bridge/pull/68).
-  Recoverable failures — 5xx, and 4xx that carries `Retry-After`,
-  plus transport and local-disk errors — retain the file so the next
-  fetch cycle can re-attempt refresh.
+  Recoverable failures — 5xx, `408`, `425`, `429`, `404`/`410`, a bare
+  `400` without `invalid_grant`/`invalid_client`, any 4xx that carries
+  `Retry-After`, and transport and local-disk errors — retain the file
+  so the next fetch cycle can re-attempt refresh.
+  ⚠ **v0.5.9 narrowed this.** The earlier rule was "any 4xx with no
+  `Retry-After`", which deleted the only copy of a working credential on
+  a `429` or a `408` ([issue #319](https://github.com/NovaLux12/carelink-bridge/issues/319)).
+  The asymmetry is deliberate: a false "transient" keeps a dead token
+  and loops with a visible error and a moving metric, whereas a false
+  "permanent" turns a proxy hiccup into a manual re-login.
   See [ADR 0003](./docs/adr/0003-atomic-token-write.md) and the
   `isPermanentRefreshFailure` predicate in
-  `src/refresh-failure.ts`.
+  `src/refresh-failure.ts`. Every deletion path increments
+  `carelink_token_refreshes_total{result="failure"}`.
 - **The systemd unit runs the bridge with `NoNewPrivileges`,
   `ProtectSystem=strict`, `RestrictAddressFamilies=AF_INET
   AF_INET6`, and a directory-scoped `ReadWritePaths=`.** The bridge is a

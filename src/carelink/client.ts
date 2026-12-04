@@ -7,7 +7,7 @@ import { loadLoginData, writeLoginDataAtomic, isTokenExpired, refreshToken, deco
   reconcilePendingRefresh, writePendingRefresh, clearPendingRefresh } from './token.js';
 import type { LoginData } from '../types/carelink.js';
 import { CircuitBreaker, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_COOLDOWN_MS } from '../circuit-breaker.js';
-import { isPermanentRefreshFailure } from '../refresh-failure.js';
+import { isPermanentRefreshFailure, refreshOutcomeUnknown } from '../refresh-failure.js';
 import { decideRetry } from '../retry-policy.js';
 import { resolveServerName, buildUrls, type CareLinkUrls } from './urls.js';
 import { classifyPayloadShape } from '../payload-shape.js';
@@ -63,6 +63,17 @@ export class CareLinkClient {
    */
   private unpersistedLoginData: LoginData | null = null;
   private tokenNotPersisted = false;
+  /**
+   * Whether the #327 pending-refresh guard has already run for this process.
+   *
+   * The record is a RESTART guard: it answers "did a previous process send this
+   * refresh token without saving the replacement?". Inside one process the
+   * in-memory state is authoritative, and a recoverable refresh failure (5xx,
+   * timeout) legitimately leaves an `intent` record behind while the retry loop
+   * re-attempts. Consulting the record on every call would turn one network blip
+   * into a permanent refusal in a process that is still healthy.
+   */
+  private pendingRefreshChecked = false;
   private nextScheduledRefresh: number | null = null;
 
   constructor(options: CareLinkClientOptions) {
@@ -177,7 +188,7 @@ export class CareLinkClient {
     let loginData = this.tokenNotPersisted ? this.unpersistedLoginData : null;
     if (!loginData) {
       loginData = loadLoginData(this.loginDataPath);
-      if (loginData) {
+      if (loginData && !this.pendingRefreshChecked) {
         // #327: a refresh in a previous process may have consumed the refresh
         // token this file holds. The pending-refresh sidecar is the durable
         // record of that; consult it BEFORE anything can send the token. Its
@@ -187,17 +198,29 @@ export class CareLinkClient {
         if (reconciled.kind === 'refuse') {
           // Do NOT delete logindata.json and do NOT send the token. The
           // operator's one action is `npm run login`, which writes a fresh
-          // token and clears the record.
+          // token and clears the record. `pendingRefreshChecked` stays false on
+          // purpose: every later authenticate() must refuse again, not fall
+          // through to "the guard already ran".
           logger.error(reconciled.message, { component: 'token', path: this.loginDataPath });
           throw new Error(reconciled.message);
         }
+        this.pendingRefreshChecked = true;
         loginData = reconciled.loginData;
         if (reconciled.adopted) {
           // The sidecar held the tokens the last refresh obtained but could not
-          // save. Use them from memory (they are the newest), and let the next
-          // successful primary write re-arm the file.
+          // save. Use them from memory (they are the newest)…
           this.tokenNotPersisted = true;
           this.unpersistedLoginData = loginData;
+          // …and try to re-arm the primary file now. If the disk is still
+          // broken this fails harmlessly (the sidecar keeps the record); when
+          // it has recovered, the file catches up immediately instead of
+          // waiting for the next rotation.
+          try {
+            writeLoginDataAtomic(this.loginDataPath, loginData);
+            this.tokenNotPersisted = false;
+          } catch {
+            // Still not writable — the sidecar remains the durable copy.
+          }
         }
       }
     }
@@ -259,9 +282,14 @@ export class CareLinkClient {
           throw new Error('Refresh token rejected. Run "npm run login" to log in again.');
         }
         // Recoverable — rethrow the original error verbatim so the retry
-        // loop in fetch() can apply its own backoff policy. The intent record
-        // stays: a 5xx/transport failure does not prove the token was consumed,
-        // but if it actually was, the next process must not send it again.
+        // loop in fetch() can apply its own backoff policy.
+        //
+        // #327: the intent record may be cleared only when the failure proves
+        // the token was not spent — the endpoint answered (even with a 5xx), or
+        // the connection was never established. A timeout or mid-flight reset
+        // leaves it in place: the request may have been processed, and a restart
+        // must not re-send a token that may already be consumed.
+        if (!refreshOutcomeUnknown(e)) clearPendingRefresh(this.loginDataPath);
         throw e;
       }
 

@@ -97,6 +97,10 @@ services:
     restart: unless-stopped
     env_file:
       - ../.env
+    environment:
+      # Must point INTO the mounted volume above, or the mount is pointless and
+      # state is still written to the container's /app.
+      CARELINK_STATE_FILE: /data/state.json
     volumes:
       # ⚠ DO NOT bind-mount logindata.json — not :ro and not :rw.
       #
@@ -115,7 +119,21 @@ services:
       # that way and looked harmless.
       # - ../logindata.json:/app/logindata.json:ro
 
+      # ⚠ STATE AND TOKEN BOTH DIE ON `docker compose up --force-recreate`
+      # WITHOUT THIS VOLUME.
+      #
+      # The default state file is written beside logindata.json, which inside the
+      # image is /app — destroyed on recreate. That silently costs the accepted-
+      # reading watermark, the low-glucose-suspend flag and `circuitOpenUntil`,
+      # and (until #311) made a bridge whose writes were all failing report
+      # healthy after a restart. Mount a directory and point
+      # CARELINK_STATE_FILE into it.
+      - bridge-state:/data
+
 volumes:
+  bridge-state:
+    # Persists state.json (accepted-reading watermark, LGS flag, breaker). Without
+    # it every recreate resets them.
   mongo-data:
     # Docker-managed named volume. Survives container restarts.
     # Backup with `docker run --rm -v nightscout-deploy_mongo-data:/data -v $(pwd):/backup alpine tar czf /backup/mongo-$(date +%F).tar.gz /data`

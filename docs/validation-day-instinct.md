@@ -1,13 +1,29 @@
 # Validation day — first real Instinct / 780G account
 
-_Status: procedure, not a claim. Everything below is either a step to run or an
-explicitly labelled inference. Nothing here has been executed against a live
-CareLink account._
+> **⚠ SUPERSEDED BY EVENTS, 2026-11-27 — read this first.**
+>
+> This document was written **before** the bridge had ever contacted a live
+> CareLink account. That is no longer true: the bridge has been running against a
+> real GB 780G + Instinct account since **27 November 2026**, and several payload
+> shapes this page calls "derived from community reverse-engineering" have since
+> been observed directly.
+>
+> Everything below is therefore a **historical record of a plan**, not a
+> description of current knowledge. Where it disagrees with
+> [`ARCHITECTURE.md`](./ARCHITECTURE.md), the `carelink-api-research` findings log,
+> or the measured notes in `src/transform/`, the later evidence wins.
+>
+> The statements in this file that have been **disproven** are marked inline
+> below. They are kept rather than deleted so a future reader can see what was
+> believed and why it was wrong.
+
+_Status: procedure, not a claim. As of the date above it had not been executed
+against a live CareLink account._
 
 ## Why this document exists
 
-The bridge has never talked to a real CareLink account. Every payload shape it
-handles is derived from community reverse-engineering and Medtronic's own
+At the time of writing, the bridge had never talked to a real CareLink account.
+Every payload shape it handles was derived from community reverse-engineering and Medtronic's own
 published configuration — not from an observed response. On top of that, the
 sensor in scope is an **Abbott-made Instinct** (15-day wear, CE-marked for the
 780G in Europe in March 2026), and there are community reports that
@@ -219,8 +235,15 @@ What is actually true:
   body field restored data; xDrip shipped that as PR #4711 (2026-08-29).
 
 So the work is not "implement a new transport". It is: be on `baseUrlCumulus`
-v13 `display/message`, and send a **body** `appVersion` ≥ 3.7. Both are now
-implemented (`src/carelink/cumulus.ts`, `CARELINK_DATA_PATH`).
+v13 `display/message` and send a body `appVersion`. Both are now implemented
+(`src/carelink/cumulus.ts`, `CARELINK_DATA_PATH`).
+
+> **⚠ DISPROVEN 2026-12-04 — the `≥ 3.7` floor does not exist.** Measured against
+> a live GB 780G account, `3.6.9`, `3.7`, `99.0.0` and an **absent** field all
+> returned `200`. The xDrip PR cited above is a third-party observation, not this
+> payload's behaviour. A `206 "Upgrade application"` means the **route** was
+> retired — `baseUrlCumulus` moved — and no `CARELINK_APP_VERSION` value can fix
+> it. See `src/carelink/cumulus.ts` and issue #326.
 
 The residual risks that remain genuine:
 
@@ -255,10 +278,14 @@ The residual risks that remain genuine:
    behaviour). Watch for entries landing as zero.
 2. **Pump clock offset.** `src/transform/pump-offset.ts` infers the offset by
    subtracting the server clock from the device clock, newest pair first:
-   `lastConduitDateTime` minus `lastConduitUpdateServerDateTime` (the
-   `display/message` shape, what xDrip's `correctTimeInDisplayMessage()`
-   reads), falling back to `sMedicalDeviceTime` minus `currentServerTime`
-   (the legacy pair). The delta is rounded to a quarter hour and rejected
+   `lastConduitDateTime` minus `lastConduitUpdateServerTime`, falling back to
+   `sMedicalDeviceTime` minus `currentServerTime` (the legacy pair).
+
+   > **⚠ CORRECTED 2026-12-04.** The field is
+   > `lastConduitUpdateServerTime` — `lastConduitUpdateServerDateTime` **does not
+   > exist on the wire**; it is the name in some community clients. Separately,
+   > `currentServerTime` is no longer considered unreliable: measured accurate to
+   > ~100 ms, so the "−139 s because it is CDN-cached" note below is stale. The delta is rounded to a quarter hour and rejected
    outright if it exceeds 26 h. If SGV timestamps look skewed by whole or
    half hours, this is the suspect. `relativeOffset` is typed on `CareLinkSG`
    (#85) and is now CONSUMED as a fallback for a reading whose own time string
@@ -271,7 +298,13 @@ The residual risks that remain genuine:
    −139 s because it is CDN-cached.
 3. **Token refresh under continuous operation.** Refresh is reactive (within
    ~1 min of expiry). Whether the refresh_token survives ~30 days of uptime is
-   untested. A 4xx from refresh without `Retry-After` is treated as permanent.
+   untested.
+
+   > **⚠ SUPERSEDED (#65, then #319).** "Any 4xx without `Retry-After`" was the
+   > old rule and it was wrong in both directions: Auth0 returns 401/403 with an
+   > empty body when a token is revoked, and a bare 429/408 was being read as a
+   > dead credential. The current predicate deletes only on 401/403, or 400/422
+   > carrying `invalid_grant`/`invalid_client`. See `src/refresh-failure.ts`.
 4. **Rate limiting.** 3 retries with exponential backoff and jitter; 429 honours
    `Retry-After`. CareLink's actual limits are undocumented.
 5. **`sensorModel` vs `deviceModel`.** The BLE source prefers `deviceModel` then

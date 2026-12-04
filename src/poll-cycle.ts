@@ -25,7 +25,7 @@
 
 import type { CareLinkData, CareLinkSG } from './types/carelink.js';
 import type { NightscoutDeviceStatus, NightscoutLastAlarmAnnotation } from './types/nightscout.js';
-import { evaluateLastAlarm, type LastAlarmEvaluation } from './last-alarm.js';
+import { evaluateLastAlarm, logLastAlarm, type LastAlarmEvaluation } from './last-alarm.js';
 import { deviceStatusId } from './transform/index.js';
 
 /* ────────────────────────────  #321  ──────────────────────────────────── */
@@ -108,6 +108,72 @@ export function alarmOnlyDeviceStatus(
   };
 }
 
+export interface RefusedAlarmOutcome {
+  /** A line was written to the journal for this alarm occurrence. */
+  logged: boolean;
+  /** A devicestatus annotation was accepted by the sink. */
+  published: boolean;
+  severity: LastAlarmEvaluation['severity'] | null;
+}
+
+/**
+ * The `main.ts` stale branch's alarm publisher, as a testable state machine.
+ *
+ * `transform()` returns before `deviceStatusEntry()`, the only caller of
+ * `evaluateLastAlarm()`, so the alarm path of a REFUSED payload has to be driven
+ * from the caller. That is exactly the kind of ordering that lived in
+ * `main.ts` and could not be exercised (#321), so it lives here with the
+ * transport injected.
+ *
+ * Three properties the tests pin:
+ *
+ *   1. The `[LastAlarm]` line is emitted for a critical alarm even though the
+ *      payload was refused — the safety-logging contract.
+ *   2. A devicestatus row carrying `last_alarm` reaches the sink, so the
+ *      annotation exists rather than only the log line.
+ *   3. The SAME alarm re-served on the next poll is not re-logged and not
+ *      re-posted, while a DELIVERY FAILURE is not remembered — the next poll
+ *      retries, and Nightscout upserts on the deterministic `_id`.
+ */
+export function makeRefusedAlarmPublisher(deps: {
+  upload: (row: AlarmOnlyDeviceStatus) => Promise<boolean>;
+}) {
+  let lastSignature: string | null = null;
+
+  return async function publishRefusedAlarm(data: CareLinkData): Promise<RefusedAlarmOutcome> {
+    const evaluation = alarmOnRefusedPayload(data);
+    if (!evaluation) return { logged: false, published: false, severity: null };
+
+    const severity = evaluation.severity;
+    const signature = alarmSignature(evaluation);
+    if (signature === lastSignature) return { logged: false, published: false, severity };
+
+    logLastAlarm(evaluation);
+
+    // Benign chatter (code 62 "New notification received from CareLink" and the
+    // like) is logged — `logLastAlarm` handles its tiering — but it does not
+    // mint a devicestatus row on a payload whose readings were refused: an
+    // annotation of "nothing happened" adds a document per notification while
+    // telling a reader nothing.
+    if (severity === 'other') {
+      lastSignature = signature;
+      return { logged: true, published: false, severity };
+    }
+
+    const row = alarmOnlyDeviceStatus(data, evaluation);
+    if (!row) {
+      // No usable alarm time means no truthful `created_at`. The log line above
+      // is the whole record; say so rather than inventing a timestamp.
+      lastSignature = signature;
+      return { logged: true, published: false, severity };
+    }
+
+    const published = await deps.upload(row);
+    if (published) lastSignature = signature;
+    return { logged: true, published, severity };
+  };
+}
+
 /* ────────────────────────────  #310  ──────────────────────────────────── */
 
 /**
@@ -185,6 +251,16 @@ export function selectAccepted<R>(
     remaining.set(key, left - 1);
     accepted.push(row);
   }
+
+  // IDENTITY MATCH FAILED, COUNT MATCHED. If the echo carries at least as many
+  // documents as were sent but not one of them matches on the key we chose, the
+  // echo is a shape this function cannot read (a proxy rewriting the body, a
+  // future Nightscout returning bare `_id`s). Refusing the whole batch there
+  // would re-post every item on every poll for ever, which is worse than the
+  // bug being fixed; the count is then the only evidence available and it says
+  // nothing was dropped.
+  if (accepted.length === 0 && echoed.length >= sent.length) return [...sent];
+
   return accepted;
 }
 
@@ -303,6 +379,16 @@ export function newestSlotIsEmpty(data: CareLinkData): boolean {
  *
  * Idempotent, and a no-op on a payload whose newest slot carries a reading, so
  * it can stay in place after the transform is fixed.
+ *
+ * NOTE — the transform's own gate has since been fixed (one `slotHoldsNoReading`
+ * predicate used by both branches), so this is now a SECOND line of defence and
+ * a no-op on a correct transform. It is kept because the two sides fail
+ * independently: the transform gate decides whether to MERGE the arrow, this one
+ * decides whether to PUBLISH it, and a regression in the first must not be able
+ * to put an arrow on a reading that has no slot. Both time comparisons here use
+ * `Date.parse` in a single zone, so the relative ordering it relies on holds even
+ * when the absolute instant does not; the worst case is a dropped arrow, never a
+ * wrong one.
  */
 export function stripTrendOnEmptyNewestSlot<T extends { trend?: number; direction?: string }>(
   entries: readonly T[],
@@ -344,19 +430,27 @@ export function deviceStatusContentSignature(row: NightscoutDeviceStatus): strin
  * the annotation being lost: a row whose content signature differs from the
  * last delivered one is included regardless of the filter's verdict. Nightscout
  * dedups devicestatus on `_id`, so re-sending an existing row is an UPDATE.
+ *
+ * ⚠ THE OVERRIDE IS BOUNDED TO THE SAME WINDOW THE FILTER APPLIES. Without the
+ * `inWindow` test this would re-send a row the filter had rejected as TOO OLD
+ * or BEYOND THE FUTURE-SKEW BOUND on every poll whose content moved — trading a
+ * suppressed annotation for a stream of rows the filter exists to stop. The
+ * verdict being overridden is "already forwarded", never "not plottable".
  */
 export function includeOnContentChange<R>(
   offered: readonly R[],
   all: readonly R[],
   signatureOf: (row: R) => string,
   previousSignature: string | null,
+  inWindow: (row: R) => boolean = () => true,
 ): { rows: R[]; signature: string | null } {
   if (all.length === 0) return { rows: [...offered], signature: previousSignature };
 
   const signature = all.map(signatureOf).join(';');
   if (signature === previousSignature) return { rows: [...offered], signature };
 
-  // Content changed: send everything the payload carries (the filter may have
-  // suppressed all of it), in payload order.
-  return { rows: [...all], signature };
+  // Content changed: send the payload's rows that are inside the timestamp
+  // window (the filter may have suppressed them as already-forwarded), in
+  // payload order.
+  return { rows: all.filter(inWindow), signature };
 }

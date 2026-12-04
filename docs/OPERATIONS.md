@@ -38,9 +38,13 @@ A yes at 1 and 2 tells you almost nothing. The incident was green at both.
 Both are off unless `CARELINK_METRICS_PORT` is set. They bind loopback only.
 
 ```
-curl -s localhost:8080/healthz | jq
-curl -s localhost:8080/metrics | grep carelink_
+curl -s "http://127.0.0.1:${CARELINK_METRICS_PORT:-8081}/healthz" | jq
+curl -s "http://127.0.0.1:${CARELINK_METRICS_PORT:-8081}/metrics" | grep carelink_
 ```
+
+⚠ The port above is the one **you** set. `CARELINK_METRICS_PORT` defaults to `0`,
+which disables the listener entirely; `8081` is the example used throughout this
+repo and in the published image. `8080` is not a default anywhere.
 
 ### Reading `/healthz`
 
@@ -51,23 +55,32 @@ curl -s localhost:8080/metrics | grep carelink_
   "lastSuccessAgeSeconds": 20,
   "staleForSeconds": null,
   "staleThresholdSeconds": 900,
-  "dataAgeSeconds": 30
+  "dataAgeSeconds": 30            // or null — see below
 }
 ```
 
 `status` is decided by the **older of two ages**: how long since the last
-successful fetch, and how long since the newest reading arrived. Precedence is
-`degraded > stale > ok`.
+successful fetch, and how long since the newest reading was **accepted by
+Nightscout**. Precedence is `degraded > stale > ok`.
 
 | Verdict | Means | Look at |
 |---|---|---|
 | `ok` | Both the fetch and the data are recent | Nothing |
-| `stale` | A fetch succeeded once, but either the fetch or the data is older than the threshold | `dataAgeSeconds` — if it is far larger than `lastSuccessAgeSeconds`, upstream has stopped publishing |
-| `degraded` | No successful fetch has ever happened in this process | Credentials, network, circuit state |
+| `stale` | A fetch succeeded, but either the fetch or the data is older than the threshold | `dataAgeSeconds` — if it is far larger than `lastSuccessAgeSeconds`, upstream has stopped publishing |
+| `degraded` | **No age is available** (no successful fetch yet, or no reading accepted yet) **or the circuit breaker is open** | Credentials, network, circuit state |
 
 **`degraded` is not "a bit worse than stale".** It is the honest "I have no
-opinion" state — the bridge has no age to compare against. Treat it as "never
-worked", not "temporarily unwell".
+opinion" state — the bridge has no age to compare against. Note it is also
+returned while the breaker is open *even if the fetch worked an hour ago*, so a
+bridge that has just tripped reports `degraded`, not `stale`.
+
+⚠ **`dataAgeSeconds: null` is not zero and not fresh.** It means *unmeasurable*:
+no reading has been accepted into Nightscout yet. A `200` with an empty `sgs[]`,
+or a Nightscout rejecting the entries upload, produces `ok` **plus a null** —
+which is why you must alert on null separately rather than treating a missing
+number as a good one. The state file is restored across restarts, so "no
+successful fetch ever" means *since the state file was created*, not since this
+process started.
 
 ### The metrics that matter
 
@@ -78,18 +91,27 @@ worked", not "temporarily unwell".
 | `carelink_stale` | `0` | `1` = past the threshold |
 | `carelink_circuit_open` | `0` | `1` = breaker open, polls are short-circuiting |
 | `carelink_upload_failures_total` | flat | Climbing = Nightscout is rejecting writes |
-| `carelink_token_refresh_failures_total` | flat | Climbing = credentials in trouble |
+| `carelink_token_refreshes_total{result="failure"}` | flat | Climbing = credentials in trouble |
+| `carelink_reading_future_skew_seconds` | `0` | Non-zero = the pump's clock is running ahead of ours. A reading dated in the future used to pin the data-age gauge at zero and hide a dead feed (#308) |
+
+⚠ There is no `carelink_token_refresh_failures_total`. The series is
+`carelink_token_refreshes_total` **with a `result` label**; grepping the wrong
+name returns nothing and looks like "no failures" rather than "no such series".
 
 `carelink_data_age_seconds = -1` is a **distinct condition** from `0`. `-1`
 means "no reading has ever been seen"; `0` means "a reading arrived this
 instant". Do not treat them alike, and do not alert on `< 0` as if it were
 healthy.
 
-### Known limitation
+### Upload failure is now part of the verdict
 
-`/healthz` does not yet account for **upload** success. A Nightscout that
-rejects every write leaves the verdict at `ok` while nothing lands. Until that
-is fixed, watch `carelink_upload_failures_total` yourself — see issue #244.
+`/healthz` **does** account for upload success since v0.5.8 (#244, #316). The
+data-age clock advances only for readings Nightscout actually **echoed back**, so
+a Nightscout rejecting every write makes `dataAgeSeconds` climb and the verdict
+go `stale`. There is no longer a state where a silent write failure reads as `ok`.
+
+What is *not* exposed is a per-endpoint reason breakdown on `/healthz`; for that
+read `carelink_upload_failures_total{endpoint,reason}` on `/metrics`.
 
 ---
 
@@ -138,29 +160,38 @@ reading "should" have arrived.
 
 ### 3. Circuit breaker stuck open
 
-Symptom: `carelink_circuit_open 1`, polls returning instantly, one warn line at
-trip time and nothing else.
+Symptom: `carelink_circuit_open 1`, polls returning instantly, and **a
+`Fetch failed` error line every interval** — the loop is not silent. (It logs at
+error level each skipped poll, `src/carelink/client.ts` + `src/main.ts`.)
 
 The breaker opens after `CARELINK_CIRCUIT_THRESHOLD` consecutive failures and
 closes on the first success after a cooldown. If it stays open far longer than
-the cooldown, suspect a **clock jump**: `circuitOpenUntil` is persisted to
-`state.json` and was, until #256, restored without an upper bound. A backwards
-clock step (NTP correction, DST mishandling) can pin it open for the size of the
-skew.
+the cooldown, check in this order:
 
-**Quick check:** `jq .circuitOpenUntil state.json` and compare to `date +%s000`.
-If it is far in the future, that is the bug — delete `state.json` (you lose only
-timestamps and the suspended flag) or wait.
+1. **Is the underlying failure still happening?** Every poll logs `Fetch failed`
+   with the reason. A breaker that keeps re-opening is reporting a real problem,
+   not a stuck one.
+2. **Then suspect a clock jump** — but note this is **fixed as of #256**.
+   `circuitOpenUntil` is persisted to `state.json` and used to be restored
+   verbatim, so a backwards clock step could pin it open for the size of the
+   skew. `CircuitBreaker.restore()` now clamps it to **one cooldown from now**
+   (`src/circuit-breaker.ts`), so at worst it costs one cooldown.
+
+**If it is genuinely stuck:** **restart the service.** That is what re-reads and
+re-clamps `state.json`. Deleting `state.json` while the process is running does
+nothing — the breaker is restored only at startup, so the in-memory one keeps
+running. If you delete the file, do it with the service stopped.
 
 ### 4. Tokens
 
 - **"Refresh token rejected"** — Medtronic revoked it, or it expired. The bridge
   deletes `logindata.json`. Run `npm run login`. Do not go looking for the file.
-- **A refresh that hangs** — until #241 the token POST had **no timeout**, and it
-  runs inside the poll loop. A hung token endpoint stops the loop forever with
-  the service still reporting `active`. If the process is up, the log is silent
-  and no polls are happening, check for a hanging connection before anything
-  else.
+- **A refresh that hangs** — **fixed in the token POST (#241)**: it now has a
+  **15 s timeout** (`src/carelink/token.ts`). It is no longer possible for a hung
+  token endpoint to stop the loop forever, so do **not** start by hunting a
+  hanging connection. If polls have stopped, check `carelink_fetches_total` and
+  `carelink_circuit_open` first, and the `Fetch failed` log line each interval
+  will name the actual cause.
 - **A refresh that "succeeds" and then breaks everything** — a 200 response with
   no `access_token` used to overwrite a good `logindata.json`, leaving a file the
   loader refuses. Check that `access_token` is present and non-empty in the file
@@ -171,15 +202,23 @@ timestamps and the suspended flag) or wait.
 Treatments are re-sent on **every poll** by design and rely on a deterministic
 id for dedupe. If you see duplicate meal/bolus rows:
 
-1. Is it happening *now*, or is it history? Rows written before the current
-   identity scheme are permanent; see issue #226.
+1. Is it happening *now*, or is it history? Rows written **before v0.5.9** are
+   permanent and are **not** migrated — the new identifier cannot be computed
+   from a stored row (ADR 0014). That is expected and is not a fault. Rows
+   written **after** v0.5.9 should not duplicate.
 2. If it is happening now, capture two consecutive polls' treatment ids for the
    same event. A changing id is the defect — see #237, #239, #240 for the three
-   known mechanisms.
+   known mechanisms, all closed in v0.5.9.
 3. **Do not "fix" it by changing the id scheme** without a migration plan. Every
-   stored treatment would be re-inserted as a new row on the next poll, because
-   the id is the dedupe key. This is the single most dangerous change you can
-   make to this codebase.
+   stored treatment would be re-inserted as a new row, because the id is the
+   dedupe key. This is the single most dangerous change you can make to this
+   codebase — which is exactly why v0.5.9 shipped it with ADR 0014 and a
+   forward-only decision rather than a migration script.
+
+⚠ On a real Nightscout the dedupe key is **`identifier`**, not `_id`. Version
+15.0.9's `normalizeTreatmentId()` moves any non-hex `_id` onto `identifier` and
+deletes it, so `_id` is cosmetic. Debug against `identifier` or you are looking
+at the wrong field.
 
 ### 6. Wrong glucose numbers — too low by a factor of 18
 

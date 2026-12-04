@@ -2,7 +2,7 @@
 #
 # This does NOT rebuild the bridge. It is the published release image plus a
 # small entrypoint; all bridge code and dependencies come from
-# `ghcr.io/novalux12/carelink-bridge:0.5.7`. The entrypoint exists for two
+# `ghcr.io/novalux12/carelink-bridge:0.5.9`. The entrypoint exists for two
 # reasons, both documented at length in run.sh:
 #
 #   1. `/data` is created by the Supervisor as root and the image runs as

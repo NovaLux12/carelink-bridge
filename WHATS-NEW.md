@@ -196,6 +196,12 @@ the rows already stored without creating new ones, and getting that wrong would
 duplicate your entire history. It is documented and scheduled rather than
 rushed.
 
+> **✅ FIXED in v0.5.9 — see the top of this file.** All three causes were the
+> same defect: the identifier was derived from how an event was assembled on a
+> given poll rather than from the event itself. Rows already stored are left as
+> they are (the new value cannot be computed from them); everything from v0.5.9
+> onward is correct. Nothing was deleted and nothing was duplicated.
+
 **Right now your record has one known duplicate**: a single blood glucose check
 on 2 December, stored twice about a second apart. It is harmless — both entries
 say the same thing, 103 mg/dL — but it is a real example of the bug.
@@ -248,7 +254,7 @@ all.
   app packaging still pointed at v0.5.3's image. Fixed.
 - Nothing to do.
 
-## v0.5.3 — 30 November 2026
+## v0.5.3 — 29 November 2026
 
 - **A failed upload permanently lost that batch of readings.** If Nightscout was
   restarting, or a proxy hiccuped, the readings were marked as sent anyway and
@@ -271,7 +277,7 @@ all.
   Fixed.
 - Nothing to do beyond upgrading.
 
-## v0.5.2 — 30 November 2026
+## v0.5.2 — 29 November 2026
 
 - **Meals, boluses and fingersticks stopped appearing on the newer CareLink
   route** — while the log cheerfully said `Fetch succeeded`. The two routes
@@ -281,7 +287,7 @@ all.
 - **Do I need to do anything?** If your treatments have been missing since
   v0.5.0 while glucose kept arriving, upgrading brings them back.
 
-## v0.5.1 — 30 November 2026
+## v0.5.1 — 29 November 2026
 
 - **A packaging slip published the maintainer's home directory and username** in
   the v0.5.0 source download. Harmless to your data, but it should not have been

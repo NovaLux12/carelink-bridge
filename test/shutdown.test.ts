@@ -25,6 +25,7 @@ import { createShutdown, DEFAULT_BACKSTOP_MS } from '../src/shutdown.js';
 function harness(backstopMs = 10_000) {
   const exit = vi.fn();
   let fireBackstop: (() => void) | null = null;
+  let armedMs: number | null = null;
   const clearTimer = vi.fn();
   const controller = createShutdown(
     {
@@ -35,14 +36,21 @@ function harness(backstopMs = 10_000) {
     {
       exit,
       backstopMs,
-      setTimer: (fn) => {
+      setTimer: (fn, ms) => {
         fireBackstop = fn;
+        armedMs = ms;
         return 'timer-1';
       },
       clearTimer,
     },
   );
-  return { controller, exit, clearTimer, fireBackstop: () => fireBackstop?.() };
+  return {
+    controller,
+    exit,
+    clearTimer,
+    fireBackstop: () => fireBackstop?.(),
+    armedMs: () => armedMs,
+  };
 }
 
 describe('graceful stop waits for the loop to finish (#279)', () => {
@@ -128,6 +136,16 @@ describe('the backstop covers the real wait budget (#317)', () => {
     // prevent, so the backstop must exceed the longest blocking call.
     expect(DEFAULT_BACKSTOP_MS).toBeGreaterThan(30_000);
     expect(DEFAULT_BACKSTOP_MS).toBe(60_000);
+  });
+
+  it('a healthy 30 s wait is still running when the timer is armed at the DEFAULT', () => {
+    // The concrete regression: at the old default the backstop fired at 10 s,
+    // mid-POST. With the default armed, the wait a 30 s upload represents must
+    // still be inside the window.
+    const h = harness(DEFAULT_BACKSTOP_MS);
+    h.controller.signal('SIGTERM');
+    expect(h.armedMs()!).toBeGreaterThan(30_000);
+    expect(h.exit).not.toHaveBeenCalled();
   });
 
   it('is shorter than the unit it runs under, and the unit FILE says so too', () => {
