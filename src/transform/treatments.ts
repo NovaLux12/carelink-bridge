@@ -1358,6 +1358,55 @@ export function mapMarkers(
   for (const meal of meals) {
     const mealMarker = meal.marker;
     const bolus = pairing.get(mealMarker);
+
+    /**
+     * THE IDENTITY ANCHOR (#330, and the reason it is not just `mealMarker`).
+     *
+     * A meal row was keyed on the MEAL marker. That fixed #301 — where the meal
+     * is published first and its bolus turns up later — because the meal marker
+     * is present in both polls. It did NOT fix the mirror case: a bolus can be
+     * published as a standalone `Correction Bolus` BEFORE its meal is datable,
+     * keyed on the INSULIN marker, and then be absorbed into a `Meal Bolus` row
+     * keyed on the MEAL marker. Two keys, so Nightscout keeps both rows and the
+     * DOSE is counted twice — once alone, once inside the meal.
+     *
+     * Both cases are satisfied by anchoring on the INSULIN marker whenever the
+     * payload contains one for this meal, because:
+     *   - it is present in every poll that publishes either row, and
+     *   - the delivered amount does not reach the hash (#202), so a bolus the
+     *     pump has not finished reporting (0 U now, 3 U next poll) keeps its id.
+     *
+     * `boluses` rather than `pairing`, deliberately: a 0 U bolus is NOT paired
+     * (there is nothing to deliver), but it IS the marker the later poll will
+     * pair, so it has to anchor identity from the first poll onwards. Reading the
+     * pairing map here would reproduce exactly the bug being fixed.
+     *
+     * Falls back to the meal marker when the payload has no insulin marker near
+     * this meal — a carb-only entry with no bolus at all. There is nothing to
+     * duplicate in that case and the meal marker is stable on its own.
+     */
+    let identityMarker: CareLinkMarker = mealMarker;
+    if (bolus) {
+      identityMarker = bolus;
+    } else if (meal.at !== null) {
+      // A bolus already spoken for belongs to ANOTHER meal. Anchoring this meal
+      // to it too would give two distinct meals one identifier — measured as a
+      // regression: two 45 g and 12 g meals at the same slot collapsed to a
+      // single row. Only an unclaimed insulin marker can anchor this one.
+      const claimed = new Set(pairing.values());
+      let best: { marker: CareLinkMarker; at: number | null } | undefined;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (const b of boluses) {
+        if (b.at === null || claimed.has(b.marker)) continue;
+        const distance = Math.abs(b.at - meal.at);
+        if (distance > PAIRING_TOLERANCE_MS) continue;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = b;
+        }
+      }
+      if (best) identityMarker = best.marker;
+    }
     // `amount` is carbs on a MEAL and units on an INSULIN; the vendor's own
     // mapping reads them from the same field name (`docs` §P1.1).
     const carbs = num(mealMarker.amount) ?? num(mealMarker.value);
@@ -1378,7 +1427,7 @@ export function mapMarkers(
       // whether it is published as `Meal Bolus` here or as `Carb Correction`
       // below, which is what lets a later poll's paired payload replace the
       // earlier bare row instead of adding a second one (#301).
-      const t = emit(mealMarker, 'Meal Bolus',
+      const t = emit(identityMarker, 'Meal Bolus',
         carbs === undefined || carbs === 0 ? undefined : round(carbs),
         insulin === undefined ? undefined : round(insulin));
       if (t) {
@@ -1388,7 +1437,7 @@ export function mapMarkers(
       }
     } else if (carbs !== undefined && carbs > 0) {
       // A meal with no bolus still happened; record the carbs.
-      emit(mealMarker, 'Carb Correction', round(carbs));
+      emit(identityMarker, 'Carb Correction', round(carbs));
     } else {
       // 0 g of carbs corrects nothing and asserts nothing: an empty event.
       countUnmapped('MEAL(zero amount)');

@@ -111,6 +111,34 @@ async function main() {
     process.exit(1);
   }
 
+  // ⚠ POSITIVE ASSERTION, because the four checks above are all ABSENT-string
+  // tests (#318). A bundle whose daemon branch became a no-op — main() returning
+  // early, a swallowed exception, an `if` that stopped guarding the config read —
+  // prints NOTHING, contains none of those needles, and passed this smoke as
+  // "the bundle loads (module graph resolved)". Measured: an empty output is a
+  // green run under the old check, which makes the probe unable to fail for the
+  // one reason it exists.
+  //
+  // So the probe must also prove the program actually RAN and reached its config
+  // validation. `Missing CARELINK_USERNAME` is the bridge's own message: it
+  // cannot appear unless the module graph loaded AND main() got as far as
+  // reading configuration. Exit status is asserted too — a zero-exit daemon with
+  // no configuration would be a silent-failure regression of its own.
+  const reachedConfig = /Missing .*CARELINK_USERNAME|CARELINK_USERNAME.*(missing|required)/i.test(output);
+  if (!reachedConfig || probe.status === 0) {
+    console.error('\nthe bundle produced no expected startup error:');
+    console.error(`  exit status: ${probe.status} (0 means it exited cleanly with NO configuration)`);
+    console.error(`  expected:    a "Missing CARELINK_USERNAME" error and a non-zero exit`);
+    console.error(`  output was ${output.trim() === '' ? 'EMPTY' : 'not empty'}:`);
+    console.error('\n--- output ---\n' + output.split('\n').slice(0, 25).join('\n'));
+    console.error(
+      '\nA bundle that starts and then does nothing is a no-op daemon. Every other\n' +
+        'check in this probe looks for a string that would be ABSENT in that case,\n' +
+        'so this assertion is the one that notices.',
+    );
+    process.exit(1);
+  }
+
   console.log('smoke    the bundle loads (module graph resolved)');
 
   // The bundle must expose doctor and login, not just the daemon. Shipping

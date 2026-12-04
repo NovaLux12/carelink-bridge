@@ -185,6 +185,36 @@ describe('#301 a meal keeps ONE identifier across the pairing outcome', () => {
     expect(paired.treatments[0].insulin).toBe(3);
   });
 
+  it('#330 a BOLUS that arrives before its meal keeps one identifier — the dose is not duplicated', () => {
+    // The mirror of #301, and the more expensive half: #301 double-counted CARBS,
+    // this double-counts INSULIN. A bolus published as a standalone `Correction
+    // Bolus` before its meal is datable kept that identifier when the meal
+    // arrived, so Nightscout stored the same dose twice — once alone, once inside
+    // the `Meal Bolus` that later paired them.
+    //
+    // Under the v0.5.8 scheme this is the SAME defect as #301 with the arrival
+    // order reversed, so one fix closes both: the identifier is taken from the
+    // marker, and the marker's identity does not change because a *different*
+    // marker turned up in a later poll.
+    const BOLUS = { dateTime: '2026-12-02T09:00:01.000Z', type: 'INSULIN', deliveredFastAmount: 3 };
+
+    // Poll 1: the dose is known, the meal is not yet datable → standalone bolus.
+    const alone = map([BOLUS]);
+    // Poll 2: the meal arrives and pairs them → one Meal Bolus carrying both.
+    const together = map([{ ...MEAL, dateTime: '2026-12-02T09:00:00.000Z' }, BOLUS]);
+
+    expect(alone.treatments).toHaveLength(1);
+    expect(together.treatments).toHaveLength(1);
+    expect(together.treatments[0].eventType).toBe('Meal Bolus');
+    expect(together.treatments[0].insulin).toBe(3);
+    expect(together.treatments[0].carbs).toBe(45);
+
+    // The assertion that actually saves the units: the identifier of the meal
+    // row must be the one the bolus already published under, so Nightscout
+    // UPDATES that row instead of inserting a second dose beside it.
+    expect(together.treatments[0]._id).toBe(alone.treatments[0]._id);
+  });
+
   it('a meal that arrives without an amount then with one shares its identifier', () => {
     // FAILS on v0.5.8: `carbs` was the third hash input, so an eventType-only
     // fix would have left this re-iding.

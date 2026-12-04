@@ -61,6 +61,7 @@ example.
 | [0011](./0011-home-assistant-add-on-is-packaging-only.md) | Home Assistant app is packaging only, and untested | Accepted |
 | [0012](./0012-forward-window-not-high-water-mark.md) | Forward by a bounded window, not a high-water mark | **Proposed** |
 | [0013](./0013-stay-on-v6-envelope.md) | Stay on the v6 data envelope; do not adopt v12/v13 | Accepted |
+| [0014](./0014-treatment-identifiers-forward-only.md) | Treatment identifiers are forward-only; existing rows are not migrated | Accepted |
 
 ## How to add a new ADR
 
