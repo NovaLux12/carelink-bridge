@@ -55,9 +55,23 @@ repo and in the published image. `8080` is not a default anywhere.
   "lastSuccessAgeSeconds": 20,
   "staleForSeconds": null,
   "staleThresholdSeconds": 900,
-  "dataAgeSeconds": 30            // or null — see below
+  "dataAgeSeconds": 30,           // or null — see below
+  "futureSkewSeconds": 0          // non-zero = the pump clock is ahead of ours
 }
 ```
+
+⚠ **`futureSkewSeconds > 0` forces `degraded`, and that is correct.** A reading
+dated in the future has a *negative* age, which used to clamp to zero — so
+`/healthz` reported a perfectly fresh feed for data whose age genuinely could not
+be measured, while `carelink_data_age_seconds` climbed and the stale watchdog
+disagreed with it (#308). `degraded` is the honest verdict here because the bridge
+has no age to compare. It is **not** `stale`: a feed two hours ahead has not
+stopped publishing, and treating it as stale would fire on every live feed behind
+a fast pump clock.
+
+The signature to look for: `"dataAgeSeconds": 0` **together with**
+`"futureSkewSeconds": 7200`. A clean age with real skew means "dated ahead of
+me", not "arrived this instant".
 
 `status` is decided by the **older of two ages**: how long since the last
 successful fetch, and how long since the newest reading was **accepted by

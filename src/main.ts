@@ -193,6 +193,11 @@ if (config.metricsPort > 0) {
         // `/healthz` both measured "did polling succeed", so on 2026-12-02 the
         // bridge reported healthy for 30 min while no new reading arrived.
         newestReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs,
+        // #308: a reading dated in the FUTURE yields a negative age that clamps
+        // to zero, so `/healthz` used to report a perfectly fresh feed for one
+        // the gauge and watchdog both knew was unmeasurable. Reporting the skew
+        // lets the verdict go `degraded` instead of a false `ok`.
+        futureSkewMs: metrics.readingFutureSkewMs(),
       };
     },
   });

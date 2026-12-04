@@ -261,6 +261,64 @@ describe('evaluateHealth (pure verdict logic)', () => {
     expect(httpStatusForVerdict('degraded')).toBe(503);
   });
 
+  // #308, the half the data-age fix left behind: a reading dated in the FUTURE
+  // produced a NEGATIVE age, which `Math.max(0, ...)` clamped to zero, so
+  // `/healthz` reported a perfectly fresh feed while the data-age gauge climbed
+  // and the stale watchdog used its own skew path. Two consumers of one fact
+  // disagreed; this pins them together.
+  it('a future-dated reading is degraded, not ok (#308)', () => {
+    const report = evaluateHealth(
+      {
+        lastSuccessTimestamp: NOW,
+        newestReadingTimestamp: NOW + 2 * 60 * 60 * 1000, // 2 h ahead
+        consecutiveFailures: 0,
+        circuitOpen: false,
+        staleThresholdMs: THRESHOLD_MS,
+        futureSkewMs: 2 * 60 * 60 * 1000,
+      },
+      NOW,
+    );
+    // Not `ok`: the age of the data cannot be measured.
+    expect(report.status).toBe('degraded');
+    // Not `stale` either — a feed 2 h ahead has not stopped publishing, and
+    // calling it stale would fire on every live feed behind a fast pump clock.
+    expect(report.status).not.toBe('stale');
+    expect(report.futureSkewSeconds).toBe(7200);
+    // The signature an operator should learn: a clean dataAge with real skew.
+    expect(report.dataAgeSeconds).toBe(0);
+  });
+
+  it('a sane clock still reports ok, so the skew branch cannot over-fire (#308)', () => {
+    const report = evaluateHealth(
+      {
+        lastSuccessTimestamp: NOW,
+        newestReadingTimestamp: NOW - 60_000,
+        consecutiveFailures: 0,
+        circuitOpen: false,
+        staleThresholdMs: THRESHOLD_MS,
+        futureSkewMs: 0,
+      },
+      NOW,
+    );
+    expect(report.status).toBe('ok');
+    expect(report.futureSkewSeconds).toBe(0);
+  });
+
+  it('a stale feed with no skew is still stale (#308)', () => {
+    const report = evaluateHealth(
+      {
+        lastSuccessTimestamp: NOW,
+        newestReadingTimestamp: NOW - 40 * 60 * 1000,
+        consecutiveFailures: 0,
+        circuitOpen: false,
+        staleThresholdMs: THRESHOLD_MS,
+        futureSkewMs: 0,
+      },
+      NOW,
+    );
+    expect(report.status).toBe('stale');
+  });
+
   it('ranks circuit-open above stale', () => {
     const report = evaluateHealth(
       {
