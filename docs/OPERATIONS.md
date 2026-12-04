@@ -186,6 +186,21 @@ running. If you delete the file, do it with the service stopped.
 
 - **"Refresh token rejected"** — Medtronic revoked it, or it expired. The bridge
   deletes `logindata.json`. Run `npm run login`. Do not go looking for the file.
+
+  ⚠ **Two different messages, two different situations — read which one you got.**
+  - *Refresh token rejected* → the credential is **gone** (deleted on purpose).
+    Only a re-login fixes it.
+  - *Refusing to replay a refresh token that may already have been consumed* →
+    the credential **still exists** and must NOT be deleted. This means a token
+    was sent, we did not receive a usable replacement, and the process restarted
+    (#327). Re-sending it would make Auth0 revoke the whole family. Run
+    `npm run login`; do not delete or edit `logindata.json`, and do not delete
+    `logindata.json.pending` to "get past" it — that record is the only thing
+    preventing the replay.
+  - *Token refresh returned no access_token* → the endpoint answered `200` with a
+    body carrying no token (captive portal, proxy error page, vendor change). The
+    credential file was **kept, not overwritten**. Fix what is intercepting the
+    response; the bridge retries by itself.
 - **A refresh that hangs** — **fixed in the token POST (#241)**: it now has a
   **15 s timeout** (`src/carelink/token.ts`). It is no longer possible for a hung
   token endpoint to stop the loop forever, so do **not** start by hunting a

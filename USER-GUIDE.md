@@ -409,6 +409,12 @@ The bridge wakes up, checks if it's time to fetch, and:
    the bridge guarantees that). If CareLink ever rejects it, the
    bridge deletes `logindata.json` itself and tells you to run
    `npm run login` again.
+
+   One exception, and it matters if you see it: if the bridge says it is
+   **refusing to replay a refresh token**, it has deliberately **kept** the
+   file, because re-sending a token that may already have been used would make
+   Medtronic revoke the whole credential family. Run `npm run login`. Do not
+   delete anything to get past it.
 3. **Calls CareLink's data API** for your latest pump and
    sensor readings.
 4. **Transforms the data** into Nightscout's format.

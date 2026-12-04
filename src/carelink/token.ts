@@ -552,7 +552,45 @@ export async function refreshToken(loginData: LoginData): Promise<LoginData> {
     throw e;
   }
 
-  loginData.access_token = data.access_token;
+  /**
+   * ⚠ A 200 WITHOUT `access_token` IS NOT A SUCCESSFUL REFRESH.
+   *
+   * The assignment below used to be unconditional. A token endpoint that answers
+   * 200 with a JSON body carrying no `access_token` (a captive portal page, a
+   * proxy's own error document, a vendor change, a truncated response) therefore
+   * wrote `access_token: undefined` over a working file — and the loader then
+   * refuses that file, so the ONLY copy of a working credential is destroyed by
+   * a response that told us nothing.
+   *
+   * Measured consequence if it is allowed through: `updateNextScheduledRefresh`
+   * is handed `undefined`, and `writeLoginDataAtomic` persists an invalid
+   * document. The operator's next start cannot log in and has no file to keep.
+   *
+   * Rejecting here is safe for the retry loop: the thrown error has no
+   * `response`, so `decideRetry` classifies it as an unknown error rather than a
+   * permanent credential failure, and `isPermanentRefreshFailure` is false — so
+   * the file is RETAINED and the poll retries. The `#327` intent record is left
+   * in place, because a body we could not read tells us nothing about whether
+   * the token was consumed.
+   */
+  const accessToken = (data as { access_token?: unknown }).access_token;
+  if (typeof accessToken !== 'string' || accessToken.trim() === '') {
+    logger.error(
+      'Token endpoint answered 200 with no usable access_token — keeping the existing credential. ' +
+        'A 200 carrying no token means the response was not a token: check for a captive portal, a ' +
+        'proxy error page, or a vendor change.',
+      {
+        component: 'token',
+        access_token_kind: accessToken === undefined ? 'absent' : typeof accessToken,
+        response_body_kind: data === null ? 'null' : typeof data,
+      },
+    );
+    throw new Error(
+      'Token refresh returned no access_token. The credential file was kept, not overwritten.',
+    );
+  }
+
+  loginData.access_token = accessToken;
   if (data.refresh_token) {
     loginData.refresh_token = data.refresh_token;
   }
