@@ -436,3 +436,91 @@ describe('makeRecencyFilter() — constants', () => {
     expect(BACKFILL_WINDOW_MS).toBe(DEFAULT_FORWARD_WINDOW_MS);
   });
 });
+
+/**
+ * #328: the future set is pruned into the ordinary set, not merely deleted.
+ *
+ * The pruning loop deleted an entry from `forwardedFuture` once wall time
+ * passed it, and its comment claimed "the ordinary set covers them from here
+ * on". It did not — `forwarded.add(t)` happens only in `commit()`, so an item
+ * committed while still in the future was recorded ONLY in `forwardedFuture`.
+ * The moment the clock crossed its timestamp, the sole record of it vanished
+ * and the already-uploaded reading was offered — and uploaded — a second time.
+ *
+ * The reproducer from the issue, on the real filter with an injected clock:
+ *
+ *   poll1  now=T0          offered=1   (first offer)
+ *   poll1b now=T0          offered=0   (forwardedFuture suppresses)
+ *   poll2  now=T0+3h==T    offered=0   (pre-fix: 1 — the defect)
+ *   poll3  now=T0+3h       offered=0
+ *
+ * The contract that must NOT be broken: an item is recorded only after the
+ * transport accepts it (#212/#257), and a future-dated item is not suppressed
+ * before its first successful upload.
+ */
+describe('makeRecencyFilter() — a future item that stops being future (#328)', () => {
+  const T0 = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const THREE_H = 3 * H;
+
+  it('offers a future-dated reading exactly once across the moment its time arrives', () => {
+    let now = T0;
+    const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
+    const t = T0 + THREE_H;
+
+    expect(send(filter, [sgv(t)])).toHaveLength(1);
+
+    // Same poll clock, second poll: `forwardedFuture` suppresses it.
+    expect(send(filter, [sgv(t)])).toHaveLength(0);
+
+    // Wall time reaches the timestamp: pre-fix the prune deleted the only
+    // record and this re-offered the reading.
+    now = t;
+    expect(send(filter, [sgv(t)])).toHaveLength(0);
+
+    now = t + 5 * MIN;
+    expect(send(filter, [sgv(t)])).toHaveLength(0);
+  });
+
+  it('does not suppress a future-dated item before its first successful upload', () => {
+    // The #212/#257 contract, on this path: select twice without committing
+    // (a failed POST) and the item must come back both times.
+    let now = T0;
+    const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
+    const t = T0 + THREE_H;
+
+    expect(filter([sgv(t)])).toHaveLength(1);
+    expect(filter([sgv(t)])).toHaveLength(1);
+    // ...and after a successful commit it is suppressed.
+    filter.commit([sgv(t)]);
+    expect(filter([sgv(t)])).toHaveLength(0);
+  });
+
+  it('still offers a genuinely new reading once the migrated item is in the ordinary set', () => {
+    // The migration must not make the filter blind to progress.
+    let now = T0;
+    const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
+    const t = T0 + THREE_H;
+    expect(send(filter, [sgv(t)])).toHaveLength(1);
+
+    now = t;
+    expect(send(filter, [sgv(t)])).toHaveLength(0);
+    now = t + 5 * MIN;
+    expect(send(filter, [sgv(t + 5 * MIN)])).toHaveLength(1);
+  });
+
+  it('the migrated entry ages out on the ordinary window, so the set stays bounded', () => {
+    // Migrating rather than deleting must not extend an item's suppression past
+    // `now + forwardWindow`. Once it is older than the window it is debris and
+    // is not offered again — the ordinary pruning owns it from then on.
+    let now = T0;
+    const filter = makeRecencyFilter<FakeEntry>(item => item.someDateKey, { now: () => now });
+    const t = T0 + THREE_H;
+    expect(send(filter, [sgv(t)])).toHaveLength(1);
+
+    now = t;
+    expect(send(filter, [sgv(t)])).toHaveLength(0);
+
+    now = t + DEFAULT_FORWARD_WINDOW_MS + MIN;
+    expect(send(filter, [sgv(t)])).toHaveLength(0);
+  });
+});

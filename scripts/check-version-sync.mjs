@@ -179,6 +179,35 @@ if (process.argv.includes('--release')) {
   checkReleaseCarriers(expected);
 }
 
+// .release-please-manifest.json — the record of the last RELEASED version.
+//
+// release-please computes the NEXT version from this file, so it drifting below
+// `package.json` makes the next release propose a version that already has a tag.
+// It drifted in practice (v0.5.8 tagged and published while this read 0.5.7 —
+// issue #329) and nothing here looked at it, because this guard checked every
+// carrier except the one that drives the release tool. `release-prepare.mjs` now
+// writes it; this is the backstop for a hand-edit or a future path.
+{
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(path.join(ROOT, '.release-please-manifest.json'), 'utf8'));
+  } catch (e) {
+    problems.push(`.release-please-manifest.json is not readable JSON: ${e.message}`);
+  }
+  if (manifest !== undefined) {
+    const entry = manifest['.'] ?? manifest[''];
+    if (entry === undefined) {
+      problems.push(
+        '.release-please-manifest.json has no "." entry, so the package root is not tracked — ' +
+          'release-please would compute the next version from nothing',
+      );
+    } else {
+      console.log(`release-please      . = ${entry}`);
+      expectOne('.release-please-manifest.json vs package.json version', entry, pkg.version);
+    }
+  }
+}
+
 if (problems.length > 0) {
   console.error('\nversion-sync FAILED:');
   for (const p of problems) console.error(`  - ${p}`);

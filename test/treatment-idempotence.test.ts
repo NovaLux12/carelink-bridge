@@ -80,8 +80,9 @@ describe('treatment idempotence across polls', () => {
   });
 
   it('still separates two genuinely distinct boluses at the same slot', () => {
-    // Over-quantising must not collapse real siblings. Two identical boluses at
-    // one index are separated by the `occurrence` discriminator, not the time.
+    // Over-quantising must not collapse real siblings. Two boluses at one index
+    // are separated by the intrinsic discriminator now — their own amounts — and
+    // NOT by an emission counter (which used to renumber on a window drain).
     const anchor = MEAL_AT + 35 * 60_000;
     const out = transform(
       {

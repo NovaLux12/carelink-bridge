@@ -16,20 +16,28 @@ on:
     tags: ['v*.*.*']
 
 permissions:
-  contents: write
+  # READ at workflow scope; write is granted to the final job only.
+  #
+  # This used to be `contents: write` here, which handed tag-push rights to a job
+  # that runs `npm ci` before it checks anything. Two lockfile packages carry
+  # install scripts (esbuild, fsevents), and actions/checkout defaults to
+  # `persist-credentials: true`, so the token sat base64'd in `.git/config` for
+  # the whole job — a poisoned transitive dependency could read it and push a tag.
+  # ADR 0008's `enforce_admins` governs the human, not the token.
+  contents: read
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history: the ancestry check below needs to know whether this
           # commit is on main, which a shallow clone cannot answer.
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: 'npm'
@@ -141,11 +149,32 @@ jobs:
           node scripts/release-notes.mjs "$RUNNER_TEMP/notes-raw.md" > "$RUNNER_TEMP/notes.md"
           echo "notes: $(wc -l < "$RUNNER_TEMP/notes-raw.md") raw lines -> $(wc -l < "$RUNNER_TEMP/notes.md") rendered lines"
 
+      # The notes are an artefact of the verified job above, so the write job only
+      # creates the release. It runs no `npm ci`, checks nothing out of the PR, and
+      # holds no secret but GITHUB_TOKEN.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Write is scoped to this job alone — see the note on the workflow permissions.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}
+
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
+            --notes-file "${{ runner.temp }}/notes.md" \
             --verify-tag

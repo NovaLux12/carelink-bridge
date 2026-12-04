@@ -34,12 +34,20 @@ vi.mock('../src/carelink/token.js', () => ({
     token_url: 'https://example.invalid/oauth/token',
   })),
   writeLoginDataAtomic: vi.fn(),
+  // #327: the client now consults a durable pending-refresh sidecar. These
+  // suites are not about that guard, so it is a pass-through and the sidecar
+  // writes are no-ops.
+  reconcilePendingRefresh: vi.fn((_path: string, onDisk: unknown) => ({ kind: 'ok', loginData: onDisk, adopted: false })),
+  writePendingRefresh: vi.fn(),
+  clearPendingRefresh: vi.fn(),
   isTokenExpired: vi.fn(() => false),
   refreshToken: vi.fn(async (loginData: unknown) => loginData),
   decodeTokenPayload: vi.fn(() => ({ exp: Math.floor(Date.now() / 1000) + 3600 })),
 }));
 
 import { CareLinkClient } from '../src/carelink/client.js';
+import * as tokenModule from '../src/carelink/token.js';
+import * as metrics from '../src/metrics.js';
 
 function http404(): unknown {
   return {
@@ -123,5 +131,96 @@ describe('CareLinkClient circuit breaker', () => {
     await expect(client.fetch()).rejects.toMatchObject({ response: { status: 404 } });
     // 4 restored + 1 fresh failure = 5 → open.
     expect(client.isCircuitOpen()).toBe(true);
+  });
+});
+
+/**
+ * #319 at the client level, not just the predicate.
+ *
+ * The unit truth table says 429-without-Retry-After is transient. What matters
+ * operationally is the consequence in `authenticate()`: the credential file must
+ * survive, and the refresh-failure counter must move. The counter assertion is
+ * the second half of #319 — `incTokenRefresh('failure')` used to sit only after
+ * the permanent branch, so the one path that DELETES the credential and stops
+ * the feed incremented nothing at all.
+ */
+describe('CareLinkClient refresh failures (#319)', () => {
+  const OLD = {
+    access_token: 'old-access',
+    refresh_token: 'old-refresh',
+    client_id: 'client',
+    token_url: 'https://example.invalid/oauth/token',
+  };
+
+  function httpError(status: number, body: unknown = null): unknown {
+    return {
+      code: 'ERR_BAD_REQUEST',
+      message: `Request failed with status code ${status}`,
+      response: { status, data: body, headers: {} },
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    metrics.reset();
+    vi.mocked(tokenModule.loadLoginData).mockImplementation(() => ({ ...OLD }));
+    vi.mocked(tokenModule.isTokenExpired).mockImplementation(() => true);
+  });
+
+  it('does NOT delete logindata.json on 429 without Retry-After', async () => {
+    const fs = await import('node:fs');
+    const unlink = vi.spyOn(fs.default, 'unlinkSync').mockImplementation(() => undefined);
+    vi.mocked(tokenModule.refreshToken).mockRejectedValue(httpError(429, { error: 'rate_limited' }));
+
+    const client = new CareLinkClient({ username: 'u', password: 'p' });
+    const anyClient = client as unknown as { authenticate(force?: boolean): Promise<boolean> };
+
+    await expect(anyClient.authenticate(true)).rejects.toMatchObject({ response: { status: 429 } });
+    expect(unlink, 'a 429 is not evidence that the refresh token is dead').not.toHaveBeenCalled();
+    expect(metrics.getSnapshot().tokenRefreshFailure).toBe(1);
+    unlink.mockRestore();
+  });
+
+  it('does NOT delete logindata.json on 408 or 425', async () => {
+    const fs = await import('node:fs');
+    const unlink = vi.spyOn(fs.default, 'unlinkSync').mockImplementation(() => undefined);
+
+    for (const status of [408, 425]) {
+      vi.mocked(tokenModule.refreshToken).mockRejectedValue(httpError(status));
+      const client = new CareLinkClient({ username: 'u', password: 'p' });
+      const anyClient = client as unknown as { authenticate(force?: boolean): Promise<boolean> };
+      await expect(anyClient.authenticate(true)).rejects.toMatchObject({ response: { status } });
+    }
+
+    expect(unlink).not.toHaveBeenCalled();
+    unlink.mockRestore();
+  });
+
+  it('DOES delete logindata.json on a 401 revocation, and still counts the failure', async () => {
+    const fs = await import('node:fs');
+    const unlink = vi.spyOn(fs.default, 'unlinkSync').mockImplementation(() => undefined);
+    vi.mocked(tokenModule.refreshToken).mockRejectedValue(httpError(401, null));
+
+    const client = new CareLinkClient({ username: 'u', password: 'p' });
+    const anyClient = client as unknown as { authenticate(force?: boolean): Promise<boolean> };
+
+    await expect(anyClient.authenticate(true)).rejects.toThrow(/Refresh token rejected/);
+    expect(unlink).toHaveBeenCalledTimes(1);
+    // The counter the deletion path used to skip entirely.
+    expect(metrics.getSnapshot().tokenRefreshFailure).toBe(1);
+    unlink.mockRestore();
+  });
+
+  it('DOES delete logindata.json on 400 + invalid_grant', async () => {
+    const fs = await import('node:fs');
+    const unlink = vi.spyOn(fs.default, 'unlinkSync').mockImplementation(() => undefined);
+    vi.mocked(tokenModule.refreshToken).mockRejectedValue(httpError(400, { error: 'invalid_grant' }));
+
+    const client = new CareLinkClient({ username: 'u', password: 'p' });
+    const anyClient = client as unknown as { authenticate(force?: boolean): Promise<boolean> };
+
+    await expect(anyClient.authenticate(true)).rejects.toThrow(/Refresh token rejected/);
+    expect(unlink).toHaveBeenCalledTimes(1);
+    unlink.mockRestore();
   });
 });

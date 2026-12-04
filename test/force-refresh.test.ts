@@ -32,6 +32,12 @@ vi.mock('../src/carelink/token.js', () => ({
     token_url: 'https://example.invalid/oauth/token',
   })),
   writeLoginDataAtomic: vi.fn(),
+  // #327: the client now consults a durable pending-refresh sidecar. These
+  // suites are not about that guard, so it is a pass-through and the sidecar
+  // writes are no-ops.
+  reconcilePendingRefresh: vi.fn((_path: string, onDisk: unknown) => ({ kind: 'ok', loginData: onDisk, adopted: false })),
+  writePendingRefresh: vi.fn(),
+  clearPendingRefresh: vi.fn(),
   isTokenExpired: vi.fn(() => false),
   refreshToken: vi.fn(async (loginData: { access_token: string }) => ({
     ...loginData,

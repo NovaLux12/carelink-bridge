@@ -220,17 +220,22 @@ For every release:
    three lines.
 2. **Run `npm run release:prepare -- --version X.Y.Z`.** It rewrites every
    version carrier — `package.json`, both fields in `package-lock.json`,
-   `carelink_bridge/config.yaml`, the HA Dockerfile's `FROM` tag, and the
-   CHANGELOG's `[Unreleased]`/compare-link block — then verifies the result with
-   `check-version-sync.mjs --tag vX.Y.Z --release`. It refuses to run before the
-   CHANGELOG section exists, and it does **not** commit, tag or push.
+   `.release-please-manifest.json`, `carelink_bridge/config.yaml`, the HA
+   Dockerfile's `FROM` tag, and the CHANGELOG's `[Unreleased]`/compare-link
+   block — then verifies the result with `check-version-sync.mjs --tag vX.Y.Z
+   --release`. It refuses to run before the CHANGELOG section exists, and it
+   does **not** commit, tag or push.
 
-   Those five files are together because every historical release defect was one
+   Those six files are together because every historical release defect was one
    of them being forgotten: v0.1.1/v0.1.2 shipped with `package.json` at 0.1.0;
    v0.5.4 shipped with the HA pin still reading 0.5.3, so an app published under
-   it would have installed the previous version's code; and `[Unreleased]` still
+   it would have installed the previous version's code; `[Unreleased]` still
    compared `v0.5.3...HEAD` four releases later, so it listed already-released
-   changes. Doing them by hand is how that happened.
+   changes; and v0.5.8 was tagged and published while
+   `.release-please-manifest.json` still read `0.5.7`, so the next release would
+   have been computed from a stale base (#329). Doing them by hand is how that
+   happened. `npm run verify:sync` compares all six, so a missed one fails CI
+   rather than being discovered at the next release.
 3. **Run the vendor-surface regression suite: `npm run drift:check`.**
    It executes
    [`regression/hurl/run.sh`](https://github.com/NovaLux12/carelink-api-research/blob/main/regression/hurl/run.sh)
@@ -250,18 +255,28 @@ For every release:
    If it fails, re-run once; if it fails again, read
    [`docs/vendor-api/README.md`](./docs/vendor-api/README.md), decide with
    the evidence, and only then proceed.
-4. Merge those changes via PR like any other.
-5. Tag the merge commit: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-6. **Do not run `gh release create`.** The `Release` workflow
+4. **Run `npm run verify`.** This is the same gate CI enforces
+   (`scripts/ci-local.sh` — typecheck, the full suite, build, the dist-entrypoint
+   check, the bundle smoke, version sync, and the docs-claims check). Tagging
+   without it means the tag is the first thing to discover a red suite.
+5. Merge those changes via PR like any other. Every PR here is **squash-merged**,
+   so the branch HEAD is not the commit that lands on `main`.
+6. **Get onto the merge commit before you tag** —
+   `git checkout main && git pull` — then
+   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+   Tagging your local branch HEAD instead tags a commit that is not on `main`,
+   which `release.yml`'s ancestry check rejects. That check exists because a tag
+   on an unreviewed branch can otherwise move the published `:latest` image.
+7. **Do not run `gh release create`.** The `Release` workflow
    (`.github/workflows/release.yml`) runs on the tag push and creates the
    GitHub release itself, taking the notes from the CHANGELOG section — so the
    notes cannot disagree with the CHANGELOG. Running `gh release create` by
    hand first makes that step fail on a release that already exists, and the
    hand-typed notes are exactly what the workflow exists to prevent. Watch the
    run instead: `gh run watch`.
-7. Check ROADMAP.md — a phase marked "shipped" must have
+8. Check ROADMAP.md — a phase marked "shipped" must have
    a matching tag and release.
-8. If a new architectural decision was made in this
+9. If a new architectural decision was made in this
    release, the ADR should already exist in `docs/adr/`.
    Confirm the index table is up to date.
 

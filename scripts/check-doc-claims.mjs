@@ -101,6 +101,26 @@ const STALE_PHRASES = [
     re: /Guardian 4 or Simplera sensor is what this is (?:built|being built) for/i,
     why: 'the validated sensor is an Abbott Instinct; Guardian 4 and Simplera are untested',
   },
+  {
+    // Required-check contexts carry their matrix value in the name, so the
+    // context set changes whenever the Node matrix does. ADR 0008 still listed
+    // `ci (20)` two matrix bumps after Node 20 was dropped — the doc that exists
+    // to explain branch protection had the wrong checks in it.
+    re: /ci \((?!22\)|24\))\d+\)/,
+    why: 'the required status checks are `ci (22)`, `ci (24)` and `cross-links`',
+  },
+  {
+    // The same class, for the matrix itself: a doc that says CI RUNS Node 20.
+    //
+    // Scoped deliberately narrow. A bare `/Node 20/` also matches ADR 0007, whose
+    // entire purpose is to RECORD dropping Node 20 — "the floor moved from Node 20
+    // to Node 22.12" and "Node 20 was EOL on 2026-04-30" are the historical
+    // statements that document exists to make, and flagging them would push a
+    // future maintainer to falsify the record. So match only the present-tense
+    // present-tense claim that CI is still on it.
+    re: /CI (?:runs|uses|tests|is on) .{0,20}Node 20/i,
+    why: 'package.json declares engines.node >=22.12.0 and the CI matrix is 22 and 24',
+  },
 ];
 
 /** Standalone TODO markers left in user-facing docs. */
@@ -130,7 +150,32 @@ function main() {
         if (!re.test(line)) continue;
         // A line that explicitly frames itself as history is a record, not a
         // claim. ROADMAP keeps its v0.1.x wording on purpose.
-        if (/historical|at the time|was expected|as of v0\./i.test(line)) continue;
+        //
+        // `until <date>` and `had drifted` were added for CONTRIBUTING.md:134-136,
+        // which describes the exact drift a maintainer must not reintroduce
+        // ("until 2026-11-14 the required contexts were `ci (20)` and `ci (22)`").
+        // That sentence is the REASON the check exists; deleting it to satisfy the
+        // check would remove the explanation and keep the trap.
+        //
+        // Look back a short WINDOW, because prose wraps: the framing clause lands a
+        // line or two above while the stale NAME lands on this one, so a purely
+        // line-local test misses it. Checked rather than assumed — in
+        // CONTRIBUTING.md the "until 2026-11-14 …" is on :134 and a stale `ci (20)`
+        // is on :136, two lines later.
+        //
+        // A window rather than a whole paragraph: the adjacent-line test is cheap
+        // and bounded, and a whole-document test would let one "historically" in an
+        // intro suppress every finding in the file.
+        const context = lines.slice(Math.max(0, i - 2), i + 1).join(' ');
+        if (/historical|at the time|was expected|as of v0\.|until \d{4}-|had drifted/i.test(context)) continue;
+        // ADR 0007 IS the record of moving the floor off Node 20. Every sentence
+        // in it that mentions `ci (20)` is describing what CI did before the
+        // removal — including the correction at :89, which quotes the old context
+        // name as evidence. Flagging it would push a maintainer to falsify an ADR,
+        // which is the one class of doc that must never be rewritten to fit the
+        // present. Excluded by file, and only for this verdict — the other
+        // patterns still apply to it.
+        if (/Node 20\b|ci \(20\)/.test(line) && /adr\/0007/.test(rel)) continue;
         findings.push({ file: rel, line: i + 1, text: line.trim().slice(0, 100), why });
       }
 

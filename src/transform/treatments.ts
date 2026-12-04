@@ -283,63 +283,136 @@ export function identityOf(marker: CareLinkMarker, resolvedMs?: number): string 
 }
 
 /**
- * A stable `_id` so a re-post UPDATES rather than inserts.
+ * A stable `identifier` so a re-post UPDATES rather than inserts.
  *
- * Nightscout dedups entries on (sysTime, type) but treatments only on `_id`,
- * and it silently drops a duplicate `_id`. Without a deterministic id, every
- * poll would append a second copy of the same meal — CareLink re-sends the
- * same rolling 24 h of markers on every fetch.
+ * THE SCHEME, AND WHY IT IS THIS SHAPE (issues #237/#301/#304).
  *
- * The id is derived from the fields that define the event, not from its
- * arrival time, so the same meal always hashes the same.
+ *     identifier = 'carelink-marker-' + sha1(`${identity}|${type}|${content}|${ordinal}`)[:24]
  *
- * ⚠ THE AMOUNT IS DELIBERATELY NOT HASHED (issue #202).
+ * and nothing else. Every input is a property of THE MARKER ITSELF, so no
+ * property of the surrounding payload — how many siblings there are, where this
+ * one sits among them, whether its bolus was found, what the pump had delivered
+ * at the moment of the poll — can move it. That is what the old scheme got
+ * wrong, and it got it wrong in five separate ways:
  *
- * It used to be, and that broke the one case the `programmed` fallback exists
- * to serve. A bolus observed mid-delivery reports `programmedFastAmount: 4.4`
- * with no `delivered*` fields; the next poll reports `deliveredFastAmount:
- * 1.85`. Hashing the amount gave those two polls two different `_id`s —
- * measured: `carelink-marker-421e877…` at 4.4 U and
- * `carelink-marker-024b14a…` at 1.85 U, same timestamp — so Nightscout kept
- * BOTH and IOB counted one physical bolus twice, at two different totals.
+ *  - `occurrence` was the emission POSITION within the payload, so a sibling
+ *    draining out of CareLink's rolling 24 h window renumbered every later one
+ *    and Nightscout stored a second row for an already-recorded dose (#237).
+ *  - The counter key omitted the marker type, so an unrelated type sharing a
+ *    minute stole this event's occurrence (#304).
+ *  - `eventType` was hashed, but a MEAL is published as `Carb Correction`
+ *    before its bolus is datable and `Meal Bolus` afterwards — one meal, two
+ *    ids, carbs counted twice by COB (#301).
+ *  - `carbs` was hashed, so the same meal re-ided when its amount appeared or
+ *    was corrected (#301 again — an eventType-only change leaves this open).
+ *  - A sibling's CONTENT was a function of its position, so reordering two
+ *    same-minute markers swapped their payloads under stable ids (#304).
  *
- * The comment in `bolusDelivered()` asserted this invariant ("the next poll
- * carries the delivered total and overwrites it, because the treatment `_id`
- * is derived from time and not from the amount") while the code did the
- * opposite. Removing the amount from the hash makes the comment true.
+ * The inputs:
  *
- * Collision safety is unaffected: two boluses at the same marker slot hash the
- * same WITHOUT `occurrence`, and `occurrence` is still hashed — so the second
- * gets a different id. That count is stable across polls because the marker set
- * at a given slot does not change between re-sends.
+ *  `identity` — the marker's wall-clock MINUTE, from `identityOf()`. Not the
+ *    derived millisecond: the pump restates the second with ±1 s jitter (#223).
+ *
+ *  `type` — the MARKER's own wire token (`MEAL`, `INSULIN`, `BG_READING`,
+ *    `CALIBRATION`, …), not the emitted `eventType`. A marker has exactly one
+ *    treatment, so this separates a meal from a bolus at the same instant
+ *    without letting the pairing OUTCOME into the hash. It also puts the event
+ *    type in the sibling key, which is #304's other half.
+ *
+ *  `content` — the marker's INTRINSIC distinguishing fields, and only those
+ *    that are stable across re-sends. For an INSULIN marker that means the
+ *    PROGRAMMED split (`programmedFastAmount`, `programmedExtendedAmount`,
+ *    `programmedDuration`, `bolusType`) or, on the legacy shape, `amount`.
+ *    `delivered*` is excluded on purpose (#202): a bolus observed mid-delivery
+ *    reports `programmedFastAmount: 4.4` and then `deliveredFastAmount: 1.85`,
+ *    and hashing the delivered figure would mint a second row for one dose.
+ *    `programmed*` is present and unchanged in BOTH of those reports, so it
+ *    separates two different boluses without re-iding one bolus as it lands.
+ *    For a MEAL it is EMPTY: carbs are deliberately not an input, because a
+ *    meal whose amount appears late or is corrected must keep its row (#301).
+ *
+ *  `ordinal` — which of several markers that are *identical in every intrinsic
+ *    field above* this is, numbered in a canonical content order (see the
+ *    pre-pass in `mapMarkers`). It is 0 for a lone marker, and 0 stays 0 when a
+ *    later-ranked sibling drains, so the common case never moves. It is the
+ *    only positional residue left, and it is only reachable when two markers
+ *    are literally indistinguishable — where no content-derived id can exist.
+ *
+ * ⚠ `CareLinkMarker.id` — the pump's own de-duplicating marker id, typed at
+ * `src/types/carelink.ts` — is NOT used. It is read by no code, present in NO
+ * captured payload the bridge has been tested against, and a live probe could
+ * not reach the wire to confirm it (the token form was rejected). Keying the
+ * whole record on an unverified field would make every identifier a hash of
+ * `undefined`: the failure mode would be worse than the bug. It stays a
+ * candidate for a future scheme once someone measures it across two polls.
  */
 export function treatmentId(
-  /** The marker's identity — a string from `identityOf()`, NOT a raw ms.
-   *
-   * It was `createdMs: number` until #223. Hashing the derived millisecond made
-   * the id depend on a value the pump re-states with ±1 s jitter on the v13
-   * route, so each wobble minted a new id and Nightscout appended a row. A
-   * string keeps this a pure identity: callers can no longer pass a number by
-   * accident and quietly reintroduce that. */
+  /** The marker's identity — a string from `identityOf()`, NOT a raw ms (see
+   * above, and #223 for why a number is no longer accepted here). */
   identity: string,
-  eventType: string,
-  carbs: number | undefined,
-  /** Kept in the signature: callers and tests pass it, and it documents that a
-   * dose is part of the event's identity even though it is not part of the id. */
-  _insulin: number | undefined,
-  /**
-   * Position among same-keyed siblings, 0 for the first. Two IDENTICAL boluses
-   * at the same marker index share every field the hash reads — timestamp,
-   * eventType, and both amounts — so without this they hash to one id and
-   * Nightscout's `_id` dedup silently discards the second. That is the same
-   * lost-insulin defect as the Map overwrite, arriving by a different route.
-   */
-  occurrence = 0
+  /** The marker's own wire `type`, e.g. `MEAL`. NOT the emitted eventType. */
+  markerType: string,
+  /** Intrinsic, re-send-stable content of the marker; `''` when it has none. */
+  content = '',
+  /** Canonical rank among markers identical on all of the above. 0 when lone. */
+  ordinal = 0,
 ): string {
   const digest = createHash('sha1')
-    .update(`${identity}|${eventType}|${carbs ?? ''}|${occurrence}`)
+    .update(`${identity}|${markerType}|${content}|${ordinal}`)
     .digest('hex');
   return `carelink-marker-${digest.slice(0, 24)}`;
+}
+
+/**
+ * The intrinsic, re-send-stable content of a marker, as a string for hashing.
+ *
+ * WHY THIS IS NOT "ALL THE FIELDS WE HAVE". The hash must survive every
+ * restatement the pump makes: the derived second, the slot index, the delivered
+ * figure as a bolus lands. What remains is the bolus as it was PROGRAMMED, and
+ * on the legacy route the stated `amount`. See `treatmentId` for the argument.
+ *
+ * `bolusType` participates because it is a stable statement about the shape of
+ * the bolus (`FAST`/`COMBO`/`EXTENDED`) and distinguishes two same-second
+ * boluses that happen to carry equal amounts but are not the same event shape.
+ *
+ * A READING (`BG_READING`/`CALIBRATION`) contributes its glucose VALUE and
+ * nothing else. That is not the same as hashing a meal's carbs, which is
+ * forbidden (#301) because a meal exists before its amount is known and the
+ * amount can be corrected — for a reading the value IS the event, and a marker
+ * with no value never emits at all (`glucoseValue` refuses it). Without it, two
+ * different readings in one wall-clock minute would collide on one identifier
+ * and the second would overwrite the first, losing a measurement.
+ *
+ * A MEAL contributes nothing: carbs are excluded, deliberately (#301).
+ */
+function markerContent(m: CareLinkMarker): string {
+  const type = String(m.type);
+  if (INSULIN_TYPES.has(type)) {
+    const programmedFast = num(m.programmedFastAmount);
+    const programmedExtended = num(m.programmedExtendedAmount);
+    const hasProgrammed = programmedFast !== undefined || programmedExtended !== undefined;
+    // On the legacy shape there is no programmed report at all, and `amount` IS
+    // the dose the pump states. It is stable there: nothing restates it as a
+    // mid-delivery figure, because that route has no delivered fields.
+    const legacy = hasProgrammed ? undefined : num(m.amount) ?? num(m.value);
+    return [
+      m.bolusType ?? '',
+      programmedFast ?? '',
+      programmedExtended ?? '',
+      num(m.programmedDuration) ?? '',
+      legacy ?? '',
+    ].join(',');
+  }
+  if (BG_TYPES.has(type) || CALIBRATION_TYPES.has(type)) {
+    return String(num(m.value) ?? num(m.amount) ?? '');
+  }
+  // The two state markers that ARE published as `Note`. Both carry one intrinsic
+  // field that distinguishes two of them in the same minute: the clock value for
+  // a TIME_CHANGE, the suspend state for an LGS. Without it, two notes in one
+  // minute would share an identifier and one would overwrite the other.
+  if (type === 'TIME_CHANGE') return String(m.previousDateTime ?? '');
+  if (type === 'LOW_GLUCOSE_SUSPENDED') return String(m.deliverySuspended === true);
+  return '';
 }
 
 /**
@@ -402,6 +475,8 @@ function round(v: number): number {
  * only because a payload that reports nothing delivered yet is mid-bolus.
  */
 function bolusDelivered(m: CareLinkMarker): number | undefined {
+  const fastPresent = m.deliveredFastAmount !== undefined;
+  const extendedPresent = m.deliveredExtendedAmount !== undefined;
   const fast = num(m.deliveredFastAmount);
   const extended = num(m.deliveredExtendedAmount);
 
@@ -409,9 +484,33 @@ function bolusDelivered(m: CareLinkMarker): number | undefined {
   // a pure square-wave bolus has deliveredFastAmount 0 and a real extended
   // amount, and a cancelled bolus has both zero — so treat presence, not
   // truthiness.
-  if (m.deliveredFastAmount !== undefined || m.deliveredExtendedAmount !== undefined) {
+  if (fastPresent || extendedPresent) {
     const total = (fast ?? 0) + (extended ?? 0);
-    return total > 0 ? total : undefined;
+    if (total > 0) return total;
+    // ⚠ THE ASYMMETRIC MID-DELIVERY CASE (#312).
+    //
+    // `deliveredFastAmount: 0` with NO `deliveredExtendedAmount` yet is a
+    // square-wave bolus that has started but whose extended half has not been
+    // reported. Returning `undefined` here dropped the bolus entirely on the
+    // poll where IOB matters most, while the fast-only equivalent published its
+    // programmed amount. The distinguishing fact is the ABSENT field: if the
+    // pump has not yet said how much extended was delivered, but DID program a
+    // positive extended amount or a duration, the programmed figure is the only
+    // honest number and the next poll will overwrite this row (the id does not
+    // hash the delivered figure — #202).
+    //
+    // This must NOT fire when the pump has explicitly said both are zero: that
+    // is a cancelled bolus, and publishing the programmed dose would invent
+    // insulin that never went in (see the all-zero test beside #219).
+    if (fast === 0 && !extendedPresent) {
+      const programmedExtended = num(m.programmedExtendedAmount);
+      const duration = num(m.programmedDuration);
+      if ((programmedExtended ?? 0) > 0 || (duration ?? 0) > 0) {
+        const total = (num(m.programmedFastAmount) ?? 0) + (programmedExtended ?? 0);
+        return total > 0 ? total : undefined;
+      }
+    }
+    return undefined;
   }
 
   // Mid-bolus on the BLE route: the delivered fields are absent because nothing
@@ -461,12 +560,53 @@ function bolusSplit(m: CareLinkMarker): {
   /** Minutes. Zero and absent are treated the same: not an extended bolus. */
   durationMinutes?: number;
 } {
-  const fast = m.deliveredFastAmount !== undefined
-    ? num(m.deliveredFastAmount)
-    : num(m.programmedFastAmount);
-  const extended = m.deliveredExtendedAmount !== undefined
-    ? num(m.deliveredExtendedAmount)
-    : num(m.programmedExtendedAmount);
+  /**
+   * ⚠ THE PROGRAMMED FALLBACK IS PER-HALF, AND ONLY WHILE NOTHING HAS LANDED
+   * (#312, symmetric half).
+   *
+   * `{deliveredFastAmount: 2, programmedExtendedAmount: 3}` used to publish
+   * `enteredinsulin: 5`: the fast half from the delivered figure and the
+   * extended half from the PROGRAMMED figure, added together as if both were
+   * delivered. That is the same invention as publishing a programmed dose, one
+   * field at a time. Once fast delivery has started, an absent
+   * `deliveredExtendedAmount` means the extended half is UNREPORTED — not that
+   * it will be the programmed amount — so it must contribute nothing rather
+   * than a fabricated tail. The extension remains visible in `duration` and in
+   * the `notes` shortfall, so nothing a reader needs is lost.
+   *
+   * Falling back to `programmed*` is still right when neither delivered field is
+   * present at all: that is a bolus observed before any delivery, where the
+   * programmed split is the only statement the pump has made.
+   */
+  const anyDelivered =
+    m.deliveredFastAmount !== undefined || m.deliveredExtendedAmount !== undefined;
+  const deliveredFast = num(m.deliveredFastAmount);
+  const deliveredExtended = num(m.deliveredExtendedAmount);
+  /**
+   * Nothing has landed yet: either no delivered field at all, or the pump says
+   * the fast half is 0 and has not yet reported the extended half. In both
+   * cases the programmed split is the only statement made, and `bolusDelivered`
+   * already publishes the programmed total for them — so the shape must agree
+   * with the dose, or a COMBO would carry `insulin: 3` and no `enteredinsulin`.
+   */
+  const nothingLandedYet =
+    !anyDelivered ||
+    (m.deliveredFastAmount === 0 && m.deliveredExtendedAmount === undefined);
+  const fast = nothingLandedYet
+    ? num(m.programmedFastAmount)
+    : (deliveredFast ?? (anyDelivered ? 0 : undefined));
+  /**
+   * When the pump has NOT reported the extended half but DID program one, the
+   * extended figure is UNKNOWN — not zero. Reporting `0` would assert "nothing
+   * was extended", which is false, and it is also what made
+   * `{deliveredFastAmount: 2, programmedExtendedAmount: 3}` publish
+   * `enteredinsulin: 5` when the `0` was replaced by the programmed figure
+   * (#312). Leaving it undefined keeps the total honest at 2 U.
+   */
+  const programmedExtended = num(m.programmedExtendedAmount);
+  const extended = nothingLandedYet
+    ? programmedExtended
+    : (deliveredExtended ?? ((programmedExtended ?? 0) > 0 ? undefined : 0));
   const duration = num(m.programmedDuration);
   return {
     fast,
@@ -699,19 +839,27 @@ export function mapMarkers(
   // before the fix (7 U in, 4 U out).
   // Keyed by slot index (legacy) OR resolved millisecond (v13, which has no
   // index) — see the bucket comment in the marker loop.
-  const insulinByIndex = new Map<number, CareLinkMarker[]>();
   /**
-   * Boluses bucketed by minute identity, for markers that carry NO slot index.
+   * Every INSULIN marker in this payload, with its resolved time, in one list.
    *
-   * The v13 route has no `index`, so the only available pairing key is the
-   * resolved time — and a millisecond key misses whenever the pump restates the
-   * meal's second differently from its bolus's (measured: meal :20, bolus :19).
-   * Keeping a second map keyed on the same minute tolerance as `identityOf()`
-   * pairs them; `insulinByIndex` still handles every index-carrying marker
-   * exactly as before.
+   * WHY ONE LIST AND NOT TWO BUCKETS (#302/#303/#305). The old code kept two
+   * Maps — one keyed on the exact slot index, one on the minute — and paired a
+   * meal by looking up a KEY, then took `takeBolus()`'s first positive bolus
+   * from that bucket. Three separate defects fell out of that:
+   *
+   *  - `nearestBolus()` picked the closest bolus, then re-derived its bucket key
+   *    and let `takeBolus()` hand back whichever bolus came FIRST in that
+   *    bucket. The dose was attributed to the wrong bolus (#302).
+   *  - Index-carrying boluses paired on exact index equality with no tolerance,
+   *    so one slot of index drift split a meal+bolus into two documents (#305).
+   *  - Pairing walked meals in raw wire order, so of two meals within 90 s of
+   *    one bolus, whichever came first in the array took it (#303).
+   *
+   * With one list, pairing is an explicit, global assignment over intrinsic
+   * times (see `pairMealsToBoluses`), which addresses all three at once.
    */
-  const insulinByMinute = new Map<string, CareLinkMarker[]>();
-  const meals: CareLinkMarker[] = [];
+  const boluses: { marker: CareLinkMarker; at: number | null; amount: number | undefined }[] = [];
+  const meals: { marker: CareLinkMarker; at: number | null }[] = [];
   const others: CareLinkMarker[] = [];
 
   const MAPPER_TYPES = new Set([
@@ -742,6 +890,108 @@ export function mapMarkers(
    */
   let sawSuspendMarker = false;
 
+  /**
+   * Sibling ordinals, and the collapse of a RESTATEMENT (issues #237/#304).
+   *
+   * Two jobs, in one pre-pass over the whole payload:
+   *
+   * **1. Collapse a restatement.** A marker whose only difference from another
+   * is a sub-minute time is not a second event — it is the pump re-stating one.
+   * #237 records this happening for a CALIBRATION: two markers at the same slot
+   * with `relativeOffset` 0 and −1 and the same value 150, published as two
+   * `BG Check` rows a second apart. The old `occurrence` counter *manufactured*
+   * that duplicate, because it numbered whatever it saw.
+   *
+   * So for the READING types — `BG_READING`/`BG`/`BG READING`/`CALIBRATION` —
+   * two markers that share a minute, a type and a glucose VALUE are one event,
+   * and only the first is emitted. That is the decision, stated: two identical
+   * fingersticks genuinely taken in the same wall-clock minute collapse into one
+   * row. Accepted deliberately — a reading is not additive, so the failure mode
+   * is one missing duplicate reading rather than a missing dose or meal, and the
+   * alternative (keeping both) reproduces the duplicate rows #237 is about.
+   * A different value in the same minute is a different reading and is kept.
+   *
+   * MEAL and INSULIN are NOT collapsed: a meal and a dose are ADDITIVE, and two
+   * 3 U boluses in one minute are 6 U delivered, not one bolus restated. They
+   * are separated by `ordinal` instead (job 2).
+   *
+   * **2. Number the remaining siblings by CONTENT.** Within a
+   * (minute, marker-type, intrinsic-content) group the members are sorted by
+   * their VALUE — a meal's carbs, a bolus's dose — and the index in that order
+   * becomes the ordinal. Sorting by value rather than by wire position means
+   * reordering two same-minute markers does not swap their ordinals, so their
+   * identifiers and their content stay together (#304). And a lone marker is
+   * always `0`, so #301's "the meal amount arrives on a later poll" never moves
+   * the id (the group goes from one member to one member).
+   *
+   * Residual, stated rather than hidden: two meals with DIFFERENT carb figures
+   * in the same minute are ranked, so if the lower-carb one drains out of the
+   * rolling window the higher-carb one moves from ordinal 1 to 0 and re-ids once.
+   * This cannot be avoided while carbs must stay out of the hash (#301): two
+   * same-minute meals are separable ONLY by the figure that must not be hashed,
+   * so some set-dependence is irreducible there. Two meals in one wall-clock
+   * minute is not a shape the pump produces — it is recorded here so the
+   * limitation is known rather than discovered.
+   */
+  const ordinals = new Map<CareLinkMarker, number>();
+  /** Markers that are a restatement of one already present, and must not emit. */
+  const collapsed = new Set<CareLinkMarker>();
+  {
+    type Entry = { marker: CareLinkMarker; value: number; };
+    const readingSeen = new Set<string>();
+    const groups = new Map<string, Entry[]>();
+    for (const raw of markers) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const m = raw as CareLinkMarker;
+      const type = m.type;
+      if (typeof type !== 'string') continue;
+      const at = resolveTime(m);
+      if (at === null) continue;
+      const minute = identityOf(m, at);
+      const isReading = BG_TYPES.has(type) || CALIBRATION_TYPES.has(type);
+      /**
+       * The RANK key. Ranking is not hashing: it only decides which of two
+       * indistinguishable markers gets ordinal 0, so it is free to read a field
+       * the hash must not. Falling back to the DELIVERED amount matters for the
+       * one case the hash cannot separate — two boluses with the same programmed
+       * split but different doses delivered. Ranking them on the dose keeps
+       * their identifiers attached to their content under a reorder. It cannot
+       * re-id a lone marker (ordinal is 0 either way), and when it DOES tie, the
+       * markers are interchangeable — same content, same dose — so a swap is
+       * invisible.
+       */
+      const value = num(m.value) ?? num(m.amount) ?? num(m.programmedFastAmount)
+        ?? num(m.deliveredFastAmount) ?? -Infinity;
+
+      if (isReading) {
+        // The content of a reading IS its glucose value (see `markerContent`),
+        // so this key is exactly the hash's own preimage.
+        const key = [minute, type, markerContent(m)].join('\u0001');
+        if (readingSeen.has(key)) {
+          collapsed.add(m);
+          ordinals.set(m, 0);
+          continue;
+        }
+        readingSeen.add(key);
+        ordinals.set(m, 0);
+        continue;
+      }
+
+      const groupKey = [minute, type, markerContent(m)].join('\u0001');
+      const entry = { marker: m, value };
+      const g = groups.get(groupKey);
+      if (g) g.push(entry);
+      else groups.set(groupKey, [entry]);
+    }
+    for (const list of groups.values()) {
+      // Value is the ranking key; wire order only breaks a tie between markers
+      // that are otherwise identical, where any order is equivalent because the
+      // emitted content is the same.
+      list.sort((a, b) => a.value - b.value);
+      for (let i = 0; i < list.length; i++) ordinals.set(list[i].marker, i);
+    }
+  }
+
   for (const raw of markers) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       // A non-object entry cannot be classified at all. Count it rather than
@@ -751,6 +1001,8 @@ export function mapMarkers(
       continue;
     }
     const m = raw as CareLinkMarker;
+    // A restatement of a reading already in this payload — see the pre-pass.
+    if (collapsed.has(m)) continue;
     const t = m.type;
     if (typeof t !== 'string') {
       // No `type` means no dispatch is possible; measured before this change,
@@ -765,13 +1017,10 @@ export function mapMarkers(
     // "undatable" on the first live fetch of that route, and treatments
     // stopped publishing entirely.
     //
-    // The index has exactly two jobs, and neither needs the wire to supply it:
-    //   - pairing a bolus with its meal (`insulinByIndex`), and
-    //   - the slot-arithmetic fallback for markers with no usable time string.
-    // So a marker is accepted when EITHER an index or a resolvable time
-    // exists, and the pairing bucket is keyed on whichever it has. On v13 the
-    // meal and the bolus of one event share a `timestamp` to the second
-    // (measured), so keying on the time pairs them exactly as the index did.
+    // So a marker is accepted when EITHER an index or a resolvable time exists.
+    // The index no longer drives PAIRING at all (see `pairMealsToBoluses`): it
+    // is only the slot-arithmetic fallback for markers with no usable time
+    // string.
     const hasIndex = typeof m.index === 'number';
     const resolvedForBucket = hasIndex ? null : resolveTime(m);
     if (!hasIndex && resolvedForBucket === null) {
@@ -782,32 +1031,13 @@ export function mapMarkers(
       continue;
     }
     if (INSULIN_TYPES.has(t)) {
-      // `resolvedForBucket` is non-null whenever `hasIndex` is false (the
-      // guard above returns otherwise), so this narrowing is total.
-      const key: number = hasIndex ? (m.index as number) : (resolvedForBucket as number);
-      const bucket = insulinByIndex.get(key);
-      if (bucket) bucket.push(m);
-      else insulinByIndex.set(key, [m]);
-      // Index-less markers ALSO go into the minute bucket, so the meal loop can
-      // pair them tolerantly. Index-carrying markers do not: their exact slot is
-      // the better key, and adding them here would let a bolus be consumed by a
-      // meal in a neighbouring minute.
-      if (!hasIndex) {
-        const minuteKey = identityOf(m, resolvedForBucket as number);
-        const mBucket = insulinByMinute.get(minuteKey);
-        if (mBucket) mBucket.push(m);
-        else insulinByMinute.set(minuteKey, [m]);
-      }
+      boluses.push({ marker: m, at: resolveTime(m), amount: bolusDelivered(m) });
     } else if (MEAL_TYPES.has(t)) {
-      meals.push(m);
+      meals.push({ marker: m, at: resolveTime(m) });
     } else {
       others.push(m);
     }
   }
-
-  // Sibling counter: how many times this exact (time, eventType, carbs,
-  // insulin) tuple has already been emitted. Keeps identical markers distinct.
-  const seen = new Map<string, number>();
 
   /**
    * Emit one treatment, or `null` when the marker cannot be dated.
@@ -820,6 +1050,16 @@ export function mapMarkers(
    * stamped `glucose: 118, glucoseType: 'Finger'` onto an unrelated
    * `Meal Bolus` at index 280 — corrupting a different event's permanent
    * record. A null return makes that state unrepresentable.
+   *
+   * ⚠ THE `eventType` ARGUMENT DOES NOT REACH `treatmentId()` (#301).
+   *
+   * That is deliberate and is the whole of the meal-duplication fix: a MEAL is
+   * published as `Carb Correction` on the poll before its bolus is datable and
+   * as `Meal Bolus` on the poll after, and both must carry ONE identifier so
+   * Nightscout's upsert replaces the earlier row instead of adding a second one
+   * that COB counts again. `carbs` is not hashed for the same reason. What IS
+   * hashed is the MARKER — its type, minute and (for a bolus) programmed
+   * split — none of which the pairing outcome can move.
    */
   const emit = (
     m: CareLinkMarker,
@@ -829,22 +1069,12 @@ export function mapMarkers(
   ): Record<string, unknown> | null => {
     const created = resolveTime(m);
     if (created === null) { out.undatable++; return null; }
-    // The sibling key MUST match what `treatmentId()` hashes, field for field.
-    //
-    // It used to include `insulin` while the id does not (since #202), which is
-    // now actively wrong: two different boluses at the same slot would compute
-    // different KEYS but the same OCCURRENCE (both 0), and therefore the same
-    // `_id` — so the second would silently overwrite the first in Nightscout.
-    // That is the lost-insulin defect this counter exists to prevent,
-    // reintroduced by a mismatch between two hash inputs that are supposed to
-    // describe the same tuple.
-    //
-    // Which is why both now go through `identityOf()` — see the note there for
-    // why the key is no longer the bare millisecond (#223).
-    const key = identityOf(m, created);
-    const occurrence = seen.get(key) ?? 0;
-    seen.set(key, occurrence + 1);
-    const id = treatmentId(key, eventType, carbs, insulin, occurrence);
+    const id = treatmentId(
+      identityOf(m, created),
+      String(m.type),
+      markerContent(m),
+      ordinals.get(m) ?? 0,
+    );
     const t: Record<string, unknown> = {
       _id: id,
       // ⚠ THE DEDUPE KEY ON A REAL NIGHTSCOUT IS `identifier`, NOT `_id` (#240).
@@ -895,82 +1125,164 @@ export function mapMarkers(
   };
 
   /**
-   * Take the bolus that best represents what the pump was told for this meal.
+   * Which bolus each meal gets, resolved GLOBALLY before anything is emitted.
    *
-   * A zero-amount INSULIN marker is a real marker (a prime, or a bolus the user
-   * cancelled) but it is not a dose. Measured before this change: a meal
-   * followed by `0 U` then `4 U` paired with the zero, so Nightscout recorded
-   * a 45 g meal bolused 0 U while the actual 4 U appeared as an unrelated
-   * correction. Only a POSITIVE bolus is eligible to pair; zero-amount markers
-   * stay in the bucket and are reported by the leftover pass.
+   * *(#302, #303, #305 — one assignment, three defects.)*
+   *
+   * WHY NOT A BUCKET LOOKUP. The old code paired a meal by computing a key
+   * (slot index, or the minute) and taking the first positive bolus in that
+   * bucket. That made the outcome depend on two things it should not:
+   *
+   *  - **which bolus came first in the array.** `nearestBolus()` picked the
+   *    closest candidate, then re-derived its bucket and let `takeBolus()` hand
+   *    back the bucket's FIRST positive bolus. Measured in #302: a 6 U bolus 1 s
+   *    from the meal lost to a 2 U bolus 19 s away, purely on wire order.
+   *  - **which meal came first in the array.** #303: one bolus within 90 s of
+   *    two meals went to whichever meal the wire listed first, so reversing the
+   *    array produced a different meal viscosity *and* different ids.
+   *
+   * The rule here is stated once and applies to every meal at once:
+   *
+   *   1. score every (meal, bolus) pair by COST — absolute time distance when
+   *      both resolve within `PAIRING_TOLERANCE_MS`; otherwise, for markers that
+   *      carry a slot `index`, one slot of index disagreement (see #305);
+   *   2. sort all candidate pairs by (cost, meal time, bolus time, content);
+   *   3. walk that sorted list and accept a pair when NEITHER side is taken yet.
+   *
+   * Nearest wins because cost is the primary key. Ties break on the earlier
+   * meal, then the earlier bolus, then intrinsic content — all properties of the
+   * markers, none of them a position — so the assignment is identical for every
+   * wire order (the #303 requirement). And because the accepted pair carries the
+   * marker OBJECT that was scored, the bolus consumed is the bolus chosen, not a
+   * re-lookup (#302).
+   *
+   * #305 IN DETAIL, AND WHY THERE IS NO INDEX FALLBACK. Index-carrying markers
+   * used to pair on exact index equality only, so one slot of index slide split
+   * a meal+bolus into `Carb Correction` + `Correction Bolus`, doubling COB and
+   * IOB. The fix is to pair on TIME for every marker, index or not. The issue
+   * offers "or fall back to resolved `dateTime` when index and time disagree";
+   * this is that branch, chosen over "tolerate |Δindex| ≤ 1" for a measured
+   * reason: a slot is 5 minutes, so index tolerance silently absorbs a genuine
+   * correction bolus given five minutes after a meal into that meal. The pump's
+   * own `dateTime` resolves the #305 case exactly, and the 90 s time window
+   * then bounds pairing to less than a third of a slot, so a bolus at the far
+   * end of the 288-slot window is unreachable by construction.
+   *
+   * NOT A GENERAL ASSIGNMENT SOLVER, deliberately. Greedy over a canonical
+   * (cost, meal time, carbs) order is deterministic and near-optimal here
+   * because a genuine meal+bolus pair is seconds apart while unrelated events
+   * are minutes apart. A Hungarian solve would be O(n³) over a payload that can
+   * carry thousands of markers (the `scale` test below).
    */
-  const takeBolus = (bucket: CareLinkMarker[] | undefined): CareLinkMarker | undefined => {
-    if (!bucket || bucket.length === 0) return undefined;
-    const i = bucket.findIndex((b) => {
-      const v = bolusDelivered(b);
-      return v !== undefined && v > 0;
-    });
-    if (i < 0) return undefined;
-    const taken = bucket.splice(i, 1)[0];
-    // The bolus is now spoken for. Drop it from the OTHER bucket as well, or the
-    // leftover pass still sees it and emits it a second time as a
-    // `Correction Bolus` beside the meal it was just paired with.
-    //
-    // Before this the two maps did not exist — there was one — so a consumed
-    // bolus disappeared from the only place it was held. With a second index on
-    // the same objects, consuming has to be a delete from both.
-    for (const [k, list] of insulinByIndex) {
-      const j = list.indexOf(taken);
-      if (j >= 0) { list.splice(j, 1); if (list.length === 0) insulinByIndex.delete(k); break; }
-    }
-    for (const [k, list] of insulinByMinute) {
-      const j = list.indexOf(taken);
-      if (j >= 0) { list.splice(j, 1); if (list.length === 0) insulinByMinute.delete(k); break; }
-    }
-    return taken;
-  };
+  const pairing = new Map<CareLinkMarker, CareLinkMarker>();   // meal → bolus
+  {
+    type Item = { marker: CareLinkMarker; at: number | null; amount: number | undefined };
+    type Timed = Item & { at: number };
+    const eligible = boluses.filter((b) => b.amount !== undefined && b.amount > 0 && b.at !== null) as Timed[];
+    const contentOf = (b: Item): string => markerContent(b.marker);
+    /** Higher amount first; then content — both intrinsic, never positional. */
+    const byPreference = (a: Item, b: Item): number => {
+      if ((a.amount ?? 0) !== (b.amount ?? 0)) return (b.amount ?? 0) - (a.amount ?? 0);
+      const ka = contentOf(a);
+      const kb = contentOf(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    };
 
-  /**
-   * Take the bolus CLOSEST in time to a meal, within a tolerance (#239).
-   *
-   * Why this exists rather than the minute bucket it replaces: the pump restates
-   * each marker's second independently, so one breakfast arrived as meal
-   * `…09:19:20` with its bolus at `…09:19:19`. Keying both on the minute fixes
-   * that case — and breaks the one where the pair straddles a boundary: a meal
-   * at `:19:59` and its bolus at `:20:00` land in different buckets and the one
-   * event becomes `Carb Correction` + `Correction Bolus`, doubling COB.
-   *
-   * No identity scheme can fix that; it changes the DOCUMENT COUNT, not a
-   * document's id. So the pairing has to tolerate a few seconds either side.
-   *
-   * CLOSEST WINS, and that is what makes the tolerance safe: a genuine food and
-   * its bolus are seconds apart, while two unrelated events are minutes apart,
-   * so widening the window cannot make a meal steal a neighbour's dose. The
-   * window is 90 s — three times the ±1 s wobble, under the 300 s slot, so it
-   * can never reach a marker this one is not adjacent to.
-   */
-  const nearestBolus = (mealMs: number): CareLinkMarker | undefined => {
-    let best: { marker: CareLinkMarker; delta: number } | undefined;
-    for (const [, list] of insulinByMinute) {
-      for (const candidate of list) {
-        const amount = bolusDelivered(candidate);
-        // Same eligibility rule as `takeBolus`: a zero-amount marker is a real
-        // marker (a prime, or a cancelled bolus) but it is not a dose.
-        if (amount === undefined || amount <= 0) continue;
-        const at = resolveTime(candidate);
-        if (at === null) continue;
-        const delta = Math.abs(at - mealMs);
-        if (delta > PAIRING_TOLERANCE_MS) continue;
-        if (best === undefined || delta < best.delta) best = { marker: candidate, delta };
-      }
+    /**
+     * Boluses grouped by their exact resolved instant.
+     *
+     * Grouping by instant, rather than enumerating every (meal, bolus) pair, is
+     * what keeps this linear-ish at scale: a payload with 5000 meals and 5000
+     * boluses on one slot is ONE bucket, not 25 million candidate pairs. The
+     * distinct instants are searched in order of distance from the meal, so the
+     * scan stops as soon as the tolerance is exceeded.
+     */
+    const byInstant = new Map<number, Timed[]>();
+    for (const b of eligible) {
+      const list = byInstant.get(b.at);
+      if (list) list.push(b);
+      else byInstant.set(b.at, [b]);
     }
-    if (best === undefined) return undefined;
-    // Consume it through `takeBolus` so it is removed from BOTH maps by the one
-    // code path that knows how; otherwise the leftover pass would emit it again
-    // as a `Correction Bolus` beside the meal it was just paired with.
-    const bucketKey = identityOf(best.marker, resolveTime(best.marker) as number);
-    return takeBolus(insulinByMinute.get(bucketKey));
-  };
+    const instants = [...byInstant.keys()].sort((a, b) => a - b);
+    for (const list of byInstant.values()) list.sort(byPreference);
+
+    /** First index in `instants` with value ≥ `ms`. */
+    const lowerBound = (ms: number): number => {
+      let lo = 0;
+      let hi = instants.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (instants[mid] < ms) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+
+    /**
+     * Instants within the pairing tolerance of `ms`, nearest first.
+     *
+     * Ordering by distance is what makes "CLOSEST WINS" (#239) fall out without
+     * a per-pair loop: the first non-empty instant in this order is the nearest
+     * bolus that exists.
+     */
+    const instantsNear = (ms: number): number[] => {
+      const out: number[] = [];
+      const from = lowerBound(ms - PAIRING_TOLERANCE_MS);
+      for (let i = from; i < instants.length; i++) {
+        const at = instants[i];
+        if (at > ms + PAIRING_TOLERANCE_MS) break;
+        out.push(at);
+      }
+      return out.sort((a, b) => Math.abs(a - ms) - Math.abs(b - ms) || a - b);
+    };
+
+    /** The best bolus within tolerance of `ms`, or undefined. */
+    const bestFor = (ms: number): Timed | undefined => {
+      for (const at of instantsNear(ms)) {
+        const list = byInstant.get(at);
+        if (list && list.length > 0) return list[0];
+      }
+      return undefined;
+    };
+
+    // Phase 1: every meal's achievable cost, so assignment can be ordered by how
+    // strong a claim each meal has. This is what makes #303 order-independent —
+    // the meal closest to the shared bolus is served first whichever way the
+    // wire listed them.
+    const ranked = meals
+      .filter((m): m is { marker: CareLinkMarker; at: number } => m.at !== null)
+      .map((m) => {
+        const best = bestFor(m.at);
+        return {
+          meal: m,
+          cost: best === undefined ? Infinity : Math.abs(best.at - m.at),
+        };
+      })
+      .filter((r) => r.cost !== Infinity);
+
+    const carbsOf = (m: CareLinkMarker): number => num(m.amount) ?? num(m.value) ?? 0;
+    ranked.sort((a, b) => {
+      if (a.cost !== b.cost) return a.cost - b.cost;
+      if (a.meal.at !== b.meal.at) return a.meal.at - b.meal.at;
+      if (carbsOf(a.meal.marker) !== carbsOf(b.meal.marker)) {
+        return carbsOf(a.meal.marker) - carbsOf(b.meal.marker);
+      }
+      const ka = markerContent(a.meal.marker);
+      const kb = markerContent(b.meal.marker);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
+    // Phase 2: serve in that order. Re-read the buckets, because an earlier meal
+    // may have emptied the instant this one wanted.
+    for (const { meal } of ranked) {
+      const best = bestFor(meal.at);
+      if (best === undefined) continue;
+      const list = byInstant.get(best.at)!;
+      // `best` is the head; drop exactly that object, not "the first one".
+      list.splice(0, 1);
+      pairing.set(meal.marker, best.marker);
+    }
+  }
 
   /**
    * Put the extended-bolus shape into the fields a consumer can COMPUTE from.
@@ -1025,83 +1337,130 @@ export function mapMarkers(
     if (total > 0) {
       t.enteredinsulin = round(total);
       t.insulin = round(fast);
-      if (split.durationMinutes !== undefined && split.durationMinutes > 0) {
+      /**
+       * The SPLIT is only a statement about delivered insulin when both halves
+       * are actually known. If `extended` is undefined the pump has not reported
+       * that half (#312), so writing `splitExt: 0` would assert "nothing
+       * extended" — a different, false claim. `duration` still records that the
+       * bolus was PROGRAMMED to extend, which is the honest half of the story.
+       */
+      const extKnown = split.extended !== undefined;
+      if (extKnown && split.durationMinutes !== undefined && split.durationMinutes > 0) {
         t.relative = round((ext / split.durationMinutes) * 60);
       }
-      t.splitNow = Math.round((fast / total) * 1000) / 10;
-      t.splitExt = Math.round((ext / total) * 1000) / 10;
+      if (extKnown) {
+        t.splitNow = Math.round((fast / total) * 1000) / 10;
+        t.splitExt = Math.round((ext / total) * 1000) / 10;
+      }
     }
   };
 
   for (const meal of meals) {
-    const mealResolved = resolveTime(meal);
-    const datable = mealResolved !== null;
-    // Same key the marker loop bucketed the boluses under: the slot index when
-    // the wire supplies one, otherwise the resolved time. Looking up
-    // `meal.index` unconditionally meant a v13 meal never found its bolus and
-    // published as a bare Carb Correction beside an unrelated Correction Bolus.
-    const mealKey = typeof meal.index === 'number' ? meal.index : mealResolved;
-    // A millisecond key does not pair a meal with its bolus on the v13 route.
-    //
-    // With no `index`, both are bucketed by resolved time, and the pump restates
-    // each marker's second INDEPENDENTLY: measured live, one breakfast came back
-    // as meal `…09:19:20` with its bolus at `…09:19:19`. The keys differ by
-    // 1000 ms, `takeBolus()` misses, and the event publishes as a bare
-    // `Carb Correction` beside a `Correction Bolus` — doubling COB for that meal
-    // because Nightscout counts both. Both shapes are in this account's data.
-    //
-    // The minute bucket below handles the common case, but a restatement that
-    // crosses the minute boundary still splits: a meal at :19:59 with its bolus
-    // at :20:00 lands the pair either side of the boundary and produces TWO
-    // documents where one event happened (issue #239). No id scheme can fix
-    // that — one merged document cannot carry two ids — so the PAIRING has to be
-    // tolerant instead.
-    //
-    // `nearestBolus()` searches every bucket for the closest unconsumed positive
-    // bolus within PAIRING_TOLERANCE_MS and takes THAT. Closest wins, so a meal
-    // cannot steal a neighbour's bolus: a real food+insulin pair is seconds
-    // apart, while two unrelated events are minutes apart.
-    const bolus = datable && mealKey !== null
-      ? (typeof meal.index === 'number'
-          ? takeBolus(insulinByIndex.get(mealKey as number))
-          : nearestBolus(mealResolved as number))
-      : undefined;
+    const mealMarker = meal.marker;
+    const bolus = pairing.get(mealMarker);
+
+    /**
+     * THE IDENTITY ANCHOR (#330, and the reason it is not just `mealMarker`).
+     *
+     * A meal row was keyed on the MEAL marker. That fixed #301 — where the meal
+     * is published first and its bolus turns up later — because the meal marker
+     * is present in both polls. It did NOT fix the mirror case: a bolus can be
+     * published as a standalone `Correction Bolus` BEFORE its meal is datable,
+     * keyed on the INSULIN marker, and then be absorbed into a `Meal Bolus` row
+     * keyed on the MEAL marker. Two keys, so Nightscout keeps both rows and the
+     * DOSE is counted twice — once alone, once inside the meal.
+     *
+     * Both cases are satisfied by anchoring on the INSULIN marker whenever the
+     * payload contains one for this meal, because:
+     *   - it is present in every poll that publishes either row, and
+     *   - the delivered amount does not reach the hash (#202), so a bolus the
+     *     pump has not finished reporting (0 U now, 3 U next poll) keeps its id.
+     *
+     * `boluses` rather than `pairing`, deliberately: a 0 U bolus is NOT paired
+     * (there is nothing to deliver), but it IS the marker the later poll will
+     * pair, so it has to anchor identity from the first poll onwards. Reading the
+     * pairing map here would reproduce exactly the bug being fixed.
+     *
+     * Falls back to the meal marker when the payload has no insulin marker near
+     * this meal — a carb-only entry with no bolus at all. There is nothing to
+     * duplicate in that case and the meal marker is stable on its own.
+     */
+    let identityMarker: CareLinkMarker = mealMarker;
+    if (bolus) {
+      identityMarker = bolus;
+    } else if (meal.at !== null) {
+      // A bolus already spoken for belongs to ANOTHER meal. Anchoring this meal
+      // to it too would give two distinct meals one identifier — measured as a
+      // regression: two 45 g and 12 g meals at the same slot collapsed to a
+      // single row. Only an unclaimed insulin marker can anchor this one.
+      const claimed = new Set(pairing.values());
+      let best: { marker: CareLinkMarker; at: number | null } | undefined;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (const b of boluses) {
+        if (b.at === null || claimed.has(b.marker)) continue;
+        const distance = Math.abs(b.at - meal.at);
+        if (distance > PAIRING_TOLERANCE_MS) continue;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = b;
+        }
+      }
+      if (best) identityMarker = best.marker;
+    }
     // `amount` is carbs on a MEAL and units on an INSULIN; the vendor's own
     // mapping reads them from the same field name (`docs` §P1.1).
-    const carbs = num(meal.amount) ?? num(meal.value);
+    const carbs = num(mealMarker.amount) ?? num(mealMarker.value);
     const insulin = bolus ? bolusDelivered(bolus) : undefined;
 
     if (carbs === undefined && insulin === undefined) {
       // A meal with neither carbs nor a bolus would become a treatment that
       // asserts a meal happened while carrying no information about it. Count
       // it instead of writing an empty event.
-      countUnmapped(`MEAL(${amountProblem(meal.amount ?? meal.value) ?? 'no amount'})`);
+      countUnmapped(`MEAL(${amountProblem(mealMarker.amount ?? mealMarker.value) ?? 'no amount'})`);
       continue;
     }
     if (bolus) {
       // A paired 0 g meal is a bolus with no carbs; writing `carbs: 0` would
       // assert a carb entry that does not exist.
-      const t = emit(meal, 'Meal Bolus', carbs === undefined || carbs === 0 ? undefined : round(carbs),
-           insulin === undefined ? undefined : round(insulin));
-      if (t && bolus) {
+      //
+      // NOTE `emit()`'s eventType does NOT reach the id: a MEAL hashes the same
+      // whether it is published as `Meal Bolus` here or as `Carb Correction`
+      // below, which is what lets a later poll's paired payload replace the
+      // earlier bare row instead of adding a second one (#301).
+      const t = emit(identityMarker, 'Meal Bolus',
+        carbs === undefined || carbs === 0 ? undefined : round(carbs),
+        insulin === undefined ? undefined : round(insulin));
+      if (t) {
         applyBolusShape(t, bolus);
         const note = bolusNote(bolus);
         if (note && note !== 'carelink-marker') t.notes = note;
       }
     } else if (carbs !== undefined && carbs > 0) {
       // A meal with no bolus still happened; record the carbs.
-      emit(meal, 'Carb Correction', round(carbs));
+      emit(identityMarker, 'Carb Correction', round(carbs));
     } else {
       // 0 g of carbs corrects nothing and asserts nothing: an empty event.
       countUnmapped('MEAL(zero amount)');
     }
   }
 
-  // Whatever boluses were left over are corrections. Iterate in index order so
-  // the output is deterministic regardless of the wire order.
-  for (const idx of [...insulinByIndex.keys()].sort((a, b) => a - b)) {
-    for (const bolus of insulinByIndex.get(idx) ?? []) {
-      const insulin = bolusDelivered(bolus);
+  // Whatever boluses were not paired are corrections. Iterated in a canonical
+  // order — resolved time, then intrinsic content — so the OUTPUT ORDER is
+  // deterministic regardless of wire order, while each row's identifier is a
+  // function of the marker alone and does not depend on this order.
+  const pairedBoluses = new Set(pairing.values());
+  const leftovers = boluses
+    .filter((b) => !pairedBoluses.has(b.marker))
+    .sort((a, b) => {
+      const at = (x: typeof a): number => (x.at === null ? 0 : x.at);
+      if (at(a) !== at(b)) return at(a) - at(b);
+      const ka = `${markerContent(a.marker)}\u0001${String(a.marker.type)}`;
+      const kb = `${markerContent(b.marker)}\u0001${String(b.marker.type)}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+  for (const bolus of leftovers) {
+      const marker = bolus.marker;
+      const insulin = bolusDelivered(marker);
       if (insulin === undefined) {
         // Name the reason precisely. "no amount" used to cover three different
         // failures, one of which — a BLE bolus carrying only the split
@@ -1110,25 +1469,24 @@ export function mapMarkers(
         //   zero amount  : the pump reported a dose of 0 (prime / cancelled)
         //   no amount    : no dose field at all, in any vocabulary
         const statedZero =
-          bolus.deliveredFastAmount === 0 ||
-          bolus.deliveredExtendedAmount === 0 ||
-          bolus.programmedFastAmount !== undefined ||
-          num(bolus.amount) === 0 ||
-          num(bolus.value) === 0;
+          marker.deliveredFastAmount === 0 ||
+          marker.deliveredExtendedAmount === 0 ||
+          marker.programmedFastAmount !== undefined ||
+          num(marker.amount) === 0 ||
+          num(marker.value) === 0;
         countUnmapped(
           statedZero
             ? 'INSULIN(zero amount)'
-            : `INSULIN(${amountProblem(bolus.amount ?? bolus.value) ?? 'no amount'})`,
+            : `INSULIN(${amountProblem(marker.amount ?? marker.value) ?? 'no amount'})`,
         );
         continue;
       }
-      const t = emit(bolus, 'Correction Bolus', undefined, round(insulin));
+      const t = emit(marker, 'Correction Bolus', undefined, round(insulin));
       if (t) {
-        applyBolusShape(t, bolus);
-        const note = bolusNote(bolus);
+        applyBolusShape(t, marker);
+        const note = bolusNote(marker);
         if (note && note !== 'carelink-marker') t.notes = note;
       }
-    }
   }
 
   for (const m of others) {

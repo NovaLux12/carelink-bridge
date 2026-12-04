@@ -409,6 +409,12 @@ The bridge wakes up, checks if it's time to fetch, and:
    the bridge guarantees that). If CareLink ever rejects it, the
    bridge deletes `logindata.json` itself and tells you to run
    `npm run login` again.
+
+   One exception, and it matters if you see it: if the bridge says it is
+   **refusing to replay a refresh token**, it has deliberately **kept** the
+   file, because re-sending a token that may already have been used would make
+   Medtronic revoke the whole credential family. Run `npm run login`. Do not
+   delete anything to get past it.
 3. **Calls CareLink's data API** for your latest pump and
    sensor readings.
 4. **Transforms the data** into Nightscout's format.
@@ -441,7 +447,7 @@ is in `.env.example` and `deploy/systemd/carelink-bridge.env.example`.
 | `MMCONNECT_LANGCODE` | `en` | Your language code |
 | `MMCONNECT_SERVERNAME` | *(empty)* | Pins the CareLink hostname explicitly instead of the EU/US default. Leave blank unless you know you need it. An unrecognised value keeps the single-host behaviour. |
 | `CARELINK_INTERVAL` | `300` | How often to fetch data, in seconds (300 = 5 minutes) |
-| `CARELINK_SGV_LIMIT` | `24` | How many SGV entries to upload per fetch |
+| `CARELINK_SGV_LIMIT` | `288` | How many SGV entries to upload per fetch. 288 = a full 24 h of 5-minute slots, i.e. CareLink's whole rolling window. **Lower it and you cap how far back the bridge can recover after an outage**, because the limit is applied before de-duplication. |
 | `CARELINK_QUIET` | `true` | Set to `false` to see more detailed logs. Note: verbose mode logs the **full upload payload** (every glucose value) — do not leave it on in production. Only the literal `false` enables it: `0`, `no` and `yes` all mean quiet, and an empty value counts as unset. |
 | `LOG_FORMAT` | `pretty` | `pretty` (human, default) or `json` (one JSON object per line — for `journalctl -o json`, Loki, Vector). Key names matching `secret`/`password`/`passwd`/`token`/`authorization`/`api-key`/`bearer`/`credentials`/`cookie` are redacted, including inside nested objects and arrays. That is key-name matching only — a credential in an innocuously-named field would still be logged. The verbose upload payload (see `CARELINK_QUIET`) is **not** redacted. |
 | `CARELINK_PATIENT` | *(empty)* | Patient username, only needed if your care-partner account has multiple patients |
@@ -453,7 +459,7 @@ is in `.env.example` and `deploy/systemd/carelink-bridge.env.example`.
 | `CARELINK_STALE_THRESHOLD_MINUTES` | `15` | Minutes without a successful fetch before the bridge logs a `STALE` warning. |
 | `STALE_WEBHOOK_URL` | *(empty)* | If set, the bridge POSTs a JSON alert to this URL when data goes stale. |
 | `CARELINK_ASSUME_TIMEZONE` | *(empty)* | IANA zone (e.g. `Europe/London`) used when CareLink sends no usable `clientTimeZoneName`. Without it the bridge assumes UTC and every reading is offset. |
-| `CARELINK_APP_VERSION` | `3.8.0` | The request-body `appVersion` sent to `display/message`. Must be ≥ 3.7 — lower values get `206 Upgrade application` and no data. Override only if Medtronic moves the gate. |
+| `CARELINK_APP_VERSION` | `3.8.0` | The request-body `appVersion` sent to `display/message`. There is **no version floor**: measured 2026-12-04, a live account accepted `3.6.9` through `99.0.0` and an absent field. Leave it alone unless you are testing a specific request shape. |
 
 After changing any setting, restart the bridge (`Ctrl+C`,
 then `npm start`).
@@ -680,6 +686,28 @@ systemctl --user restart carelink-bridge
 Before a major version (e.g. v0.2.0 → v0.3.0), check the
 [release notes](https://github.com/NovaLux12/carelink-bridge/releases)
 — there may be new `.env` settings or breaking changes.
+
+### Upgrading to v0.5.9 — read this if you inspect treatment ids
+
+v0.5.9 changed how a treatment's identifier is derived, which is what stops the
+same meal or bolus being stored twice. **You do not need to do anything**: no
+re-login, no `.env` change, no Nightscout schema change.
+
+What you will see, if you look: **ids written before the upgrade and ids written
+after it do not match.** That is expected, not corruption.
+
+- Rows already stored keep the identifier they have. They are **not** migrated,
+  because the new value cannot be computed from a stored row — it comes from the
+  pump marker, not from the treatment. For 91% of a live window there is no input
+  to compute it from (ADR 0014).
+- **Nothing is deleted** and **nothing is duplicated**. Each existing row is
+  still one row per event.
+- The fix applies to every event from the upgrade onward, and a row still being
+  re-sent by CareLink picks up the new id as the window drains.
+
+The alternatives were deleting medical rows or accepting a duplicate dose
+forever, and neither is acceptable. If you want the full reasoning, it is in
+[WHATS-NEW.md](./WHATS-NEW.md) and `docs/adr/0014-treatment-identifiers-forward-only.md`.
 
 ## Acknowledgements
 

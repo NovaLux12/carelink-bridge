@@ -19,6 +19,26 @@ updates:
       minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+  # The Dockerfile's `FROM node:22-bookworm-slim` was tracked by nothing: a
+  # floating patch tag feeding the published GHCR image. Scoped to `/` only —
+  # `deploy/nightscout-docker-compose.yml` is an operator-facing SAMPLE with
+  # `:latest` tags dependabot cannot sensibly bump, and including it produces noise
+  # rather than signal. What this catches: "you are on an old Node 22 patch". What
+  # it does NOT catch: a CVE inside the Debian base image.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps"
+    labels:
+      - "dependencies"
+    groups:
+      minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -44,3 +64,21 @@ updates:
       minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+# ⚠ ABOUT THE SHA PINS
+#
+# Every `uses:` in .github/workflows/ is pinned to a 40-hex commit SHA with the
+# readable tag in a trailing comment (`actions/checkout@3d3c42e5… # v7`). A tag is
+# mutable and a force-push silently changes what runs; a SHA cannot move.
+#
+# Dependabot keeps these FRESH but never makes them IMMUTABLE — its
+# github-actions updater rewrites `@v7` -> `@v8`, not `@sha` -> `@sha`. So when it
+# bumps a pin it will replace the SHA with a tag again, and the trailing `# vN`
+# comment is what tells you which tag a SHA came from. When reviewing such a PR,
+# re-pin instead of merging the tag:
+#
+#   gh api repos/actions/checkout/git/ref/tags/v8 --jq .object.sha
+#
+# and leave the tag in the comment. A Dependabot PR that lands a bare `@v8` is a
+# regression in this repo's threat model rather than a routine bump: a release
+# tool running in a job with a write token is a credential path, because the
+# artefact operators install holds a live CareLink refresh token (SECURITY.md).

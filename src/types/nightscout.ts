@@ -35,6 +35,20 @@ export interface NightscoutLastAlarmAnnotation {
    * before. Rows with no `clearedAt` predate the change.
    */
   clearedAt?: string;
+  /**
+   * Glucose at the moment the alarm fired, in mg/dL, when the wire carried one.
+   *
+   * `lastAlarm.sg` and the matching `notificationHistory[].sg` were both already
+   * read by nothing: the field is typed (`types/carelink.ts`) and observed on the
+   * wire for low-glucose alarms specifically, where "how low" is the clinical
+   * question the alarm text does not answer. "Urgent Low" alone does not say
+   * whether it fired at 3.9 or 2.5 (issue #323).
+   *
+   * Normalised to mg/dL so a mmol/L account cannot publish a 3.9 that reads as a
+   * 3.9 mg/dL. Absent when the wire sent no value — never defaulted, because a
+   * fabricated glucose beside a real alarm is worse than none.
+   */
+  sg?: number;
   // Human-readable description from the in-repo code->text table. Always
   // present; for unknown codes, this is "Unknown alarm code <n>" so a
   // reading tool never silently drops an alarm.

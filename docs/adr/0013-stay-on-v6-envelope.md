@@ -36,7 +36,7 @@ decision, which is why the balance is not close:
 | Concern | Status in this codebase |
 |---|---|
 | `pumpModelNumber` move | Already read from `medicalDeviceInformation.modelNumber` (`src/transform/index.ts`, `hardware.model` and the `Pump model` pill row). Nothing reads the top-level field. |
-| Dropped `Z` on timestamps | `resolveReadingTime()` binds a zoneless string to the payload's own `clientTimeZoneName` — never the host zone — and falls back to UTC with a visible log line, or to `CARELINK_ASSUME_TIMEZONE` when set. Covered by `test/zoned-reading-time.test.ts` and `test/marker-shape-v13.test.ts`, including the BST case. |
+| Dropped `Z` on timestamps | `resolveReadingTime()` binds a zoneless string to the payload's own `clientTimeZoneName` and falls back to UTC with a visible log line, or to `CARELINK_ASSUME_TIMEZONE` when set. **This holds when the payload's clock anchor carries an absolute time** (numeric epoch or explicit offset). When the anchor is *also* zoneless the host-bound parse is deliberately retained, because the two offsets cancel — see #307. Covered by `test/zoned-reading-time.test.ts` and `test/marker-shape-v13.test.ts`, including the BST case. |
 | Lost extended-bolus detail | The v6 markers the bridge already consumes carry `programmedFastAmount`, `deliveredFastAmount`, `programmedExtendedAmount`, `deliveredExtendedAmount` and `programmedDuration`, and v0.5.3 writes them as `insulin` / `enteredinsulin` / `relative` plus `duration` / `splitNow` / `splitExt` (#219). The v13 presentation model would lose the inputs to that. |
 | `isBackfill` (the gain) | Not available on v6. Judged not worth the three losses above. |
 

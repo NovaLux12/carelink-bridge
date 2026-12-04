@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isPermanentRefreshFailure } from '../src/refresh-failure.js';
+import { isPermanentRefreshFailure, refreshOutcomeUnknown } from '../src/refresh-failure.js';
 
 /**
  * Refresh-failure classification contract.
@@ -8,23 +8,22 @@ import { isPermanentRefreshFailure } from '../src/refresh-failure.js';
  * (memo line 40: "classify permanent auth failures separately from
  * transport/5xx failures").
  *
- * Issue #65 widened the predicate: any 4xx-from-refresh WITHOUT a
- * `Retry-After` header is permanent. Auth0 has been seen returning HTTP
- * 403 with an empty body when the refresh token is revoked out-of-band
- * (e.g. by the CareLink phone app logging in), so the previous narrow
- * shape (400 + invalid_grant/invalid_client only) let the bridge enter
- * an infinite refresh loop. The broadened shape keeps the OAuth
- * 400+invalid_grant/invalid_client cases as a subset (still permanent)
- * while adding the 401/403-with-empty-body and other unexpected 4xx
- * cases the operator actually hits in production.
+ * Issue #65 established that a 401/403 is permanent even with an EMPTY body:
+ * Auth0 answers 403 when the refresh token is revoked out-of-band (e.g. the
+ * CareLink phone app logging in), so the body cannot be required there.
+ * Issue #319 established the other half: a bare 4xx is NOT evidence about the
+ * credential. 408, 425 and 429-without-Retry-After are transient, and so are
+ * 404/410 (the endpoint moved, not the token) and a 400 that does not name
+ * `invalid_grant` / `invalid_client`.
  *
- * Four behaviors the predicate must enforce:
- *   1. HTTP 4xx (no Retry-After) → permanent (delete token). The classic
- *      Auth0 invalid_grant / invalid_client shapes are a subset.
- *   2. HTTP 4xx + Retry-After → transient (honour Retry-After).
- *   3. HTTP 5xx → transient (server-side, not token-side).
- *   4. Transport errors (ECONNRESET, ETIMEDOUT, ENOTFOUND) → transient
- *      (network, not token-side).
+ * The behaviours the predicate must enforce:
+ *   1. 400/422 + `invalid_grant`/`invalid_client` → permanent (delete token).
+ *   2. 401/403 → permanent, body or no body (the observed revocation, #65).
+ *   3. Any other 4xx → transient. Deleting the only credential cannot fix a
+ *      rate limit, a timeout, a moved endpoint or a malformed request.
+ *   4. 4xx + a usable Retry-After → transient (honour Retry-After); an empty
+ *      Retry-After value is absent, not an instruction.
+ *   5. HTTP 5xx and transport errors → transient (server/network, not token).
  *
  * 4xx + Retry-After is a narrow edge case — Auth0 in practice never
  * sends it — but the predicate handles it correctly so a future tenant
@@ -98,17 +97,47 @@ describe('isPermanentRefreshFailure', () => {
       ).toBe(true);
     });
 
-    it('returns true for HTTP 404 from the refresh endpoint', () => {
-      // Misconfigured token_url or moved endpoint — surface it.
+    // CHANGED for #319. This used to assert `true` ("misconfigured token_url or
+    // moved endpoint — surface it"). A 404 is evidence about the ENDPOINT, not
+    // about the refresh token: deleting the only copy of the credential does not
+    // repair a wrong `token_url`, and it converts a configuration error into a
+    // re-login. The fetch loop still surfaces it — decideRetry fails fast on 404
+    // and the circuit breaker trips on repeats — so it is loud without being
+    // destructive.
+    it('returns false for HTTP 404 from the refresh endpoint (endpoint, not credential)', () => {
       expect(
         isPermanentRefreshFailure(axiosError(404, { error: 'not_found' })),
-      ).toBe(true);
+      ).toBe(false);
+    });
+
+    it('returns false for HTTP 410 from the refresh endpoint (endpoint, not credential)', () => {
+      expect(
+        isPermanentRefreshFailure(axiosError(410, { error: 'gone' })),
+      ).toBe(false);
     });
 
     it('returns true for HTTP 422 (e.g. malformed refresh token)', () => {
       expect(
         isPermanentRefreshFailure(axiosError(422, { error: 'invalid_grant' })),
       ).toBe(true);
+    });
+
+    it('returns false for HTTP 422 WITHOUT an invalid_grant body', () => {
+      // 422 is not canonical OAuth; only the body can make it evidence.
+      expect(isPermanentRefreshFailure(axiosError(422, { error: 'unprocessable' }))).toBe(false);
+    });
+
+    it('returns false for HTTP 400 + invalid_request (our request was malformed)', () => {
+      // The token is not accused; the request is. Re-login would not help.
+      expect(
+        isPermanentRefreshFailure(axiosError(400, { error: 'invalid_request' })),
+      ).toBe(false);
+    });
+
+    it('returns false for HTTP 400 with an empty body', () => {
+      // Auth0's revocation signal is 401/403. A bare 400 says nothing.
+      expect(isPermanentRefreshFailure(axiosError(400, null))).toBe(false);
+      expect(isPermanentRefreshFailure(axiosError(400, {}))).toBe(false);
     });
   });
 
@@ -128,6 +157,40 @@ describe('isPermanentRefreshFailure', () => {
     it('returns false for HTTP 502 / 504 (transient gateway failures)', () => {
       expect(isPermanentRefreshFailure(axiosError(502, null))).toBe(false);
       expect(isPermanentRefreshFailure(axiosError(504, null))).toBe(false);
+    });
+
+    it('returns false for HTTP 408 Request Timeout (#319)', () => {
+      // Transport-shaped: the server gave up waiting for our request. Nothing
+      // about the refresh token. The old predicate deleted the credential here.
+      expect(isPermanentRefreshFailure(axiosError(408, null))).toBe(false);
+      expect(isPermanentRefreshFailure(axiosError(408, { error: 'timeout' }))).toBe(false);
+    });
+
+    it('returns false for HTTP 425 Too Early (#319)', () => {
+      // Replay protection on a retried request. Transient by definition.
+      expect(isPermanentRefreshFailure(axiosError(425, null))).toBe(false);
+    });
+
+    it('returns false for HTTP 429 WITHOUT Retry-After (#319)', () => {
+      // RFC 7231 makes the header optional. "Slow down" is not "your token is
+      // dead"; decideRetry supplies capped exponential backoff instead.
+      expect(isPermanentRefreshFailure(axiosError(429, { error: 'rate_limited' }))).toBe(false);
+      expect(isPermanentRefreshFailure(axiosError(429, null))).toBe(false);
+    });
+
+    it('returns false for HTTP 409 / 418 / 451 / 499 (no established meaning here) (#319)', () => {
+      for (const status of [409, 418, 451, 499]) {
+        expect(isPermanentRefreshFailure(axiosError(status, { error: 'whatever' })), String(status)).toBe(false);
+      }
+    });
+
+    it('treats an EMPTY Retry-After value as absent, not as a backoff instruction', () => {
+      // `retry-after: ''` carries no delay. It must not suppress the permanent
+      // classification of a genuine revocation, and it must not make a bare 4xx
+      // permanent either — status alone decides that.
+      expect(isPermanentRefreshFailure(axiosError(403, null, { 'retry-after': '' }))).toBe(true);
+      expect(isPermanentRefreshFailure(axiosError(429, null, { 'retry-after': '' }))).toBe(false);
+      expect(isPermanentRefreshFailure(axiosError(408, null, { 'retry-after': '' }))).toBe(false);
     });
 
     it('returns false for HTTP 429 with a Retry-After header (transient)', () => {
@@ -191,6 +254,36 @@ describe('isPermanentRefreshFailure', () => {
 
     it('returns false for ENOTFOUND (DNS failure)', () => {
       expect(isPermanentRefreshFailure(transportError('ENOTFOUND'))).toBe(false);
+    });
+  });
+
+  describe('refreshOutcomeUnknown — did the token endpoint possibly consume it?', () => {
+    it('is false when the endpoint answered, whatever the status', () => {
+      // A 5xx means Auth0 did NOT issue a replacement, so the token was not
+      // rotated and a restart may safely retry it.
+      expect(refreshOutcomeUnknown(axiosError(500, null))).toBe(false);
+      expect(refreshOutcomeUnknown(axiosError(429, null))).toBe(false);
+      expect(refreshOutcomeUnknown(axiosError(400, { error: 'invalid_grant' }))).toBe(false);
+    });
+
+    it('is false when the request provably never reached the host', () => {
+      for (const code of ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH']) {
+        expect(refreshOutcomeUnknown({ code }), code).toBe(false);
+      }
+    });
+
+    it('is true when a request may have been processed and the response lost', () => {
+      // Timeout / mid-flight reset: the token may already be consumed.
+      expect(refreshOutcomeUnknown({ code: 'ECONNABORTED' })).toBe(true);
+      expect(refreshOutcomeUnknown({ code: 'ETIMEDOUT' })).toBe(true);
+      expect(refreshOutcomeUnknown({ code: 'ECONNRESET' })).toBe(true);
+      expect(refreshOutcomeUnknown(new Error('socket hang up'))).toBe(true);
+      // Axios 1.x wraps some of these in `cause`.
+      expect(refreshOutcomeUnknown({ cause: { code: 'ETIMEDOUT' } })).toBe(true);
+    });
+
+    it('is true for a bare object with no response and no recognised code', () => {
+      expect(refreshOutcomeUnknown({})).toBe(true);
     });
   });
 

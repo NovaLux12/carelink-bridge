@@ -1,5 +1,5 @@
 name: "CareLink Bridge"
-version: "0.5.8"
+version: "0.5.9"
 slug: "carelink_bridge"
 description: >-
   Bridge Medtronic CareLink pump and CGM data to Nightscout.
@@ -20,7 +20,7 @@ stage: experimental
 #
 # With `image:`, the Supervisor pulls that image and the tag is always
 # `version` — it never builds the Dockerfile in this folder. That would pull
-# ghcr.io/novalux12/carelink-bridge:0.5.7, which is the plain bridge image: it
+# ghcr.io/novalux12/carelink-bridge:0.5.9, which is the plain bridge image: it
 # runs `CMD ["node","dist/main.js"]` with no entrypoint, as `USER node`.
 # Measured against it (2026-11-16):
 #   * savePersistentState('/data/state.json') -> EACCES, because the Supervisor
@@ -60,7 +60,7 @@ options:
   mmconnect_countrycode: gb
   mmconnect_langcode: en
   carelink_interval: 300
-  carelink_sgv_limit: 24
+  carelink_sgv_limit: 288
   carelink_quiet: true
   log_format: pretty
   carelink_assume_timezone: ""

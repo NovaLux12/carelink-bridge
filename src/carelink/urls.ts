@@ -115,6 +115,44 @@ function connectDataUrl(serverName: string, timestamp: number): string {
   return `https://${serverName}/patient/connect/data?cpSerialNumber=NONE&msgType=last24hours&requestTime=${timestamp}`;
 }
 
+/**
+ * The same cumulus base at a DIFFERENT endpoint generation — the fallback a
+ * retired route needs (#326).
+ *
+ * The 206 "Upgrade application" a withdrawn v11 path returns is a ROUTE signal
+ * (measured 2026-12-04: identical 33-byte body at appVersion 3.8.0 AND 10.0.0).
+ * The remedy is therefore a base-URL change, not an appVersion change. v12
+ * serves the identical `{metadata, patientData}` envelope (measured HTTP 200,
+ * 64-key `patientData`, 288 slots), so it needs no transform change — only the
+ * URL.
+ *
+ * Deliberately a PURE string transform with no I/O and no policy: it says what
+ * the v12 URL would be, not that the bridge should switch. Choosing to switch
+ * is a caller decision (and today that caller is not wired — see the handover
+ * note in `CumulusRouteRetiredError`). Keeping it here, next to
+ * `cumulusBaseUrlFrom`, means the "which host serves v12" question has one
+ * answer in one place rather than a literal assembled at a call site.
+ *
+ * Returns `undefined` when the input is not a `/carepartner/vN` base, because
+ * guessing a replacement for a shape we do not recognise would be worse than
+ * returning nothing.
+ *
+ * ⚠ The returned URL is still subject to the #259 rule at the point it is used:
+ * a Bearer token may only be POSTed to a host on the vendor allowlist. v12 sits
+ * on the SAME host as v13, so this transform cannot introduce a new host — but a
+ * caller that ever accepts an arbitrary generation from config must re-run
+ * `assertVendorHost`.
+ */
+export function cumulusSiblingGeneration(
+  baseUrlCumulus: string | undefined,
+  generation: number,
+): string | undefined {
+  if (!baseUrlCumulus) return undefined;
+  const trimmed = baseUrlCumulus.trim().replace(/\/+$/, '');
+  if (!/\/carepartner\/v\d+$/.test(trimmed)) return undefined;
+  return trimmed.replace(/\/carepartner\/v\d+$/, `/carepartner/v${generation}`);
+}
+
 export function buildUrls(
   serverName: string,
   countryCode: string,

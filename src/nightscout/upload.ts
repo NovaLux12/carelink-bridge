@@ -20,11 +20,25 @@ import * as logger from '../logger.js';
  * the response is the only honest signal. Returning it lets the caller log and
  * metric the truth instead of claiming success for a payload that vanished.
  */
-export async function upload(
+export interface UploadResult {
+  /** How many documents the response body carried. */
+  stored: number;
+  /**
+   * The response body itself — the documents Nightscout echoed back.
+   *
+   * This is the request echoed, not the stored set, and it is the only way the
+   * caller can tell WHICH rows were accepted (#316). The count alone answered
+   * "how many", so a 2-of-3 echo was logged and the whole batch committed as
+   * delivered; the dropped row was then marked forwarded and never re-offered.
+   */
+  echoed: unknown[];
+}
+
+export async function uploadWithEcho(
   entries: unknown[],
   endpoint: string,
   secret: string,
-): Promise<number> {
+): Promise<UploadResult> {
   // Verbose-only (#90): this logs the FULL upload payload, i.e. every glucose
   // value. Deliberate debug facility, silent by default — do not move this to
   // info/warn/error or it lands in every operator's journal.
@@ -36,7 +50,9 @@ export async function upload(
     headers: { 'api-secret': hashedSecret },
     // Without this axios defaults to NO timeout (measured: axios.defaults.timeout
     // === 0), so a Nightscout that accepts the connection and then stalls blocks
-    // the fetch loop indefinitely — and SIGTERM then hits the 10 s force-exit.
+    // the fetch loop indefinitely — and SIGTERM then hits the shutdown backstop.
+    // That backstop is 60 s (src/shutdown.ts) precisely so it exceeds this
+    // 30 s timeout: at the old 10 s it cut a healthy POST in half (#317).
     timeout: 30_000,
   });
 
@@ -56,7 +72,9 @@ export async function upload(
           ' item(s) — the payload was silently discarded',
       );
     }
-    return stored.length;
+    // The DOCUMENTS as well as the count: the caller commits exactly the rows
+    // the server echoed, not the whole batch it sent (#316).
+    return { stored: stored.length, echoed: stored };
   }
 
   // A non-array body is an unexpected shape — refuse to claim a count we cannot
@@ -69,4 +87,21 @@ export async function upload(
     'Nightscout returned a non-array body (' + typeof stored + ') — cannot ' +
       'verify what was stored; treating as a failed upload',
   );
+}
+
+/**
+ * Count-only wrapper, kept for callers that need nothing but the number.
+ *
+ * The documents are the load-bearing return now (#316) — a count cannot say
+ * which rows to commit — but the public surface (`src/index.ts`) and the
+ * response-verification test speak in counts, and that is still a true
+ * statement about the echo.
+ */
+export async function upload(
+  entries: unknown[],
+  endpoint: string,
+  secret: string,
+): Promise<number> {
+  const { stored } = await uploadWithEcho(entries, endpoint, secret);
+  return stored;
 }

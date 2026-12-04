@@ -45,6 +45,15 @@ export interface HealthStatus {
    */
   staleThresholdMs?: number;
   /**
+   * How far ahead of us the newest reading is dated, in ms (#308). Non-zero means
+   * the pump's clock is running fast, so the age of the data **cannot be
+   * measured** — the verdict becomes `degraded` rather than a clamped-to-zero
+   * `ok`. Optional so existing callers keep compiling; omitting it restores the
+   * defect where `/healthz` reported a fresh feed for a reading dated in the
+   * future while the data-age gauge and the watchdog both knew better.
+   */
+  futureSkewMs?: number;
+  /**
    * Epoch ms of the newest reading the bridge holds. Optional so existing
    * callers keep compiling, but omitting it restores the defect this field was
    * added to fix: `/healthz` reported `ok` on a bridge that was fetching
@@ -95,6 +104,14 @@ export interface HealthReport {
    */
   dataAgeSeconds: number | null;
   /**
+   * How far ahead of us the newest reading is dated, in seconds; `0` when the
+   * clock is sane (#308). A non-zero value forces `status: "degraded"` because
+   * the age of the data cannot be measured — `dataAgeSeconds` would otherwise be
+   * a clamped `0` that reads as perfectly fresh. Non-zero here with
+   * `dataAgeSeconds: 0` is the signature of a pump whose clock is running fast.
+   */
+  futureSkewSeconds: number;
+  /**
    * Age in seconds when the verdict is `stale`; null otherwise. This is the
    * OLDER of the fetch age and the data age — the figure the verdict was
    * actually made on.
@@ -140,8 +157,31 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
   const ageMs =
     fetchAgeMs === null ? null : readingAgeMs === null ? fetchAgeMs : Math.max(fetchAgeMs, readingAgeMs);
 
+  /**
+   * ⚠ A future-dated reading must not read as `ok` (#308, second half).
+   *
+   * `newestReadingTimestamp` in the future yields a NEGATIVE age, which
+   * `Math.max(0, …)` clamps to zero — so a pump whose clock runs ahead made
+   * `/healthz` report a perfectly fresh feed while the data-age gauge climbed
+   * and the stale watchdog was gated on its own skew path. Two consumers of one
+   * fact disagreed.
+   *
+   * The honest report is not "stale": a feed 2 h ahead of us has not stopped
+   * publishing, and calling it stale would fire on every live feed behind a fast
+   * pump clock — the exact false positive the filter's 26 h bound exists to
+   * avoid. It is `degraded`, because the bridge genuinely cannot measure the age
+   * of a reading dated in the future, and `degraded` is the documented "I have
+   * no opinion" state. The skew is surfaced numerically so the operator can see
+   * WHY the opinion is missing.
+   */
+  const futureSkewMs =
+    typeof status.futureSkewMs === 'number' && Number.isFinite(status.futureSkewMs)
+      ? Math.max(0, status.futureSkewMs)
+      : 0;
+
   let verdict: HealthVerdict;
   if (status.circuitOpen || ageMs === null) verdict = 'degraded';
+  else if (futureSkewMs > 0) verdict = 'degraded';
   else if (ageMs > thresholdMs) verdict = 'stale';
   else verdict = 'ok';
 
@@ -155,6 +195,9 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
     circuitOpen: status.circuitOpen,
     lastSuccessAgeSeconds: fetchAgeMs === null ? null : Math.floor(fetchAgeMs / 1000),
     dataAgeSeconds: readingAgeMs === null ? null : Math.floor(readingAgeMs / 1000),
+    // Surfaced so a `degraded` verdict caused by a fast pump clock is
+    // distinguishable from one caused by having no data at all.
+    futureSkewSeconds: Math.floor(futureSkewMs / 1000),
     staleForSeconds: verdict === 'stale' ? ageSec : null,
     staleThresholdSeconds: Math.floor(thresholdMs / 1000),
   };
@@ -188,6 +231,7 @@ export function startObserveServer(opts: ObserveServerOptions): http.Server {
           circuitOpen: false,
           lastSuccessAgeSeconds: null,
           dataAgeSeconds: null,
+          futureSkewSeconds: 0,
           staleForSeconds: null,
           staleThresholdSeconds: DEFAULT_STALE_THRESHOLD_MS / 1000,
         };

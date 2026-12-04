@@ -127,6 +127,29 @@ const planned = [];
 /** Collect (file, newContent) without writing, so --dry-run is the same code path. */
 const stage = (rel, next) => planned.push([rel, next]);
 
+// .release-please-manifest.json — release-please's record of the LAST RELEASED
+// version. It is not cosmetic: release-please computes the next version from it,
+// so a stale manifest proposes a version that already has a tag.
+//
+// It was stale in practice. v0.5.8 was tagged (fdba31b) and published while this
+// file still read 0.5.7, because the bump touched `package.json` and nothing else
+// — and `release.yml` only verifies a tag, it never writes here. Nothing caught
+// it either: `check-version-sync.mjs` read package.json, the lockfile, the HA
+// config, the Dockerfile and the CHANGELOG, but not this. Issue #329.
+//
+// Staged BEFORE the lockfile so that a later failure leaves the manifest
+// un-staged rather than bumped with no code to match.
+{
+  const text = read('.release-please-manifest.json');
+  const next = replaceOnce(
+    '.release-please-manifest.json',
+    text,
+    /("\.\/?"[ \t]*:[ \t]*")[^"]+(")/,
+    `$1${target}$2`,
+  );
+  stage('.release-please-manifest.json', next);
+}
+
 // package.json — the manifest's own version.
 {
   const text = read(pkgPath);

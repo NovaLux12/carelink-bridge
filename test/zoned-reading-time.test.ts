@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { transform, fixedOffsetZoneMs } from '../src/transform/index.js';
 
 /**
@@ -71,6 +72,97 @@ describe('zoned reading time (host-independent)', () => {
   it('handles an unknown IANA zone without throwing', () => {
     expect(() => at('Nov 8, 2026 01:30:00', 'Not/AZone')).not.toThrow();
   });
+});
+
+describe('mixed provenance: a zoneless reading beside an ABSOLUTE clock (#307)', () => {
+  /**
+   * A zoneless wall clock must not bind to the HOST zone.
+   *
+   * The error CANCELS when the anchor is also zoneless — `Date.parse` makes the
+   * same host-zone mistake on both strings, and subtracting one from the other
+   * removes it. That is the live shape, and measured output is identical under
+   * Europe/London and Asia/Tokyo, so that case is deliberately untouched.
+   *
+   * It does NOT cancel when the anchor is ABSOLUTE (numeric epoch, or an ISO
+   * string carrying `Z`/`±HH:MM`): then the offset carries no host-zone error,
+   * and the reading's host-bound parse leaks the host zone straight into the
+   * published instant. Measured pre-fix on the payload below: `08:35:00Z` on a
+   * London host, `00:35:00Z` on Tokyo — nine hours apart, same bytes.
+   *
+   * Asserted by RUNNING the transform in child processes under both TZs and
+   * comparing, so the test fails on any host rather than only on the non-UK
+   * ones, plus an absolute pin so a fix that made both agree on the WRONG
+   * instant is caught too.
+   */
+  const PROBE = `
+import { transform } from ${JSON.stringify(new URL('../src/transform/index.js', import.meta.url).href)};
+const base = (o) => ({
+  conduitMedicalDeviceInRange: true, conduitInRange: true, conduitSensorInRange: true,
+  calibStatus: 'LESS_THAN_TWELVE_HRS', medicalDeviceFamily: 'NGP',
+  sensorState: 'NORMAL', medicalDeviceBatteryLevelPercent: 100,
+  conduitBatteryLevel: 100, conduitBatteryStatus: 'FULL',
+  sensorDurationHours: 91, timeToNextCalibHours: 11, lastSGTrend: 'NONE',
+  bgUnits: 'MGDL', bgunits: 'MGDL', clientTimeZoneName: 'Europe/London', ...o,
+});
+const sg = (v, t) => ({ sg: v, datetime: t, version: 1, timeChange: false, kind: 'SG' });
+const tail = { sg: 0, kind: 'SG', datetime: '', version: 1, timeChange: false };
+const server = Date.parse('2026-10-14T08:36:00Z');
+const cases = {
+  mixedIsoAnchor: base({
+    sMedicalDeviceTime: '2026-10-14T07:36:00Z',
+    currentServerTime: server,
+    lastMedicalDeviceDataUpdateServerTime: server,
+    sgs: [sg(120, '2026-10-14T08:35:00'), tail],
+  }),
+  mixedNumericAnchor: base({
+    lastConduitDateTime: Date.parse('2026-10-14T07:36:00Z'),
+    lastConduitUpdateServerTime: server,
+    sgs: [sg(120, '2026-10-14T08:35:00'), tail],
+  }),
+  liveZonelessAnchor: base({
+    sMedicalDeviceTime: '2026-10-14T07:36:00',
+    currentServerTime: server,
+    lastMedicalDeviceDataUpdateServerTime: server,
+    sgs: [sg(120, '2026-10-14T08:35:00'), tail],
+  }),
+};
+const out = {};
+for (const [k, p] of Object.entries(cases)) out[k] = transform(p, 24).entries[0]?.dateString;
+console.log(JSON.stringify(out));
+`;
+
+  function underTz(tz: string): Record<string, string> {
+    const stdout = execFileSync(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', PROBE],
+      { encoding: 'utf8', timeout: 30_000, env: { ...process.env, TZ: tz } },
+    );
+    return JSON.parse(stdout.trim().split('\n').pop() as string);
+  }
+
+  it('produces IDENTICAL instants under Europe/London and Asia/Tokyo', () => {
+    const london = underTz('Europe/London');
+    const tokyo = underTz('Asia/Tokyo');
+    expect(tokyo).toEqual(london);
+  }, 60_000);
+
+  it('dates the mixed-provenance reading to the payload zone, not the host', () => {
+    const london = underTz('Europe/London');
+    // 08:35 local in Europe/London on 14 Oct is BST (+1) = 07:35Z; the clock
+    // pair says the pump is 1 h behind the server, so +1 h → 08:35Z.
+    expect(london['mixedIsoAnchor']).toBe('2026-10-14T08:35:00.000Z');
+    expect(london['mixedNumericAnchor']).toBe('2026-10-14T08:35:00.000Z');
+  }, 60_000);
+
+  it('leaves the live zoneless-anchor shape alone (its error cancels)', () => {
+    // Both strings are zoneless, so the host-zone error cancels in the
+    // subtraction and the result was ALREADY host-independent. Pinned so a fix
+    // cannot "correct" a case that was never wrong.
+    const london = underTz('Europe/London');
+    const tokyo = underTz('Asia/Tokyo');
+    expect(london['liveZonelessAnchor']).toBe('2026-10-14T09:35:00.000Z');
+    expect(tokyo['liveZonelessAnchor']).toBe(london['liveZonelessAnchor']);
+  }, 60_000);
 });
 
 describe('no clientTimeZoneName — UTC fallback, not host', () => {

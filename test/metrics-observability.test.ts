@@ -12,6 +12,7 @@ import {
   incUploadFailure,
   incTokenRefresh,
   setNewestReading,
+  setReadingFutureSkewUntil,
   setStale,
   renderPrometheus,
   reset,
@@ -78,6 +79,53 @@ describe('carelink_data_age_seconds', () => {
     setNewestReading(Date.now() - 60_000);
     reset();
     expect(lineFor('carelink_data_age_seconds ')).toBe('carelink_data_age_seconds -1');
+  });
+});
+
+/**
+ * #308: the age gauge clamps at 0, so a future-dated reading is otherwise
+ * indistinguishable from a perfect feed. This is the separate series that makes
+ * the fault visible.
+ */
+describe('carelink_reading_future_skew_seconds', () => {
+  it('is a gauge, always present, 0 when the reading is not future-dated', () => {
+    expect(typeOf('carelink_reading_future_skew_seconds')).toBe('gauge');
+    expect(lineFor('carelink_reading_future_skew_seconds ')).toBe(
+      'carelink_reading_future_skew_seconds 0',
+    );
+  });
+
+  it('reports the skew in whole seconds and clears on reset', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-14T12:00:00Z'));
+    // The reading is dated 2 h ahead: the gauge reports the remaining skew in
+    // seconds, derived from the instant rather than stored as a duration.
+    setReadingFutureSkewUntil(Date.parse('2026-11-14T14:00:01.500Z'));
+    expect(lineFor('carelink_reading_future_skew_seconds ')).toBe(
+      'carelink_reading_future_skew_seconds 7201',
+    );
+    reset();
+    expect(lineFor('carelink_reading_future_skew_seconds ')).toBe(
+      'carelink_reading_future_skew_seconds 0',
+    );
+  });
+
+  it('decays as wall time catches up, rather than reporting a fault for ever', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-14T12:00:00Z'));
+    setReadingFutureSkewUntil(Date.parse('2026-11-14T14:00:00Z'));
+    expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(7200);
+    vi.setSystemTime(new Date('2026-11-14T13:00:00Z'));
+    expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(3600);
+    vi.setSystemTime(new Date('2026-11-14T15:00:00Z'));
+    expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(0);
+  });
+
+  it('ignores a non-finite instant rather than emitting a nonsense gauge', () => {
+    setReadingFutureSkewUntil(Number.NaN);
+    expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(0);
+    setReadingFutureSkewUntil(null);
+    expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(0);
   });
 });
 

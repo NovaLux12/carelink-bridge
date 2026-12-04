@@ -2,8 +2,11 @@
 
 ## Status
 
-Proposed (2026-11-28). Supersedes the single-high-water-mark behaviour that
-`src/filter.ts` has carried since it was written, while keeping its three
+**Accepted and implemented, 2026-11-28** (status corrected 2026-12-04: the
+implementation shipped and `ARCHITECTURE.md` documents it as the live
+mechanism; `src/filter.ts` exports `DEFAULT_FORWARD_WINDOW_MS` and the
+`commit()` path). Supersedes the single-high-water-mark behaviour that
+`src/filter.ts` had carried since it was written, while keeping its three
 named protections.
 
 ## Context

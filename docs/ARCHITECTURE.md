@@ -97,10 +97,12 @@ src/
 
 ### Where to start as a new contributor
 
-1. `src/main.ts` — the **fetch loop**. 382 lines, eight top-level
-   functions (`persistState`, `fireStaleWebhook`, `checkStale`,
-   `handleShutdown`, `sleep`, `uploadIfNew`, `requestLoop`,
-   `ensureLogin`), the whole top-level flow. Read this first.
+1. `src/main.ts` — the **fetch loop**. ~585 lines, six top-level
+   functions (`persistState`, `checkStale`, `isShuttingDown`, `uploadIfNew`,
+   `requestLoop`, `ensureLogin`), the whole top-level flow. Read this first.
+   Three things that used to live here were extracted and must not be
+   re-inlined: `sleep` (`src/sleep.ts`), `fireStaleWebhook`
+   (`src/stale-webhook.ts`) and `handleShutdown` (`src/shutdown.ts`).
 2. `src/carelink/client.ts` — the **CareLinkClient class**. The
    `fetch()` method is the entry point; `authenticate()` is the
    refresh logic; the private `fetchAsCarepartner` / `fetchAsPatient`
@@ -195,7 +197,7 @@ duplicate; committing early bought nothing and cost the data.
 
 The consequence for restarts is unchanged in practice: on restart the
 set is empty, so the bridge re-uploads the last `CARELINK_SGV_LIMIT`
-(24) SGVs and Nightscout de-duplicates by `date+sgv`. So a restart costs
+(288) SGVs and Nightscout de-duplicates by `date+sgv`. So a restart costs
 at most one duplicate upload, not duplicate entries in Nightscout.
 
 **The filter holds one assumption it did not hold before:** `timeFn`
@@ -935,7 +937,7 @@ Two non-obvious loaders in `src/config.ts`:
 
 ## Test architecture
 
-The suite is **56 files** in `test/`, one per source module plus the
+The suite is **79 files / ~1,272 tests** in `test/`, one per source module plus the
 cross-module files (`client-circuit.test.ts`, `stale-data.test.ts`,
 `integration.test.ts`) that pin behaviour which only exists in the
 wiring. The test runner is `vitest run` (CI's `ci` job runs the matrix on
@@ -980,6 +982,7 @@ a non-Linux host, because the atomic-write bugs were platform-specific.
 | `payload-census.test.ts` | `payloadCensus()` against a predicted 780G payload, plus the shipped shield/PLGM/alarm vocabulary constants |
 | `payload-gate.test.ts` | The fetch-loop gate accepts v13 `display/message` (no `lastMedicalDeviceDataUpdateServerTime`) — it previously rejected the payload `transform()` turned into 2 entries + 1 devicestatus + 1 treatment |
 | `persistent-state.test.ts` | `state.json` persistence: fresh default when the file is missing, tracked fields round-trip, mode 0600 write + read-path tightening, default on corrupt / wrong-shape input, no `.tmp` sidecar left behind, symlink refusal |
+| `poll-cycle.test.ts` | The poll step's decisions: a critical alarm logged and annotated on a payload the staleness gate refused (#321), a trend arrow never attached to a non-newest slot for every sentinel spelling (#313), the LGS onset re-emitted after a failed treatment POST (#310), only the rows Nightscout ECHOED committed (#316), and a changed alarm forwarded at a frozen device clock (#320) |
 | `pump-offset.test.ts` | Quarter-hour offset rounding (regression for whole-hour skew) |
 | `refresh-failure.test.ts` | Permanent vs recoverable refresh failure classification |
 | `retry-policy.test.ts` | Status-aware retry: fail-fast, `Retry-After`, jittered backoff |
@@ -994,7 +997,7 @@ a non-Linux host, because the atomic-write bugs were platform-specific.
 | `urls.test.ts` | `buildUrls` shape, data-host candidates, unknown-server single-host behaviour |
 | `user-info-shape.test.ts` | A 200 from `/patient/users/me` carrying HTML / `[]` / `null` / an error body fails **legibly** instead of returning `{}` as success |
 | `username-source.test.ts` | `accountUsername()` prefers server-reported username over `.env` |
-| `zoned-reading-time.test.ts` | CareLink wall-clock strings are bound to the payload's `clientTimeZoneName`, not the host zone (identical instants under any `TZ`) |
+| `zoned-reading-time.test.ts` | CareLink wall-clock strings are bound to the payload's `clientTimeZoneName` **when the payload's clock anchor is absolute** — identical instants under any `TZ` (#307). ⚠ When the anchor is *itself* zoneless the old host-bound parse is deliberately kept, because the two offsets cancel; that case was never wrong in a way a user could observe. |
 
 ### Fixture strategy
 

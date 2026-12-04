@@ -81,7 +81,7 @@ The service loads `~/carelink-bridge/.env` (via `EnvironmentFile=`; the unit use
 | `CARELINK_CIRCUIT_COOLDOWN_S` | no | `60` | Seconds the circuit stays open |
 | `CARELINK_METRICS_PORT` | no | `0` | `0` = disabled (no listener). A non-zero port starts the **loopback-only** `/healthz` + `/metrics` server on `127.0.0.1` |
 | `CARELINK_DATA_PATH` | no | `auto` | Which data route to use: `auto` (display/message, then the legacy chain), `cumulus` (display/message only), `legacy` (never call display/message — pre-v0.3 behaviour) |
-| `CARELINK_APP_VERSION` | no | `3.8.0` | `appVersion` sent in the display/message request body. Must be ≥ `3.7`; older values get `206 Upgrade application` and no data. Overridable because it is a server-side gate that can move |
+| `CARELINK_APP_VERSION` | no | `3.8.0` | `appVersion` sent in the display/message request body. **There is no version floor** — measured 2026-12-04 a live account accepted `3.6.9` through `99.0.0` and an absent field. A `206 Upgrade application` means the **route** was retired, not the version; raising this value cannot fix it (#326) |
 | `CARELINK_ASSUME_TIMEZONE` | no | blank (falls back to UTC) | IANA zone (e.g. `Europe/London`) used when CareLink sends a timestamp with no `clientTimeZoneName`. Without it such readings are read as UTC and every value is offset |
 
 Values verified against `src/config.ts`, `src/carelink/client.ts`,
@@ -169,7 +169,7 @@ four rows after the unauthenticated ones:
 |-----|---------|
 | `CareLink token (deep)` | Can this installation authenticate at all? A missing or unrecoverable token is a `✗`. |
 | `CareLink account (/users/me)` | The account's **role**, and whether the account's own country (token claim + `/users/me`) is served by the region `MMCONNECT_SERVER` selects. |
-| `CareLink data (display/message)` | A real data call: names `204` (wrong role/patientId), `206 Upgrade application` (app version below the server's 3.7 floor), a 401/403 (region/track), and reports **which endpoint generation answered**. |
+| `CareLink data (display/message)` | A real data call: names `204` (wrong role/patientId), `206 Upgrade application` (**a retired route, not a version floor** — the row re-issues the request once at a high `appVersion` and reports whether the answer moved), a 401/403 (region/track), and reports **which endpoint generation answered**. |
 | `CareLink newest SGV` | The newest reading's age, against the same 20-minute constant `transform()` refuses on — this is the only check that can see **stale but 200**. |
 
 `--deep --write-test` adds `Nightscout write test`: it writes **one** throwaway
@@ -260,7 +260,7 @@ a sibling service in `deploy/nightscout-docker-compose.yml`.
 > Supervised install — a plain `homeassistant/home-assistant` container cannot
 > run them. The app in `carelink_bridge/` exists for HA OS / Supervised users
 > only, and is `experimental`: it has never been installed against a real
-> Supervisor. See [ADR 0010](../docs/adr/0010-home-assistant-add-on-is-packaging-only.md)
+> Supervisor. See [ADR 0011](../docs/adr/0011-home-assistant-add-on-is-packaging-only.md)
 > and `carelink_bridge/DOCS.md`. Nothing below changes.
 
 **Inside the image, use the `:dist` scripts.** The runtime stage runs
@@ -315,10 +315,10 @@ npm run login           # host only; writes ~/carelink-bridge/logindata.json
 #     on a Raspberry Pi). Pin a version rather than `latest` if the deployment
 #     matters to you: `latest` is only ever minted by a release tag, so it does
 #     not move on a manual rebuild, but it does move when the next release is cut.
-docker pull ghcr.io/novalux12/carelink-bridge:0.4.2
+docker pull ghcr.io/novalux12/carelink-bridge:0.5.9
 docker run -d --name carelink-bridge --env-file .env \
   -e CARELINK_STATE_FILE=/data/state.json -v carelink-data:/data \
-  ghcr.io/novalux12/carelink-bridge:0.4.2
+  ghcr.io/novalux12/carelink-bridge:0.5.9
 #     …or build it locally if you want to run a commit that has no release.
 # docker build -t carelink-bridge .
 # docker run -d --name carelink-bridge --env-file .env \

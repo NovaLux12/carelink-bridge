@@ -1,0 +1,17 @@
+# Routes a reporter to the right channel BEFORE a blank form opens.
+#
+# Without this, `blank_issues_enabled` defaults to true and a stranger can file an
+# empty issue — and the most likely thing to paste into one is a log excerpt
+# containing their own CareLink credentials. The templates already say all three of
+# these things in prose; this puts them where GitHub shows them first.
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability — do NOT open a public issue
+    url: https://github.com/NovaLux12/carelink-bridge/security/advisories/new
+    about: Private advisory channel. A public issue is not a reporting route for a vulnerability.
+  - name: Medtronic changed something (vendor drift, new endpoint, retirement)
+    url: https://github.com/NovaLux12/carelink-api-research/issues/new
+    about: Vendor observations belong in the research repo; this one tracks the bridge's own defects.
+  - name: Usage question, or "is this working for me?"
+    url: https://github.com/NovaLux12/carelink-bridge/discussions
+    about: Ask here instead of opening an issue.

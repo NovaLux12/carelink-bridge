@@ -1,5 +1,6 @@
 import type { AxiosInstance } from 'axios';
 import * as logger from '../logger.js';
+import { cumulusSiblingGeneration } from './urls.js';
 import type {
   CareLinkData,
   CareLinkPatientLink,
@@ -24,7 +25,11 @@ import type {
  *   - CarlosJPV/carelink-cumulus-bridge documents the same route and records
  *     that without `appVersion` + `os` in the BODY the server answers
  *     `206 {"message":"Upgrade application"}` and never returns data. Header
- *     variants were tried and rejected there.
+ *     variants were tried and rejected there. THIRD-PARTY and plane-specific:
+ *     a live probe on 2026-12-04 sent the same body at appVersion 3.6.9 through
+ *     99.0.0 and with the field absent, and got 200 + a full envelope every
+ *     time (see DEFAULT_APP_VERSION). The 206 is a route signal here — see
+ *     CumulusRouteRetiredError.
  *   - The same source reports `HTTP 204` = authenticated but nothing to send
  *     (wrong role or wrong patientId), which is the classic "login works, zero
  *     data" symptom on an Instinct.
@@ -49,12 +54,22 @@ import type {
  *   - discovery PATH segment (`/discover/android/{X}`): `3.6`–`3.8` → cumulus
  *     v13; `3.9`+ → legacy v2 config with NO Auth0. Bumping this to "be
  *     current" silently downgrades the API. Pinned separately in discovery.ts.
- *   - request BODY `appVersion`: must be **>= 3.7**; no upper bound. `3.6.9`
- *     and below return `206 {"message":"Upgrade application"}` and no data.
+ *   - request BODY `appVersion`: **no gate was observed on the v13 route.**
+ *     Measured 2026-12-04 against a live GB 780G account: `3.6.9`, `3.7`,
+ *     `3.8.0`, `4.0.0`, `10.0.0`, `99.0.0` and an ABSENT field all returned
+ *     200 with a full 64-key `patientData` envelope, byte-identical except
+ *     `currentServerTime`. The earlier "must be >= 3.7 or you get 206" claim
+ *     came from a third-party client (CarlosJPV/carelink-cumulus-bridge) and
+ *     named a different plane (cumulus v2); it is not refuted in general, but
+ *     it does NOT hold here. It is recorded as third-party-reported, not as
+ *     measured truth for this route.
  *
  * xDrip sends `3.8.0`; CarlosJPV sends `3.8`. Both are reported working, so
- * the minor form is not load-bearing — the field's PRESENCE and its floor are.
- * Overridable because this is a server-side gate that can move without notice.
+ * the minor form is not load-bearing. The field stays in the body because the
+ * route is documented to want it and removing it would be an unmeasured change
+ * — not because a floor has been observed.
+ *
+ * See {@link CumulusRouteRetiredError} for what a 206 actually means.
  */
 const DEFAULT_APP_VERSION = '3.8.0';
 
@@ -66,11 +81,13 @@ function appVersion(): string {
 /**
  * The `appVersion` this process would send in the request body.
  *
- * Exported for `doctor --deep` (issue #145): the 206 rejection is a *body
- * floor* ("must be >= 3.7"), so a diagnosis that does not say which value was
- * sent cannot distinguish "Medtronic raised the floor" from "this box has a
- * stale CARELINK_APP_VERSION pinned in .env". Reporting it is the difference
- * between a named error and a named error plus its cause.
+ * Exported for `doctor --deep` (issue #145). Before #326 this was justified as
+ * "the 206 is a body floor, so report which value was sent" — that premise is
+ * now known to be false on this route (no floor was observed; see the
+ * DEFAULT_APP_VERSION comment). It is still exported, for a narrower reason: the
+ * retired-route message quotes the value that was sent, so a reader can see for
+ * themselves that it was not the variable. Reporting it is the difference
+ * between a named error and a named error that pre-empts the wrong fix.
  */
 export function cumulusAppVersion(): string {
   return appVersion();
@@ -87,52 +104,191 @@ export interface CumulusResponse {
 }
 
 export class CumulusHttpError extends Error {
+  /**
+   * Axios-SHAPED response, attached deliberately.
+   *
+   * `retry-policy.ts` (`decideRetry`) and the fetch loop in `client.ts` read
+   * `error.response.status` to classify an attempt. Before this field existed,
+   * errors thrown by this module were not axios rejections, so the policy saw
+   * `response === undefined` and treated every one of them as an unknown local
+   * exception. Attaching the shape makes the status READABLE to that code —
+   * which is all the old class comment ever promised. It does not make a 206
+   * retryable: 206 sits in the 2xx band, so `decideRetry` still returns
+   * `fail-fast / unknown-error`, and that is the correct outcome for a
+   * withdrawn route. The field is there so the status is not invisible, not
+   * so that policy changes its mind.
+   */
+  readonly response: {
+    status: number;
+    data: unknown;
+    headers: Record<string, string>;
+  };
+
   constructor(
     message: string,
     readonly status: number,
     readonly body: unknown,
+    headers: Record<string, string> = {},
   ) {
     super(message);
     this.name = 'CumulusHttpError';
+    this.response = { status, data: body, headers };
   }
 }
 
 /**
- * The server refused to serve data because the declared app version is too old.
+ * Which of the two DIFFERENT failures the word "upgrade" is being used for.
  *
- * WHY THIS IS NAMED (issue #145). Before this, `206 {"message":"Upgrade
- * application"}` fell through the generic "rejected the request" branch, so the
- * one failure whose cause is *in this repo's configuration* (`CARELINK_APP_VERSION`
- * pinned below the server's floor) was indistinguishable in a log from a
- * transient vendor rejection. The five likely failures the project lists are
- * greppable by name and this was the only one that was not.
+ * `route-retired`     — a 206. Measured 2026-12-04: the v11 path answers
+ *                       `206 {"message":"Upgrade application"}` identically at
+ *                       `appVersion` 3.8.0 AND 10.0.0, byte for byte. A version
+ *                       gate clears when the declared version is raised; this
+ *                       does not move, so the status is about the ROUTE being
+ *                       withdrawn, not about the version being too low.
+ * `version-rejected`  — the same words on any other status (measured shapes:
+ *                       400). A genuine version floor is a testable claim and
+ *                       this branch has NOT been tested against it, so it must
+ *                       not borrow the retired-route diagnosis, and it must
+ *                       not report itself as a 206.
+ */
+export type CumulusUpgradeKind = 'route-retired' | 'version-rejected';
+
+/**
+ * The server said "upgrade application".
  *
- * Extends `CumulusHttpError` on purpose: every existing caller that catches the
- * parent still catches this, and the status/body stay attached for the retry
- * policy (`retry-policy.ts` keys off `error.response.status`, not this class).
+ * Two subclasses, because the two cases need opposite operator actions and the
+ * old single class could only give the version advice — which is inert for a
+ * retired route (issue #326). This class is the VERSION-REJECTED case; it
+ * keeps whatever status the server actually sent, so a 400 stays a 400.
  */
 export class CumulusUpgradeRequiredError extends CumulusHttpError {
   constructor(
     message: string,
     readonly sentAppVersion: string,
     body: unknown,
+    status = 400,
+    readonly kind: CumulusUpgradeKind = 'version-rejected',
   ) {
-    super(message, 206, body);
+    super(message, status, body);
     this.name = 'CumulusUpgradeRequiredError';
   }
 }
 
 /**
- * Does this 206 body say "upgrade your client"?
+ * The route this client called has been retired — the words say "upgrade", the
+ * status says 206, and no appVersion will change it.
  *
- * Two signals, because the reference clients record both: the status is 206 and
- * the body carries `message: "Upgrade application"`. Matching the message as
- * well as the status means a *different* 206 (a partial-content answer, which
- * would be a transport-level bug rather than an app-version gate) is not
- * mislabelled as a version problem.
+ * Subclass of `CumulusUpgradeRequiredError` on purpose: every caller that
+ * catches the named class (doctor, and any operator muscle memory from #145)
+ * still catches this one, and `instanceof CumulusHttpError` still holds. What
+ * changes is the NAME and the advice: this one tells the operator not to touch
+ * `CARELINK_APP_VERSION`, and says the base URL has moved instead.
  */
-function isUpgradeRequired(status: number, message: string): boolean {
-  return status === 206 || /upgrade/i.test(message);
+export class CumulusRouteRetiredError extends CumulusUpgradeRequiredError {
+  constructor(message: string, sentAppVersion: string, body: unknown, status = 206) {
+    super(message, sentAppVersion, body, status, 'route-retired');
+    this.name = 'CumulusRouteRetiredError';
+  }
+}
+
+/**
+ * Operator-facing advice for the RETIRED-ROUTE case, in one place so the
+ * thrown error and doctor's data row cannot drift apart (the drift is what
+ * produced the duplicated wrong advice this issue is about).
+ *
+ * `probe` is doctor's distinguishing test: the same request re-issued at a high
+ * `appVersion`. When present the advice stops being a claim and states what
+ * that test measured.
+ */
+export function cumulusRouteRetiredAdvice(args: {
+  sentAppVersion: string;
+  baseUrl?: string;
+  /** The v12 URL the same base would become, when computable. */
+  fallbackUrl?: string;
+  probe?: { appVersion: string; status: number; identical: boolean };
+}): string {
+  const { sentAppVersion, baseUrl, fallbackUrl, probe } = args;
+  const where = baseUrl ? ` from ${baseUrl}` : '';
+  let probeLine: string;
+  if (!probe) {
+    probeLine =
+      `A version floor is a testable claim, and it has already been tested: v11 answers this exact ` +
+      `33-byte body at appVersion "3.8.0" AND at "10.0.0", byte for byte (measured 2026-12-04). ` +
+      `Raising the declared version does not clear it, so there is no floor here to satisfy.`;
+  } else if (probe.identical) {
+    probeLine =
+      `This run tested that claim: the same request at appVersion "${probe.appVersion}" answered ` +
+      `HTTP ${probe.status} with a byte-identical body, so raising the declared version does not ` +
+      `clear it. There is no floor here to satisfy.`;
+  } else {
+    probeLine =
+      `This run tested that claim: the same request at appVersion "${probe.appVersion}" answered ` +
+      `HTTP ${probe.status} — a DIFFERENT answer. That is the signature of a real version gate, ` +
+      `not of a withdrawn route; read the change before acting on it.`;
+  }
+  const fallbackLine = fallbackUrl
+    ? `The v12 equivalent of that URL is ${fallbackUrl} — the same {metadata, patientData} ` +
+      `envelope (measured HTTP 200, 64-key patientData, 288 slots, 2026-12-04), so it needs no ` +
+      `transform change. `
+    : `v12 serves the identical {metadata, patientData} envelope (measured HTTP 200, 64-key ` +
+      `patientData, 288 slots, 2026-12-04) and would need no transform change. `;
+  return (
+    `display/message answered HTTP 206 "Upgrade application"${where} — this is a RETIRED ROUTE, ` +
+    `not a rejected appVersion (request body appVersion="${sentAppVersion}"). ` +
+    `The path this process called has been withdrawn. ` +
+    probeLine +
+    ` Do not change CARELINK_APP_VERSION: it cannot affect this answer, and changing it burns the ` +
+    `one obvious action on a restart that returns the same 206. ` +
+    `Remedy: the route has moved, so a code or config change to the data base URL is needed. ` +
+    fallbackLine +
+    `But there is NO environment variable to point this process at it: the base URL is taken from ` +
+    `baseUrlCumulus in the VENDOR's discovery document, which is not ours to edit and is cached for ` +
+    `the process lifetime. Switching to v12 therefore needs a code change in ` +
+    `CareLinkClient.resolveCumulusBase() — not an env var, and not a restart.`
+  );
+}
+
+/**
+ * Operator-facing advice for the VERSION-REJECTED case: the same words on a
+ * non-206 status. Honest about the fact that this branch has not been measured,
+ * and gives the operator the test that distinguishes it from a retired route.
+ */
+export function cumulusVersionRejectedAdvice(args: {
+  status: number;
+  sentAppVersion: string;
+}): string {
+  return (
+    `display/message answered HTTP ${args.status} "Upgrade application" — the server asked for an ` +
+    `upgraded client, but NOT with the 206 that a withdrawn route produces; this error keeps the ` +
+    `status the server actually sent (${args.status}), not 206. ` +
+    `A 400 carrying these words may be a genuine version rejection on another plane, and it is a ` +
+    `testable claim: raise CARELINK_APP_VERSION (e.g. 99.0.0), re-run the failing call, and see ` +
+    `whether the status or body changes. If it clears, this IS a version gate and the raised value ` +
+    `is the remedy. If the answer is byte-identical, the version is not the variable — the route ` +
+    `or the request body is — and no CARELINK_APP_VERSION change will help. ` +
+    `Sent appVersion="${args.sentAppVersion}".`
+  );
+}
+
+/**
+ * Does this rejection say "upgrade your client"?
+ *
+ * The BODY is the signal, on any status. The 206 status alone is NOT: a 206
+ * without these words is a partial-content answer, which is a transport-level
+ * bug and must not be diagnosed as a version or route problem. And a status of
+ * 206 alone must never be assumed, because a 400 can carry the same words.
+ */
+function isUpgradeRequired(_status: number, message: string): boolean {
+  return /upgrade/i.test(message);
+}
+
+/**
+ * Classify a rejection that carries upgrade language. The STATUS decides which
+ * kind of failure it is — 206 is the retired route, anything else is a
+ * version-rejection claim that has to be proved.
+ */
+export function cumulusUpgradeKind(status: number): CumulusUpgradeKind {
+  return status === 206 ? 'route-retired' : 'version-rejected';
 }
 
 /**
@@ -179,11 +335,17 @@ function readingTime(sg: { timestamp?: string; datetime?: string }): number {
  * from an empty account:
  *   - `206 {"message": "…"}` without `patientData` → the server refused
  *   - `204` / empty body → authenticated, nothing to send
+ *
+ * `baseUrlHint` is optional and only used to name the route in the
+ * retired-route message. It is a hint rather than a dependency because the
+ * classification must not change if a caller omits it — the 206 means the same
+ * thing whether or not the URL is known.
  */
 export function unwrapDisplayMessage(
   raw: unknown,
   status: number,
   sentAppVersion: string = appVersion(),
+  baseUrlHint?: string,
 ): CareLinkData {
   const envelope = (raw ?? {}) as CumulusResponse & { message?: string };
 
@@ -204,15 +366,29 @@ export function unwrapDisplayMessage(
       // before it because "Upgrade application" IS also "a message with no
       // patientData", and the generic branch would swallow the one detail that
       // identifies the cause.
+      //
+      // Split again in #326: a 206 is a withdrawn ROUTE (proof in
+      // CumulusRouteRetiredError), anything else is a version-rejection CLAIM
+      // that keeps its own status. Collapsing them was how a 400 grew a
+      // hardcoded 206 and how the version advice reached an operator whose
+      // route had simply moved.
+      if (cumulusUpgradeKind(status) === 'route-retired') {
+        throw new CumulusRouteRetiredError(
+          cumulusRouteRetiredAdvice({
+            sentAppVersion,
+            baseUrl: baseUrlHint,
+            fallbackUrl: cumulusSiblingGeneration(baseUrlHint, 12),
+          }),
+          sentAppVersion,
+          raw,
+          status,
+        );
+      }
       throw new CumulusUpgradeRequiredError(
-        `display/message answered HTTP ${status} "${message}" — the server refused this ` +
-          `client's declared app version (request body appVersion="${sentAppVersion}"). ` +
-          `The floor is 3.7: 3.6.9 and below are refused this way and never return data. ` +
-          `Fix: unset CARELINK_APP_VERSION (default 3.8.0) or set it to a version >= 3.7. ` +
-          `If the sent value is already >= 3.7 the vendor has raised the floor and the ` +
-          `default in src/carelink/cumulus.ts needs bumping.`,
+        cumulusVersionRejectedAdvice({ status, sentAppVersion }),
         sentAppVersion,
         raw,
+        status,
       );
     }
     throw new CumulusHttpError(
@@ -367,5 +543,5 @@ export async function fetchDisplayMessage(
     validateStatus: (s) => s >= 200 && s < 300,
   });
 
-  return unwrapDisplayMessage(resp.data, resp.status);
+  return unwrapDisplayMessage(resp.data, resp.status, appVersion(), deps.baseUrlCumulus);
 }
