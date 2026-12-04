@@ -23,7 +23,7 @@
 # The server binds 127.0.0.1 — the container's own loopback — so no port
 # needs publishing for the healthcheck to work.
 
-FROM node:22-bookworm-slim AS build
+FROM node:26-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -31,7 +31,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
-FROM node:22-bookworm-slim
+FROM node:26-bookworm-slim
 
 # OCI provenance labels. Without these a published image is anonymous: no way
 # to tell which repository, commit or version built it. docker/metadata-action
