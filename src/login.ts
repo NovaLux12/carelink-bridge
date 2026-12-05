@@ -5,8 +5,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import axios, { type AxiosInstance } from 'axios';
-import puppeteer from 'puppeteer-core';
 import qs from 'qs';
+import type { Browser, Page } from 'puppeteer-core';
 import type { LoginData, Auth0SSOConfig, DiscoverResponse } from './types/carelink.js';
 import { writeLoginDataAtomic } from './carelink/token.js';
 import { siblingDataFile, isBundledBuild } from './data-paths.js';
@@ -299,6 +299,34 @@ async function loginViaBrowser(
   const fullUrl = authorizeUrl + '?' + qs.stringify(params);
 
   logger.info('Opening browser window...', { component: 'login' });
+  /**
+   * ⚠ LOADED LAZILY ON PURPOSE.
+   *
+   * `puppeteer-core` is 8.7 MB of a 173 MB install and is needed by exactly one
+   * of three login strategies. Strategy 3 (paste a URL into the terminal) does
+   * not need a browser at all, and that is the strategy a headless box, a
+   * container, or anyone without Chrome will end up on.
+   *
+   * A static `import puppeteer from 'puppeteer-core'` made the module a HARD
+   * requirement for every install and every `npm ci` — including the Docker
+   * image, which ships no Chrome and can therefore never use this path.
+   *
+   * Now the module is `optionalDependencies`: present for most npm users, absent
+   * in the slim image, and the await below is the single point that notices.
+   * Throwing here is correct — the caller already wraps this call in a try/catch
+   * that falls through to the terminal strategy, so a missing module degrades to
+   * a working login rather than a crash.
+   */
+  let puppeteer: typeof import('puppeteer-core').default;
+  try {
+    puppeteer = (await import('puppeteer-core')).default;
+  } catch {
+    throw new Error(
+      'The browser login needs `puppeteer-core`, which is not installed. ' +
+        'Falling back to the terminal URL-paste method — run `npm install puppeteer-core` ' +
+        'if you would rather use a browser window.',
+    );
+  }
   const browser = await puppeteer.launch({
     executablePath: browserPath,
     headless: false,

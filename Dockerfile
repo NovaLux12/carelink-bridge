@@ -50,7 +50,22 @@ ENV NODE_ENV=production
 # Override with `--env CARELINK_METRICS_PORT=0` to run headless.
 ENV CARELINK_METRICS_PORT=8081
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+# ⚠ --omit=optional IS DELIBERATE, AND IT IS SAFE BECAUSE OF THE LAZY IMPORT.
+#
+# `puppeteer-core` is an optionalDependency (8.7 MB of a 38 MB production
+# install, and most of the dependency tree) used by exactly one of three login
+# strategies. This image ships no Chrome, so that strategy can never run here —
+# paying for it in every layer would be pure waste. Measured: 38 MB / 58 packages
+# with it, 5.1 MB / 35 without.
+#
+# This only works because src/login.ts loads it with `await import(...)` inside a
+# try/catch instead of a static import. With a static import the module would
+# fail to LOAD and `doctor`/`login`/the daemon would all be broken in this image.
+# Verified by hiding node_modules/puppeteer-core and importing the built module.
+#
+# Login in a container therefore uses strategy 3 (paste the redirect URL into
+# `docker run -it`), which is the documented path for headless installs.
+RUN npm ci --omit=dev --omit=optional && npm cache clean --force
 COPY --from=build --chown=node:node /app/dist ./dist
 # /app must be writable for state.json (USER node below).
 RUN chown node:node /app
