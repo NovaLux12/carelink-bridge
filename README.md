@@ -119,10 +119,60 @@ private advisory.
 **I want to see what changed recently** —
 [CHANGELOG.md](./CHANGELOG.md). Version history.
 
-## Quick start (one-liner)
+## Quick start — Docker (recommended)
 
-If you already have Node 22.12+ and a CareLink account, this is
-the whole thing:
+**You do not need Node, git, or a build.** Two commands, using the published
+multi-arch image:
+
+```bash
+# 1. Put your settings in a file. Only four lines are required.
+cat > .env <<'EOF'
+CARELINK_USERNAME=your-carelink-username
+CARELINK_PASSWORD=your-carelink-password
+API_SECRET=your-nightscout-api-secret
+NS=https://your-nightscout-site.example.com
+EOF
+chmod 600 .env
+
+# 2. Log in once. This is interactive: it prints a URL, you open it, and paste
+#    the address you land on back into the terminal.
+docker run -it --rm --env-file .env \
+  -v "$PWD":/data \
+  -e CARELINK_STATE_FILE=/data/state.json \
+  ghcr.io/novalux12/carelink-bridge:0.5.9 \
+  node dist/login.js
+```
+
+Then run it. `--env-file` reads the four settings, the volume keeps `state.json`
+and the token across restarts, and `/healthz` answers on `127.0.0.1:8081`:
+
+```bash
+docker run -d --name carelink-bridge --restart unless-stopped \
+  --env-file .env \
+  -v "$PWD":/data \
+  -e CARELINK_STATE_FILE=/data/state.json \
+  -p 127.0.0.1:8081:8081 \
+  ghcr.io/novalux12/carelink-bridge:0.5.9
+
+curl -s localhost:8081/healthz | jq
+```
+
+**Read this before you skip the volume:** `state.json` and `logindata.json` live
+in `/data` here. Without the volume they are destroyed on every recreate, which
+silently resets the accepted-reading watermark and the circuit state, and costs
+you a re-login. The token also has to be re-copied after a recreate if you keep
+it outside the volume.
+
+Pin the tag (`:0.5.9`) rather than using `:latest` — this talks to a
+reverse-engineered vendor API and you want to choose when it changes.
+
+[deploy/README.md](./deploy/README.md) covers the full container options,
+running it next to Nightscout with compose, and the `EBUSY` trap that makes a
+bind-mounted `logindata.json` fail on refresh.
+
+## Quick start — from source
+
+If you would rather run it on the host, you need Node 22.12+:
 
 ```bash
 git clone https://github.com/NovaLux12/carelink-bridge.git
@@ -136,6 +186,11 @@ npm run doctor             # pre-flight check
 npm run login              # one-time OAuth login
 npm start                  # fetch loop
 ```
+
+A source install also gets the **browser login window**, which is friendlier than
+pasting a URL. It needs `puppeteer-core` (installed by default, ~9 MB) and a
+local Chrome. If you would rather skip both, `npm install --omit=optional` and
+login falls back to the terminal method — the bridge works identically either way.
 
 For the full walkthrough, including Node install, .env
 editing, the three login strategies, and troubleshooting,

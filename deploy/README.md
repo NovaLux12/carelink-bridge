@@ -7,7 +7,7 @@ This directory contains everything needed to run `carelink-bridge` as a long-liv
 | Requirement | Why |
 |---|---|
 | Linux with systemd | We install a user-level systemd service |
-| Node.js **22.12** or newer, at **`/usr/bin/node`** | `package.json` declares `engines.node: ">=22.12.0"` (puppeteer-core@25 is a runtime dependency). The shipped unit hardcodes `ExecStart=/usr/bin/node`, so an nvm install at `~/.nvm/…` fails with `status=203/EXEC` — see [Login](#login-npm-run-login) |
+| Node.js **22.12** or newer, at **`/usr/bin/node`** | `package.json` declares `engines.node: ">=22.12.0"`. The shipped unit hardcodes `ExecStart=/usr/bin/node`, so an nvm install at `~/.nvm/…` fails with `status=203/EXEC` — see [Login](#login-npm-run-login) |
 | git | To clone the repo |
 | `loginctl enable-linger $USER` | So the service survives your logout |
 | Outbound HTTPS to `carelink.minimed.{eu,com}` | CareLink OAuth (the Auth0 token endpoints) and the `/patient/*` metadata endpoints |

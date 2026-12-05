@@ -114,9 +114,12 @@ back if you hit a confusing word.
 
 The bridge is written in TypeScript and runs on Node.js. You need
 **Node 22.12 or newer**. (Earlier versions of this guide said Node 20. That
-became wrong on 2026-11-13: `puppeteer-core@25` is now a *runtime* dependency
-and requires Node ≥ 22.12, so `package.json` declares `"node": ">=22.12.0"` and
-the installer refuses to run below it.)
+became wrong on 2026-11-13, when `puppeteer-core@25` entered the tree and
+requires Node ≥ 22.12; `package.json` declares `"node": ">=22.12.0"` and the
+installer refuses to run below it. Note `puppeteer-core` is now an *optional*
+dependency — see below — but the Node floor stands on its own.)
+
+If you are using Docker you do not need Node at all; see the README quick start.
 
 **Check if you already have it.** Open a terminal and type:
 
