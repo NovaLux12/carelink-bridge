@@ -4,7 +4,7 @@
 [![Latest release](https://img.shields.io/github/v/release/NovaLux12/carelink-bridge)](https://github.com/NovaLux12/carelink-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> **Part of [Loopwise Health](https://loopwise.uk)** — open diabetes infrastructure (CareLink bridge, Nightscout MCP, reporting toolkit) plus a Claude-powered layer for briefs, reports, and triage.
+
 
 Sends your Medtronic pump and CGM data to [Nightscout](http://www.nightscout.info/)
 automatically, by logging into Medtronic's CareLink servers and
@@ -63,7 +63,6 @@ meal every poll.
 > Original code by [@domien-f](https://github.com/domien-f).
 > Maintained by [NovaLux12](https://github.com/NovaLux12) while
 > upstream is quiet. PRs and issues welcome here.
-> Part of [Loopwise Health](https://loopwise.uk) — open diabetes infrastructure.
 >
 > This fork includes the BLE device detection fix from
 > [upstream PR #2](https://github.com/domien-f/carelink-bridge/pull/2)
@@ -209,4 +208,4 @@ Service. Using it is at your own risk.
 [MIT](LICENSE)
 
 ---
-*Part of [Loopwise Health](https://loopwise.uk) — research and educational tooling only. Not a medical device, not FDA approved, does not recommend insulin doses. Not affiliated with or endorsed by Medtronic.*
+*Research and educational tooling only. Not a medical device, not FDA approved, does not recommend insulin doses. Not affiliated with or endorsed by Medtronic.*

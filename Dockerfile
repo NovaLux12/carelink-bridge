@@ -40,9 +40,9 @@ FROM node:22-bookworm-slim
 LABEL org.opencontainers.image.title="carelink-bridge" \
       org.opencontainers.image.description="Bridge Medtronic CareLink pump and CGM data to Nightscout" \
       org.opencontainers.image.source="https://github.com/NovaLux12/carelink-bridge" \
-      org.opencontainers.image.url="https://loopwise.uk" \
+      org.opencontainers.image.url="https://github.com/NovaLux12/carelink-bridge" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.vendor="Loopwise Health"
+      org.opencontainers.image.vendor="Nova Lux"
 
 WORKDIR /app
 ENV NODE_ENV=production
