@@ -174,7 +174,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # ⚠ `--repo` IS REQUIRED AND IS NOT REDUNDANT.
+          #
+          # This job deliberately does NOT check out the repository — that is the
+          # whole point of the verify/publish split, since `contents: write` must
+          # never sit in a job that runs `npm ci`. But `gh release create` without
+          # `--repo` tries to resolve the remote from a local git working tree,
+          # finds none, and dies with:
+          #
+          #   failed to run git: fatal: not a git repository ...
+          #
+          # which is exactly how v0.5.9's release failed while `verify` passed and
+          # the tag was fine. `--repo` takes the slug from the environment instead,
+          # so no checkout is needed and the permission split is preserved.
+          #
+          # Verified: `gh release view <tag> --repo <owner/repo>` succeeds from a
+          # directory that is not a git repository at all.
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes-file "${{ runner.temp }}/notes.md" \
             --verify-tag
