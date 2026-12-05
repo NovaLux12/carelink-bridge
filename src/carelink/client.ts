@@ -649,6 +649,23 @@ export class CareLinkClient {
           'staleness gate refuse it',
         { component: 'fetch' },
       );
+      // ⚠ ACCOUNT THIS AS A FAILURE, exactly like the unusable-payload branch
+      // above (#338). Return the payload — there is nothing better to return, and
+      // callers that treat a 200 as usable must not start seeing a throw — but do
+      // NOT let it reset the breaker.
+      //
+      // Every endpoint answered 200 with data that has stopped moving. Without
+      // this, fetch() called `recordSuccess()` on the way out, resetting
+      // `consecutiveFailures` to 0 and closing the breaker, so a vendor backend
+      // frozen at pairing day produced `consecutiveFailures: 0`,
+      // `circuitOpen: false` and `/healthz {status:"ok"}` throughout a total data
+      // outage, polling at full rate with no backoff. The breaker's own contract
+      // is to stop retrying "a host that has nothing to give"; a host serving
+      // six-hour-old data has nothing to give.
+      const opened = this.circuitBreaker.recordFailure();
+      if (opened) {
+        logger.warn('Circuit breaker opened — CareLink is answering 200 with stale payloads');
+      }
       return staleFallback;
     }
 
