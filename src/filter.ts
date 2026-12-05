@@ -119,7 +119,7 @@ export const DEFAULT_FORWARD_WINDOW_MS = 6 * HOUR_MS;
 /** The constant to document; kept as an alias so the window reads naturally. */
 export const BACKFILL_WINDOW_MS = DEFAULT_FORWARD_WINDOW_MS;
 
-export interface RecencyFilterOptions {
+export interface RecencyFilterOptions<T = unknown> {
   /**
    * Clock, injectable so the stall reset can be tested without waiting 30 min.
    * Defaults to `Date.now`.
@@ -137,6 +137,23 @@ export interface RecencyFilterOptions {
   readonly forwardWindowMs?: number;
   /** Names the feed in log lines, e.g. "entries" / "devicestatus". */
   readonly label?: string;
+  /**
+   * Optional CONTENT component of an item's identity (#320).
+   *
+   * The filter's whole model is "has this INSTANT been sent", which is exactly
+   * right for readings — one slot, one value — and wrong for `devicestatus`,
+   * whose identity includes content that does not move with the device clock.
+   * A new `last_alarm` at a frozen clock produced an identical key, so the row
+   * was suppressed and the alarm never reached Nightscout.
+   *
+   * When supplied, an item's identity is `${timestamp}|${contentKey(item)}`
+   * rather than the timestamp alone. Omit it and the filter behaves exactly as
+   * before, which is why the entry feed is unaffected.
+   *
+   * Must be DETERMINISTIC and must not include anything that changes per poll
+   * (a fetch time, a request id) — an unstable key re-sends every poll.
+   */
+  readonly contentKey?: (item: T) => string;
 }
 
 function iso(ms: number): string {
@@ -166,7 +183,7 @@ export interface RecencyFilter<T> {
 
 export function makeRecencyFilter<T>(
   timeFn: (item: T) => number,
-  options: RecencyFilterOptions = {},
+  options: RecencyFilterOptions<T> = {},
 ): RecencyFilter<T> {
   const now = options.now ?? Date.now;
   const maxFutureMs = options.maxFutureMs ?? MAX_FUTURE_SKEW_MS;
@@ -186,7 +203,7 @@ export function makeRecencyFilter<T>(
    * disagreeing — if eviction were tighter than the test, the first poll after
    * eviction would re-post a window, every poll, for ever.
    */
-  const forwarded = new Set<number>();
+  const forwarded = new Map<string, number>();
   /**
    * A floor the stall reset (protection 3) has moved back to the source's own
    * timestamps, or -Infinity when normal windowing applies.
@@ -203,6 +220,14 @@ export function makeRecencyFilter<T>(
    * ordinary window. A `-Infinity` here would make every timestamp forwardable
    * on the first poll, which is the opposite of bounding anything.
    */
+  /**
+   * An item's identity within the filter. Timestamp alone unless a content key
+   * was supplied — see `RecencyFilterOptions.contentKey` (#320).
+   */
+  const contentKey = options.contentKey;
+  const identityOf = (item: T, t: number): string =>
+    contentKey ? `${t}|${contentKey(item)}` : String(t);
+
   let resyncedFloor = Infinity;
   /**
    * Timestamps in (now, now + maxFutureMs] that have ALREADY been forwarded.
@@ -214,7 +239,7 @@ export function makeRecencyFilter<T>(
    * never run ahead of real time. Pruned each poll as time passes the entry, so
    * it holds at most one rolling window of skewed timestamps.
    */
-  const forwardedFuture = new Set<number>();
+  const forwardedFuture = new Map<string, number>();
   /**
    * When the current run of "items returned but nothing newer than anything
    * already forwarded" started, or null when normal progress is being made.
@@ -244,8 +269,8 @@ export function makeRecencyFilter<T>(
     // Prune anything that has aged out of the window, on both sets, so memory
     // is bounded over a 24/7 process. `floor` is the same bound the forwardable
     // test below uses — see the note on `forwarded`.
-    for (const t of forwarded) {
-      if (t < floor) forwarded.delete(t);
+    for (const [key, t] of forwarded) {
+      if (t < floor) forwarded.delete(key);
     }
     // Entries in the future window that real time has now passed are no longer
     // "future": MIGRATE them into the ordinary set, then forget them there
@@ -266,10 +291,10 @@ export function makeRecencyFilter<T>(
     // the ordinary pruning above evicts it on the ordinary window schedule —
     // the migration cannot extend an item's lifetime past `now + forwardWindow`
     // and so cannot grow the set without bound.
-    for (const t of forwardedFuture) {
+    for (const [key, t] of forwardedFuture) {
       if (t <= nowMs) {
-        forwardedFuture.delete(t);
-        forwarded.add(t);
+        forwardedFuture.delete(key);
+        forwarded.set(key, t);
       }
     }
 
@@ -294,7 +319,7 @@ export function makeRecencyFilter<T>(
         // it may be genuine data from a mis-set pump clock — but suppress a
         // repeat of the same instant, which is what keeps the horizon's cap
         // from turning one skewed reading into a permanent re-post.
-        if (forwardedFuture.has(t)) continue;
+        if (forwardedFuture.has(identityOf(item, t))) continue;
         // Same reason as below: committed by the caller, not here (#212).
         out.push(item);
         continue;
@@ -306,7 +331,7 @@ export function makeRecencyFilter<T>(
         tooOld++;
         continue;
       }
-      if (forwarded.has(t)) continue;
+      if (forwarded.has(identityOf(item, t))) continue;
       // NOT recorded here: the caller commits after the transport accepts it
       // (see RecencyFilter.commit / issue #212). Recorded before, a failed POST
       // lost the batch permanently.
@@ -411,9 +436,9 @@ export function makeRecencyFilter<T>(
       // success, so the item is re-offered only while delivery keeps failing,
       // which is the intended retry.
       if (t > nowMs) {
-        if (forwardedFuture.has(t)) continue;
+        if (forwardedFuture.has(identityOf(item, t))) continue;
       } else {
-        if (forwarded.has(t)) continue;
+        if (forwarded.has(identityOf(item, t))) continue;
       }
       resumed.push(item);
     }
@@ -434,8 +459,9 @@ export function makeRecencyFilter<T>(
       if (!Number.isFinite(t)) continue;
       // Same bucket the selection put it in, so a future-dated item is
       // suppressed by the set that owns it.
-      if (t > now()) forwardedFuture.add(t);
-      else forwarded.add(t);
+      const key = identityOf(item, t);
+      if (t > now()) forwardedFuture.set(key, t);
+      else forwarded.set(key, t);
     }
   };
 

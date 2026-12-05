@@ -75,7 +75,20 @@ const filterSgvs = makeRecencyFilter<NightscoutSGVEntry>(item => item.date, {
 });
 const filterDeviceStatus = makeRecencyFilter<NightscoutDeviceStatus>(
   item => new Date(item.created_at).getTime(),
-  { label: 'devicestatus' },
+  {
+    label: 'devicestatus',
+    // #320, the structural half. `created_at` derives only from the device
+    // clock, so a CHANGED alarm at an unchanged clock used to compare equal to
+    // the row already sent and be suppressed. Giving the filter a content
+    // component makes "same instant, different row" a first-class case rather
+    // than something bolted on outside it.
+    //
+    // The key is the row's own deterministic _id plus the alarm, both of which
+    // are stable for a given row and change when the alarm does. It must NOT
+    // include anything computed per poll (a fetch time, a request id) or the
+    // filter becomes a pass-through.
+    contentKey: item => `${item._id ?? ''}|${deviceStatusContentSignature(item)}`,
+  },
 );
 
 // --- Stale-data tracking (seeded from persistent state) ---
