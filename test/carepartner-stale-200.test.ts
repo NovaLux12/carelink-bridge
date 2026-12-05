@@ -132,4 +132,56 @@ describe('the carepartner search continues past a frozen 200', () => {
     // Every candidate was tried; a frozen 200 no longer ends the search.
     expect(axiosInstance.post.mock.calls.length).toBeGreaterThan(1);
   });
+
+  it('#338 a frozen-but-reachable payload counts as a FAILURE, not a success', async () => {
+    // The inverse of the stale-200 fix, and the reason it mattered: returning a
+    // frozen payload is right (there is nothing better to return), but the caller
+    // then called recordSuccess() on the way out, resetting consecutiveFailures
+    // to 0 and closing the breaker. A vendor backend frozen at pairing day
+    // therefore reported a perfectly healthy pipeline — consecutiveFailures 0,
+    // circuitOpen false, /healthz ok — throughout a total data outage, polling at
+    // full rate with no backoff.
+    //
+    // The breaker's contract is to stop retrying "a host that has nothing to
+    // give". A host serving six-hour-old data has nothing to give.
+    axiosInstance.post
+      .mockResolvedValueOnce({ status: 200, data: frozen })
+      .mockResolvedValueOnce({ status: 200, data: { ...frozen, lastMedicalDeviceDataUpdateServerTime: NOW - 20 * 24 * 3600_000 } });
+
+    const client = new CareLinkClient({
+      username: 'u',
+      password: 'p',
+      patientId: '1',
+      countryCode: 'gb',
+      lang: 'en',
+      dataPath: 'legacy',
+    } as never);
+
+    const anyClient = client as unknown as {
+      fetchAsCarepartner(role: string): Promise<unknown>;
+    };
+    await anyClient.fetchAsCarepartner('CARE_PARTNER');
+
+    // Still returned the freshest stale payload — the contract above is intact.
+    // But the circuit must have seen a failure, not a success.
+    expect(client.getConsecutiveFailures()).toBeGreaterThan(0);
+  });
+
+  it('#338 a genuinely fresh payload still records a success', async () => {
+    // The guard against over-firing: only the all-frozen case counts as failure.
+    axiosInstance.post.mockResolvedValue({ status: 200, data: { ...frozen,
+      currentServerTime: NOW, lastMedicalDeviceDataUpdateServerTime: NOW - 60_000 } });
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', patientId: '1',
+      countryCode: 'gb', lang: 'en', dataPath: 'legacy',
+    } as never);
+
+    const anyClient = client as unknown as {
+      fetchAsCarepartner(role: string): Promise<unknown>;
+    };
+    await anyClient.fetchAsCarepartner('CARE_PARTNER');
+
+    expect(client.getConsecutiveFailures()).toBe(0);
+  });
 });
