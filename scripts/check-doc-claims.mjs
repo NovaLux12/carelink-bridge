@@ -10,8 +10,8 @@
  * sentence. A version can be right in all five carriers while a paragraph on the
  * same page says the opposite.
  *
- * The site (loopwise.uk) learned this the expensive way: its claim checker is
- * what noticed 11 of 29 published claims had drifted. This is the same idea for
+ * A claim-checker built for a published site learned this the expensive way:
+ * it noticed 11 of 29 published claims had drifted. This is the same idea for
  * the prose a user actually reads here.
  *
  * ── WHAT IT CHECKS ───────────────────────────────────────────────────────
