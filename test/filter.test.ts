@@ -524,3 +524,61 @@ describe('makeRecencyFilter() — a future item that stops being future (#328)',
     expect(send(filter, [sgv(t)])).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #320 — a content component in the identity
+// ---------------------------------------------------------------------------
+describe('contentKey: identity can include content, not only the instant', () => {
+  const T0 = Date.UTC(2026, 0, 1, 0, 0, 0);
+  interface Row {
+    at: number;
+    alarm?: number;
+  }
+  const row = (at: number, alarm?: number): Row => ({ at, alarm });
+  const send = (f: ReturnType<typeof makeRecencyFilter<Row>>, items: Row[]) => {
+    const out = f(items);
+    f.commit(out);
+    return out;
+  };
+
+  it('without a contentKey, a changed row at a frozen clock is SUPPRESSED (the old behaviour)', () => {
+    // The defect: created_at derives only from the device clock, so a new alarm
+    // at an unchanged clock produced an identical key and the row was dropped.
+    const filter = makeRecencyFilter<Row>(r => r.at, { now: () => T0 });
+    expect(send(filter, [row(T0, 1)])).toHaveLength(1);
+    expect(send(filter, [row(T0, 24)])).toHaveLength(0);
+  });
+
+  it('with a contentKey, the same instant with different content is offered', () => {
+    const filter = makeRecencyFilter<Row>(r => r.at, {
+      now: () => T0,
+      contentKey: r => String(r.alarm ?? 'none'),
+    });
+    expect(send(filter, [row(T0, 1)])).toHaveLength(1);
+    // The alarm changed at a clock that did not move — this must reach Nightscout.
+    expect(send(filter, [row(T0, 24)])).toHaveLength(1);
+  });
+
+  it('with a contentKey, an UNCHANGED row at the same instant is still suppressed', () => {
+    // The other half: a content key must not turn the filter into a pass-through,
+    // or every poll re-posts the row for ever.
+    const filter = makeRecencyFilter<Row>(r => r.at, {
+      now: () => T0,
+      contentKey: r => String(r.alarm ?? 'none'),
+    });
+    expect(send(filter, [row(T0, 24)])).toHaveLength(1);
+    expect(send(filter, [row(T0, 24)])).toHaveLength(0);
+    expect(send(filter, [row(T0, 24)])).toHaveLength(0);
+  });
+
+  it('a contentKey does not resurrect a row outside the window', () => {
+    const filter = makeRecencyFilter<Row>(r => r.at, {
+      now: () => T0,
+      contentKey: r => String(r.alarm ?? 'none'),
+    });
+    const old = T0 - DEFAULT_FORWARD_WINDOW_MS - 10 * MIN;
+    expect(send(filter, [row(old, 1)])).toHaveLength(0);
+    // Different content, but the same stale instant: still too old.
+    expect(send(filter, [row(old, 24)])).toHaveLength(0);
+  });
+});
