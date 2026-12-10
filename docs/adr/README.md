@@ -62,6 +62,7 @@ example.
 | [0012](./0012-forward-window-not-high-water-mark.md) | Forward by a bounded window, not a high-water mark | **Proposed** |
 | [0013](./0013-stay-on-v6-envelope.md) | Stay on the v6 data envelope; do not adopt v12/v13 | Accepted |
 | [0014](./0014-treatment-identifiers-forward-only.md) | Treatment identifiers are forward-only; existing rows are not migrated | Accepted |
+| [0015](./0015-intrinsic-route-blind-treatment-identity.md) | Treatment identity is intrinsic to the event, not to the route | Accepted |
 
 ## How to add a new ADR
 

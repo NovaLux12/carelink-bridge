@@ -241,17 +241,20 @@ export function markerTimeOrOffset(
  * person's clinical record. Reproduce from a test fixture, not this comment.)
  *
  * So the identity is the marker's own wall-clock **minute**, not its second.
- * Measured on the live account, every marker derived from a `dateTime` carries
- * a second-of-minute of **0** (632 readings, 271 more at :01 — the pump records
- * on the minute). A boundary at :30 is therefore as far from any real marker as
- * a boundary can be, and the ±1 s wobble moves 09:19:19/20/18 to 09:19:19 or
- * 09:19:20 — one bucket either way — while two genuinely distinct events stay
- * distinct.
+ * The earlier claim that markers always sat on :00 was wrong. Measured on the
+ * live account, 126 of 558 insulin rows (22.6%) carry a second of :29–:31:
+ * the jitter sits exactly ON the :30 boundary. Rounding there turns a ±1 s
+ * wobble into a whole-minute change (17:54:29 → bucket N, 17:54:30 → N+1),
+ * minting a second id for one dose. FLOOR, not round: every second within a
+ * wall-clock minute lands in that minute's bucket, so the wobble cannot cross
+ * it whichever route stated the second.
  *
- * ROUND, not floor. Flooring splits :59.9→:00 across two buckets while the
- * pump's own jitter sits at exactly the minute, which would resurrect the very
- * defect this removes. Rounding keeps every value within ±1 s of a :00 on the
- * same side of the boundary.
+ * The cost is mirrored, not removed: two genuinely distinct doses a second or
+ * two apart on opposite sides of :30 now share a bucket where rounding split
+ * them. That risk is bounded by `markerContent` (dose and bolus shape are
+ * intrinsic and stay distinct) and, for markers identical in every intrinsic
+ * field, by the canonical `ordinal` from the pre-pass in `mapMarkers`. A real
+ * double bolus inside one second would be a dosing error, not a routine shape.
  *
  * WHY NOT THE 5-MINUTE SLOT (the issue's option 1): a slot is derived from
  * `index`, and on v13 there is no `index` at all. Where an index does exist the
@@ -264,7 +267,7 @@ export function markerTimeOrOffset(
  * events still inside CareLink's 24 h window, which is the same duplicate
  * arriving by a slower route. A pure function of the payload cannot do that.
  *
- * COST: up to 30 s of timestamp accuracy on the id only. `created_at` keeps the
+ * COST: up to 60 s of granularity on the id only. `created_at` keeps the
  * pump's own second, so nothing a human reads gets coarser — and on this route
  * the second was never trustworthy to better than ±1 s anyway.
  *
@@ -279,7 +282,7 @@ export function identityOf(marker: CareLinkMarker, resolvedMs?: number): string 
     // that contract still gets a distinct id rather than a silent merge.
     return 'undatable';
   }
-  return String(Math.round(ms / 60_000));
+  return String(Math.floor(ms / 60_000));
 }
 
 /**
@@ -310,8 +313,9 @@ export function identityOf(marker: CareLinkMarker, resolvedMs?: number): string 
  *
  * The inputs:
  *
- *  `identity` — the marker's wall-clock MINUTE, from `identityOf()`. Not the
- *    derived millisecond: the pump restates the second with ±1 s jitter (#223).
+ *  `identity` — the marker's wall-clock MINUTE, FLOORED by `identityOf()`.
+ *    Not the derived millisecond: the pump restates the second with ±1 s
+ *    jitter (#223), and at :29/:30 rounding would cross the bucket boundary.
  *
  *  `type` — the MARKER's own wire token (`MEAL`, `INSULIN`, `BG_READING`,
  *    `CALIBRATION`, …), not the emitted `eventType`. A marker has exactly one
@@ -321,8 +325,10 @@ export function identityOf(marker: CareLinkMarker, resolvedMs?: number): string 
  *
  *  `content` — the marker's INTRINSIC distinguishing fields, and only those
  *    that are stable across re-sends. For an INSULIN marker that means the
- *    PROGRAMMED split (`programmedFastAmount`, `programmedExtendedAmount`,
- *    `programmedDuration`, `bolusType`) or, on the legacy shape, `amount`.
+ *    DOSE in one canonical slot (whichever field the route stated it in),
+ *    the extended portion, the duration and `bolusType`. Absent and zero
+ *    normalise to the same token, so the display and legacy routes produce
+ *    the same preimage for one bolus.
  *    `delivered*` is excluded on purpose (#202): a bolus observed mid-delivery
  *    reports `programmedFastAmount: 4.4` and then `deliveredFastAmount: 1.85`,
  *    and hashing the delivered figure would mint a second row for one dose.
@@ -388,20 +394,19 @@ export function treatmentId(
 function markerContent(m: CareLinkMarker): string {
   const type = String(m.type);
   if (INSULIN_TYPES.has(type)) {
-    const programmedFast = num(m.programmedFastAmount);
-    const programmedExtended = num(m.programmedExtendedAmount);
-    const hasProgrammed = programmedFast !== undefined || programmedExtended !== undefined;
-    // On the legacy shape there is no programmed report at all, and `amount` IS
-    // the dose the pump states. It is stable there: nothing restates it as a
-    // mid-delivery figure, because that route has no delivered fields.
-    const legacy = hasProgrammed ? undefined : num(m.amount) ?? num(m.value);
-    return [
-      m.bolusType ?? '',
-      programmedFast ?? '',
-      programmedExtended ?? '',
-      num(m.programmedDuration) ?? '',
-      legacy ?? '',
-    ].join(',');
+    // One slot for the DOSE, whichever field a route used to state it. The
+    // display route puts it in `programmedFastAmount`; the legacy route also
+    // states the extended fields as 0, and a payload with no programmed report
+    // carries the dose in `amount`/`value`. Canonicalising means all three
+    // shapes mint the SAME preimage for one bolus: `FAST,d,0,0` from both
+    // `FAST,d,,,` (display) and `FAST,d,0,0,` (legacy). Slots 3 and 4
+    // normalise absent and zero to the same token; slot 2 must NOT be zeroed,
+    // or every bolus on a route would hash identically and one dose would
+    // silently overwrite another (pinned by E in the regression test).
+    const dose = num(m.programmedFastAmount) ?? num(m.amount) ?? num(m.value) ?? 0;
+    const extended = num(m.programmedExtendedAmount) ?? 0;
+    const duration = num(m.programmedDuration) ?? 0;
+    return [m.bolusType ?? '', dose, extended, duration].join(',');
   }
   if (BG_TYPES.has(type) || CALIBRATION_TYPES.has(type)) {
     return String(num(m.value) ?? num(m.amount) ?? '');
@@ -966,7 +971,16 @@ export function mapMarkers(
       if (isReading) {
         // The content of a reading IS its glucose value (see `markerContent`),
         // so this key is exactly the hash's own preimage.
-        const key = [minute, type, markerContent(m)].join('\u0001');
+        //
+        // #237's restatement pair sits at :00 and :59, one second apart. The
+        // identity bucket is now FLOORED to kill jitter at :30, which would put
+        // those two in different buckets. Collapse therefore keys on a rounded
+        // minute, the quantisation that is stable at :00; the emitted row still
+        // carries the floored id. A pair that floors together but rounds apart
+        // (jitter at :30) shares an id, so Nightscout's upsert cannot double
+        // count it even though the transform emits two rows here.
+        const collapseMinute = String(Math.round(at / 60_000));
+        const key = [collapseMinute, type, markerContent(m)].join('\u0001');
         if (readingSeen.has(key)) {
           collapsed.add(m);
           ordinals.set(m, 0);

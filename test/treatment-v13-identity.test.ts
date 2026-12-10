@@ -63,15 +63,21 @@ describe('identityOf()', () => {
       .not.toBe(identityOf({} as CareLinkMarker, base + 60_000));
   });
 
-  it('does not split a marker that sits on the minute boundary', () => {
-    // The pump records at :00 (measured: 632 readings at second 0). Flooring
-    // would put :00:00 and a -1 s restatement in different buckets; rounding
-    // keeps them together, which is the whole point.
-    const atMinute = Date.parse('2026-11-29T12:27:00.000Z');
-    expect(identityOf({} as CareLinkMarker, atMinute))
-      .toBe(identityOf({} as CareLinkMarker, atMinute - 1_000));
-    expect(identityOf({} as CareLinkMarker, atMinute))
-      .toBe(identityOf({} as CareLinkMarker, atMinute + 1_000));
+  it('keeps a ±1 s wobble inside one minute on one identity', () => {
+    // The old test asserted that rounding kept a :00 marker and its -1 s
+    // restatement together, on the premise that markers sit on :00 (632
+    // readings). That premise was wrong: 126 of 558 insulin rows sit at
+    // :29–:31, exactly the :30 boundary where round(.5) crosses into the next
+    // minute. Floor keeps the whole wall-clock minute in one bucket, so a wobble
+    // on EITHER side of the boundary cannot move the id — while the minutes
+    // before and after stay distinct.
+    const base = Date.parse('2026-11-29T12:27:30.000Z');
+    expect(identityOf({} as CareLinkMarker, base - 1_000))
+      .toBe(identityOf({} as CareLinkMarker, base));
+    expect(identityOf({} as CareLinkMarker, base + 1_000))
+      .toBe(identityOf({} as CareLinkMarker, base));
+    expect(identityOf({} as CareLinkMarker, base))
+      .not.toBe(identityOf({} as CareLinkMarker, base + 60_000));
   });
 
   it('never returns a value that collides with a real minute for an undatable marker', () => {
