@@ -44,15 +44,15 @@
     "diabetes"
   ],
   "dependencies": {
-    "axios": "^1.21.1",
+    "axios": "^1.22.0",
     "dotenv": "^18.0.10",
-    "qs": "^6.17.1"
+    "qs": "^6.17.2"
   },
   "optionalDependencies": {
     "puppeteer-core": "^25.19.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/qs": "^6.9.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
