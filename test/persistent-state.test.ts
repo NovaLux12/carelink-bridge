@@ -222,14 +222,17 @@ describe('persistent-state', () => {
     expect(rejected).toEqual(base);
     expect(rejected.consecutiveFailures).toBe(0);
 
-    // Load and save both clamp a grown/hand-edited list to the cap.
+    // Save clamps the on-disk list itself (not only the load path), and load
+    // clamps a grown/hand-edited file written directly.
     const big = Array.from({ length: 250 }, (_, i) => `id-${i}`);
     savePersistentState(file, { ...base, knownUnpairedIds: big });
-    const saved = loadPersistentState(file).knownUnpairedIds!;
-    expect(saved).toHaveLength(200);
-    expect(saved[0]).toBe('id-50');
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8')) as { knownUnpairedIds: string[] };
+    expect(onDisk.knownUnpairedIds).toHaveLength(200);
+    expect(onDisk.knownUnpairedIds[0]).toBe('id-50');
     fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: big }));
-    expect(loadPersistentState(file).knownUnpairedIds).toHaveLength(200);
+    const loaded = loadPersistentState(file).knownUnpairedIds!;
+    expect(loaded).toHaveLength(200);
+    expect(loaded[0]).toBe('id-50');
   });
 
   it('writes mode 0600 and tightens a loose file on read', () => {

@@ -175,8 +175,8 @@ the two supported non-interactive paths instead.
 
 - **A meal row is no longer duplicated when its bolus arrives on the next poll
   (#358).** A standalone MEAL marker whose bolus is not yet in the payload is
-  now held for one poll (`knownUnpairedIds` in `mapMarkers`/`transform`). If
-  the bolus arrives in that next payload the paired `Meal Bolus` is emitted
+  held on its first sighting (`knownUnpairedIds` in `mapMarkers`/`transform`).
+  If the bolus arrives in that next payload the paired `Meal Bolus` is emitted
   once under the bolus-anchored identifier (#330), so no `Carb Correction` row
   was ever published for Nightscout to keep beside it. If the meal is still
   alone on the next poll it is emitted as a `Carb Correction` under its
