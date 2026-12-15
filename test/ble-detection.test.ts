@@ -248,6 +248,58 @@ describe('isBleDevice()', () => {
     }
   });
 
+  /**
+   * Comma-separated family / model values (areas BQ + BZ, 2026-12-06 / 12-15).
+   *
+   * Medtronic's own clinic portal passes `sensorModel.split(",")` into its name
+   * resolver and resolves the items one at a time — it treats these fields as
+   * LISTS. Before this the bridge concatenated them: `normalise("A, MMT-1885")`
+   * folds the comma away and yields "AMMT1885", which matches no prefix, so a
+   * list-valued field was a silent false-negative. This splits, trims each
+   * item, and matches if ANY item matches.
+   *
+   * The vendor applies no per-item trim, so a space after the comma drops the
+   * second code in *their* client (BQ). We trim — the cases below include the
+   * space-after-comma form for exactly that reason.
+   */
+  it('matches any item of a comma-separated model list', () => {
+    expect(isBleDevice(undefined, 'MMT-5100, MMT-1885')).toBe(true);
+    // 620G (not BLE) first, Instinct Go SKU second — the list matches on the
+    // second item, which the concatenating matcher could never reach.
+    expect(isBleDevice(undefined, 'MMT-1510, SKU-78959-01')).toBe(true);
+  });
+
+  it('matches any item of a comma-separated family list', () => {
+    expect(isBleDevice('PARADIGM, BLE_MINIMED')).toBe(true);
+    expect(isBleDevice('PARADIGM,SIMPLERA')).toBe(true);
+    expect(isBleDevice('GUARDIAN, CC880')).toBe(true);
+    expect(isBleDevice('PARADIGM, Minimed Flex')).toBe(true);
+  });
+
+  it('trims items and tolerates empty ones in a list', () => {
+    expect(isBleDevice('  ,  BLE_X  ,, ', undefined)).toBe(true);
+    expect(isBleDevice(undefined, ' , SKU-78954-01 , ')).toBe(true);
+    // No item matches: a list is not a wildcard.
+    expect(isBleDevice('PARADIGM, GUARDIAN')).toBe(false);
+    expect(isBleDevice(undefined, 'MMT-1510, MMT-1880')).toBe(false);
+  });
+
+  it('does not turn a list into a false positive on a partial item', () => {
+    // startsWith(), not includes(): a leading-junk item must not match even
+    // when surrounded by commas.
+    expect(isBleDevice(undefined, 'XCU-MMT1884, A-MMT1884')).toBe(false);
+    expect(isBleDevice('ENABLE, DOUBLE, TABLE')).toBe(false);
+  });
+
+  it('keeps the NO_SENSOR veto working per item, not just whole-field', () => {
+    // A sentinel item is skipped; it does not veto the rest of the list…
+    expect(isBleDevice('NO_SENSOR', 'MMT-1884')).toBe(true);
+    expect(isBleDevice('NO_SENSOR, MMT-1885')).toBe(false);
+    // …but a list of only sentinels matches nothing.
+    expect(isBleDevice('NO_SENSOR, NO_SENSOR')).toBe(false);
+    expect(isBleDevice(undefined, 'NO_SENSOR, NO_SENSOR')).toBe(false);
+  });
+
   it('does not false-positive any known non-Flex family on the FLEX token (#91)', () => {
     // The audit behind the includes('FLEX') choice: none of these contain it
     // (checked post-normalisation, as the matcher sees them).

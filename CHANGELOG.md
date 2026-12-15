@@ -25,8 +25,10 @@ separate causes, three fixes.
   still cannot work — refresh renames a temp file over it and that returns
   `EBUSY` — which is why an override path was needed rather than a mount.
 - **`findBrowserPath()` checks well-known absolute paths on Linux before
-  `PATH`** (`/snap/bin/chromium`, `/usr/bin/chromium`, …), and the unit now has
-  `/snap/bin` in its `Environment=PATH`. Previously the browser strategy
+  `PATH`** (`/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`,
+  `/usr/bin/chromium-browser`, `/usr/bin/chromium`, `/usr/bin/microsoft-edge`,
+  `/snap/bin/chromium`), and the unit now has `/snap/bin` in its
+  `Environment=PATH`. Previously the browser strategy
   worked from a login shell and could not be attempted under systemd, because
   Chromium is a snap that was not on the unit's `PATH`.
 - **`CARELINK_LOGIN_CALLBACK_URL` supplies the OAuth redirect URL**, so strategy
@@ -41,7 +43,8 @@ separate causes, three fixes.
   naming the token path and both remedies, and the unit sets
   `RestartPreventExitStatus=78`. `Restart=on-failure` with `StartLimitBurst=5`
   would otherwise relaunch it five times in five minutes, POSTing the username
-  and password to Auth0 on every attempt.
+  and password to Auth0 on every attempt. A transient network/discovery error
+  still exits 1 and follows the normal retry path.
 
 No change to strategy 1: Auth0's Universal Login is JavaScript-rendered and
 serves no `<form>` element, so it cannot be scraped into working
@@ -49,7 +52,78 @@ serves no `<form>` element, so it cannot be scraped into working
 The docs now say plainly that the login cannot be made fully headless, and list
 the two supported non-interactive paths instead.
 
-## [0.5.9] — unreleased
+### Changed
+
+- **Device identity now resolves the model from the fields a live payload
+  actually carries** (#347; research areas CQ, CZ, DN, DO, 2026-12-15). An
+  authenticated patient payload was measured carrying **no** `deviceModel` and
+  **no** `sensorModel` — only `modelNumber` (`MMT-1885`), `sensorProductModel`
+  (`SKU-`) and `pumpModelNumber`. `deviceIdentity()` tries those three after the
+  two classic fields, so `MMT-1885` classifies BLE through the existing
+  `MMT1885` prefix without a new table row, and `DEVICE_IDENTITY_KEYS` logs the
+  three new keys so the `Device identity` line is not silent on that shape.
+  No stored-data change: this selects which data endpoint is used, and it
+  selects the same one for every shape that already worked.
+- **`isBleDevice()` handles comma-separated family/model lists** (research
+  areas BQ, BZ). Medtronic's own portal treats these fields as lists — it
+  passes `sensorModel.split(",")` into its resolver, item by item. The bridge
+  concatenated them, so `"PARADIGM, BLE_MINIMED"` normalised to one
+  unmatchable token and a list-valued field was a silent false-negative. Items
+  are now trimmed and any match wins. A value with no comma behaves exactly as
+  before, and `NO_SENSOR` is still vetoed per item.
+- **Docker is the primary install, and `puppeteer-core` is now optional**
+  (#342). The browser fallback (CAPTCHA/MFA) loads `puppeteer-core` only when
+  it is reached, so a headless install and the container no longer carry it as
+  a required dependency. Nothing changes for an install that already has it.
+- **Loopwise Health branding removed from the repository** (#343). No
+  behaviour change; the fork is described by its own name and links.
+- **Treatment identity is route-blind and jitter-proof** (#346). See
+  [ADR 0015](./docs/adr/0015-intrinsic-route-blind-treatment-identity.md) —
+  the same insulin dose now canonicalises into one content slot, so the display
+  and legacy routes produce one preimage for one bolus, absent/zero extended
+  fields normalise together, and `identityOf` floors to the minute so a ±1 s
+  wobble at :30 cannot cross a bucket. `created_at` still keeps the pump's
+  second. This closes the remaining duplicate-dose class from #237.
+
+### Docs
+
+- **`/patient/v2/configuration/public` is no longer "69 keys on all three
+  hosts"** (#347). As of 2026-12-10 `carelink-trials.minimed.com` carries **75**
+  top-level keys and a **distinct** device-family map (`fd3a41ffb7b8` against
+  `8ce419a22fd3` on EU/`.com`, differing in `SIMPLERA`, `SIMPLERACC`,
+  `SIMPLERACCOLID`). All 16 family names and `CC880` remain on all three hosts,
+  so the matcher is unaffected — recorded as a dated correction, not a silent
+  rewrite.
+- **ADR 0002 amended** (2026-12-15): the `v11` discovery base is
+  **host-dependent** — `.com` `v11 3.6` is the legacy 99-country 2-entry
+  document while `.eu`/`-trials` `v11 3.6` are the 109-country 3-entry one; at
+  `v13 3.6` all three hosts are byte-identical. The pin (`android/3.6`) and its
+  guards are unchanged, which is why this is an amendment rather than a
+  superseding ADR.
+- **`maxAutoBasalRate` and `basal` comments corrected** (areas CM, EK, EU).
+  `maxAutoBasalRate` is fetch-time metadata that moved within a day across five
+  reads (2.3859 → 2.4635 → 2.4489 U/h) and does not match the pump's printed
+  max basal of 2.40; what sets it is undetermined. The same live payload
+  carried `basal: null`, so "present on a real NGP payload" was too strong a
+  claim. Comments only — no behaviour change.
+- **`AUTO_BASAL_DELIVERY` note extended** (areas CA, CB, CC, CG, EK): its live
+  shape is observed (`dataValues` = `{bolusAmount, maxAutoBasalRate}`, 159/159
+  markers; `AUTO_MODE_STATUS` = `{}`), its semantics remain unresolved, a
+  within-window marker gap is **durable** (CB's back-fill positive is withdrawn
+  by CC — no back-fill, do not read a gap as pending), and the Nightscout basal
+  write path stays gated. No behaviour change.
+- **Treatment-record limits disclosed** (areas EX, RECON, EW): the bridge
+  publishes no basal series (SmartGuard auto-basal measured ~28.5 U/day, ~35 %
+  of daily insulin, absent from Nightscout) and published correction bolus rows
+  carry the pump's co-delivered basal quantum, reading ~0.2 U high per event
+  while meals match. Documented in README, USER-GUIDE and OPERATIONS; **no
+  subtraction fudge** — the quantum's origin is unresolved.
+- **OPERATIONS maintenance note** for the announced vendor window (2026-12-18
+  17:00–17:45 GMT), including the correction that `206 "Upgrade application"` is
+  a retired-route signal, not a version floor, and the BLE_X observation that
+  `GET /patient/connect/data` answers 204 empty (area DV).
+
+## [0.5.9] — 2026-12-05
 
 A correctness release across the transform, the poll loop and the release path.
 Every fix below has a regression test that fails against 0.5.8, and each was

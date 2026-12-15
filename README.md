@@ -25,6 +25,15 @@ history. Treatments carry a deterministic identifier, so CareLink's rolling
 re-send **updates** an existing record instead of appending a duplicate
 meal every poll.
 
+**Two limits of that record, measured 2026-12-15.** The bridge publishes **no
+basal series** — `AUTO_BASAL_DELIVERY` markers are counted but not mapped (their
+`bolusAmount` semantics are still unestablished), so SmartGuard auto-basal
+(~35% of daily insulin) is absent from Nightscout. And each published correction
+row carries the pump's co-delivered basal quantum, reading **~0.2 U high**
+against the pump's own delivered-bolus record. Use the CareLink report for the
+pump's basal/bolus split; see [USER-GUIDE.md](./USER-GUIDE.md) § "What Nightscout
+does not contain".
+
 > **Upgrading to v0.5.9+ changes that identifier for NEW events only.** Rows
 > already in your Nightscout keep the identifier they have — they cannot be
 > re-keyed, because the value is not recoverable from a stored row (ADR 0014).
