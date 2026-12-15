@@ -393,8 +393,8 @@ function parseInZone(rawTime: string, zone: string): number {
   /** Offset (ms) of `zone` at instant `at`, i.e. localWallClock - utc. */
   const offsetAt = (at: number): number => {
     // Whole-second fields only: truncate `at` to its own second so the
-    // sub-second residue cannot leak into the offset (it would otherwise be
-    // added back twice by the solve, dating a reading ~2*ms late).
+    // sub-second residue cannot leak into the offset (each solver pass
+    // otherwise adds the residue again: .021 became .063, three times late).
     const base = Math.floor(at / 1000) * 1000;
     const r = fmt.formatToParts(new Date(base));
     const g = (t: string) => Number(r.find((p) => p.type === t)?.value);
@@ -412,12 +412,17 @@ function parseInZone(rawTime: string, zone: string): number {
   // Ambiguous local times (DST fall-back) have two valid instants. The seed
   // `scaffold` sits after the transition, so the plain solve picks the LATER
   // occurrence — dating the repeated hour an hour ahead and suppressing the
-  // genuine reading when it arrives. Probe the offsets around the boundary and
-  // prefer the EARLIER valid instant.
+  // genuine reading when it arrives. Probe offsets around BOTH the scaffold
+  // and the solved instant: for +10:30/+11/+13 zones the transition is
+  // 10–14 h from the scaffold, so a ±6 h window around the scaffold alone
+  // never samples the pre-transition offset. The solved instant is within one
+  // offset shift of the transition, so ±6 h around it sees both sides.
   const offsets = new Set<number>();
-  for (const delta of [-6, -3, 0, 3, 6]) {
-    const o = offsetAt(scaffold + delta * 3_600_000);
-    if (Number.isFinite(o)) offsets.add(o);
+  for (const centre of [scaffold, instant]) {
+    for (const delta of [-6, -3, 0, 3, 6]) {
+      const o = offsetAt(centre + delta * 3_600_000);
+      if (Number.isFinite(o)) offsets.add(o);
+    }
   }
   const candidates: number[] = [];
   for (const off of offsets) {

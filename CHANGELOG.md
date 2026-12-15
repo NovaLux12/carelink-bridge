@@ -21,8 +21,8 @@ record, not reconstructed.
   the future.
 - **The IANA offset solve keeps sub-second components exact.** `offsetAt()`
   formatted the raw instant, leaving milliseconds in the offset and adding them
-  back twice (`12:00:00.021` became `12:00:00.042`). It now truncates to whole
-  seconds.
+  again on each solver pass (`12:00:00.021` became `12:00:00.063`). It now
+  truncates to whole seconds.
 - **A payload's own alert threshold above 40 is decisive mg/dL evidence.**
   Previously a payload declaring `MMOL_L` over mg/dL readings with a low limit
   of 68 could pass the unit guard when most severe-low readings were <=40, and

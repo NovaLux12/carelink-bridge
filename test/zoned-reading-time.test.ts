@@ -243,6 +243,14 @@ describe('v13 display/message shape: fixed-offset zone and ISO timestamps', () =
     expect(atV13('2026-10-25T01:05:00', 'Europe/London')).toBe('2026-10-25T00:05:00.000Z');
   });
 
+  it('prefers the earlier instant in southern-hemisphere fall-back hours (+10:30/+11/+13)', () => {
+    // The transition in these zones sits 10-14 h from the wall-clock scaffold;
+    // probing only ±6 h around the scaffold never saw the pre-transition offset.
+    expect(atV13('2026-04-05T02:30:00', 'Australia/Adelaide')).toBe('2026-04-04T16:00:00.000Z');
+    expect(atV13('2026-04-05T02:30:00', 'Australia/Sydney')).toBe('2026-04-04T15:30:00.000Z');
+    expect(atV13('2026-04-05T02:30:00', 'Pacific/Auckland')).toBe('2026-04-04T13:30:00.000Z');
+  });
+
   it('keeps the sub-second component exact through the IANA solver', () => {
     // offsetAt() formatted the raw instant, leaving the ms in the offset and
     // adding it back twice in the solve.
