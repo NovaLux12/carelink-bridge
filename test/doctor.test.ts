@@ -754,6 +754,23 @@ describe('checkCumulusData()', () => {
     expect(result.status).toBe('fail');
     expect(result.detail).toContain('refused');
   });
+
+  it('maps a care-partner role to carepartner and resolves the linked patientId (#352)', async () => {
+    const requests: Array<{ method: string; url: string; body?: Record<string, string> }> = [];
+    const http = vi.fn(async (req: { method: string; url: string; body?: Record<string, string> }) => {
+      requests.push(req);
+      if (req.method === 'GET' && req.url.includes('/m2m/links/patients')) {
+        return { status: 200, data: [{ username: 'linked-patient' }] };
+      }
+      return { status: 200, data: { patientData: payload() } };
+    }) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(
+      http, deepDoc, 'eu', { username: 'carer', role: 'CARE_PARTNER_OUS' }, {}, liveLogin(),
+    );
+    expect(result.status).toBe('ok');
+    const post = requests.find((r) => r.method === 'POST');
+    expect(post?.body).toMatchObject({ role: 'carepartner', patientId: 'linked-patient' });
+  });
 });
 
 describe('checkNewestSgvAge()', () => {

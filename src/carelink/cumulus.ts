@@ -470,18 +470,41 @@ export interface CumulusTransportDeps {
  * — a rejection that reads like a malformed request and names nothing. The
  * route wants the family token, not the regional variant.
  *
- * Deliberately narrow: only the `PATIENT` family is mapped, and the mapping is
- * a closed list. The care-partner spellings (`CARE_PARTNER_OUS` etc.) are
- * passed through **unchanged** because no care-partner account was available to
- * measure against — guessing that the same rule applies would risk breaking a
- * configuration that currently works. If a care-partner account ever shows the
- * same 400, this is the function to extend, with the probe recorded above it.
+ * Both the PATIENT family (`PATIENT`, `PATIENT_OUS`, `PATIENT_US` → `PATIENT`)
+ * and the CARE_PARTNER family (→ lowercase `carepartner`) are mapped.
+ *
+ * ⚠ 2026-12-15 — MEASURED by a care-partner account (EU 780G, issue #352):
+ *   CARE_PARTNER_OUS → HTTP 400 {"message":"Bad Request"}
+ *   CARE_PARTNER     → HTTP 400
+ *   carepartner      → HTTP 200, 288 sgs
+ * So the care-partner family maps to the lowercase `carepartner` token. The US
+ * spelling (`CARE_PARTNER_US`) was not measured; mapping the whole family to
+ * the same token is the conservative case-insensitive match, not a guess at a
+ * different value. `isCarePartnerRole` below recognises both the raw role and
+ * the mapped token so the linked-patient lookup still runs.
  */
 export function cumulusBodyRole(role: string | undefined): string | undefined {
   if (!role) return undefined;
   const upper = role.toUpperCase();
   if (upper === 'PATIENT' || upper === 'PATIENT_OUS' || upper === 'PATIENT_US') return 'PATIENT';
+  if (isCarePartnerRole(upper)) return 'carepartner';
   return upper;
+}
+
+/**
+ * Is this account role a care-partner role (`CARE_PARTNER_OUS`, `CARE_PARTNER`,
+ * `CARE_PARTNER_US`, or any spelling containing `CAREPARTNER`)?
+ *
+ * Kept separate from `cumulusBodyRole` because the role is ALSO used to decide
+ * whether the linked-patient lookup is needed. `cumulusBodyRole` returns the
+ * lowercase wire token (`carepartner`), so a case-sensitive `includes('CARE_PARTNER')`
+ * test on its output silently failed — skipping `links/patients` and sending no
+ * `patientId` (also a 400).
+ */
+export function isCarePartnerRole(role: string | undefined): boolean {
+  if (!role) return false;
+  const upper = role.toUpperCase();
+  return upper.includes('CARE_PARTNER') || upper.includes('CAREPARTNER');
 }
 
 /**
@@ -511,8 +534,7 @@ export async function fetchDisplayMessage(
     throw new Error('display/message: /users/me returned no role');
   }
 
-  const isCarePartner =
-    role.includes('CARE_PARTNER') || role.includes('CAREPARTNER');
+  const isCarePartner = isCarePartnerRole(role);
 
   let patientId = deps.patientId;
   if (isCarePartner && !patientId && deps.getLinkedPatients) {

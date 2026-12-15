@@ -9,7 +9,7 @@ import {
   CUMULUS_V13_PATH_SUFFIX,
   VERIFIED_AUTH0_V13_FAMILY,
 } from './discovery.js';
-import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, CumulusHttpError, cumulusRouteRetiredAdvice } from './carelink/cumulus.js';
+import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, isCarePartnerRole, CumulusHttpError, cumulusRouteRetiredAdvice } from './carelink/cumulus.js';
 import { resolveServerName, buildUrls, cumulusSiblingGeneration } from './carelink/urls.js';
 import { newestReadingTimeMs, STALE_DATA_THRESHOLD_MINUTES } from './transform/index.js';
 import { resolveLoginDataFile, isBundledBuild } from './data-paths.js';
@@ -964,7 +964,46 @@ export async function checkCumulusData(
   }
 
   const body: Record<string, string> = { username, role, appVersion: cumulusAppVersion(), os: 'android' };
-  const patientId = env['CARELINK_PATIENT']?.trim();
+  let patientId = env['CARELINK_PATIENT']?.trim();
+  if (!patientId && isCarePartnerRole(role)) {
+    // A care-partner body also needs the linked patient's username; the
+    // daemon resolves it via the same endpoint. Without it display/message
+    // answers 400 (issue #352).
+    const serverName = resolveServerName(env['MMCONNECT_SERVER'], env['MMCONNECT_SERVERNAME']);
+    const urls = buildUrls(
+      serverName,
+      env['MMCONNECT_COUNTRYCODE'] || 'gb',
+      env['MMCONNECT_LANGCODE'] || 'en',
+    );
+    try {
+      const linked = await http({
+        method: 'GET',
+        url: urls.linkedPatients,
+        headers: { Authorization: 'Bearer ' + loginData.access_token, Accept: 'application/json' },
+      });
+      if (linked.status === 200 && Array.isArray(linked.data)) {
+        const first = linked.data[0] as { username?: unknown } | undefined;
+        if (typeof first?.username === 'string' && first.username.trim() !== '') {
+          patientId = first.username.trim();
+        }
+      }
+    } catch {
+      // Fall through — the POST below reports the real status; the detail
+      // explains the missing patientId.
+    }
+    if (!patientId) {
+      return {
+        result: {
+          name,
+          status: 'fail',
+          detail:
+            `This is a care-partner account (role ${role}) but no linked patient username could be ` +
+            `resolved from ${urls.linkedPatients}, and display/message needs it as patientId. ` +
+            `Set CARELINK_PATIENT or check the account's linked patients.`,
+        },
+      };
+    }
+  }
   if (patientId) body['patientId'] = patientId;
 
   const url = `${base}/display/message`;

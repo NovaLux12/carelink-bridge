@@ -123,6 +123,18 @@ the two supported non-interactive paths instead.
   a retired-route signal, not a version floor, and the BLE_X observation that
   `GET /patient/connect/data` answers 204 empty (area DV).
 
+### Fixed
+
+- **Care-partner accounts work on `display/message` again** (#352). The route
+  accepts only the lowercase token `carepartner` as its body `role`; the
+  `/users/me` values `CARE_PARTNER_OUS` and `CARE_PARTNER` both answer HTTP 400,
+  which sent every care-partner fetch down the legacy fallback path (where the
+  BLE route's wall-clock timestamps land shifted by the patient's UTC offset and
+  markers are dropped as future-dated). `cumulusBodyRole()` now maps the whole
+  care-partner family to `carepartner`, and the linked-patient lookup runs on
+  that mapped token so `patientId` is still sent. `doctor --deep` uses the same
+  mapping and resolves the linked patient when `CARELINK_PATIENT` is unset.
+
 ## [0.5.9] — 2026-12-05
 
 A correctness release across the transform, the poll loop and the release path.
