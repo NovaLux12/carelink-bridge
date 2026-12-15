@@ -16,7 +16,11 @@
  * markers indistinguishable on everything else.
  */
 import { describe, expect, it } from 'vitest';
-import { mapMarkers, markerTimeOrOffset } from '../src/transform/treatments.js';
+import {
+  mapMarkers,
+  markerTimeOrOffset,
+  mergeKnownUnpairedIds,
+} from '../src/transform/treatments.js';
 
 const ANCHOR = Date.parse('2026-12-02T09:30:00Z');
 
@@ -274,6 +278,82 @@ describe('pairing tolerance is 90 s, inclusive', () => {
     expect(mealRow?.insulin).toBeUndefined();
     expect(bolusRow?.insulin).toBe(3);
     expect(bolusRow?.carbs).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #358 — meal-first / bolus-first arrival must not duplicate a row
+// ---------------------------------------------------------------------------
+describe('#358 one-poll deferral for a meal published before its bolus', () => {
+  const MEAL = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
+  const BOLUS = { dateTime: '2026-12-02T09:00:20.000Z', type: 'INSULIN', deliveredFastAmount: 3 };
+  const mapWith = (markers: M[], knownUnpairedIds: string[]) =>
+    mapMarkers(markers as Parameters<typeof mapMarkers>[0], ANCHOR, resolver(ANCHOR), {
+      knownUnpairedIds,
+    });
+
+  it('holds a meal-first standalone row for one poll, then emits it under its held id', () => {
+    const first = mapWith([MEAL], []);
+    expect(first.treatments).toHaveLength(0);
+    expect(first.unpairedIds).toHaveLength(1);
+    const id = first.unpairedIds![0];
+
+    const second = mapWith([MEAL], [id]);
+    expect(second.treatments).toHaveLength(1);
+    expect(second.treatments[0].eventType).toBe('Carb Correction');
+    expect(second.treatments[0]._id).toBe(id);
+  });
+
+  it('emits a paired Meal Bolus once when the bolus arrives on the next poll', () => {
+    const first = mapWith([MEAL], []);
+    expect(first.treatments).toHaveLength(0);
+    const held = first.unpairedIds![0];
+
+    const paired = mapWith([MEAL, BOLUS], [held]);
+    const statelessPaired = mapWith([MEAL, BOLUS], []);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.treatments[0].carbs).toBe(45);
+    expect(paired.treatments[0].insulin).toBe(3);
+    // Identity stays on the INSULIN anchor (#330); flipping to the held meal id
+    // would duplicate the dose or erase insulin when a marker drains first.
+    expect(paired.treatments[0]._id).toBe(statelessPaired.treatments[0]._id);
+    expect(paired.treatments[0]._id).not.toBe(held);
+    expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('does not defer a standalone bolus and keeps the bolus id when the meal pairs later', () => {
+    const alone = mapWith([BOLUS], []);
+    expect(alone.treatments).toHaveLength(1);
+    expect(alone.treatments[0].eventType).toBe('Correction Bolus');
+    expect(alone.unpairedIds).toEqual([]);
+
+    const paired = mapWith([MEAL, BOLUS], []);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.treatments[0]._id).toBe(alone.treatments[0]._id);
+  });
+
+  it('emits an already-paired meal+bolus immediately and remembers nothing as unpaired', () => {
+    const paired = mapWith([MEAL, BOLUS], []);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('returns each held meal identifier once even if the marker repeats', () => {
+    const out = mapWith([MEAL, MEAL], []);
+    expect(out.treatments).toHaveLength(0);
+    expect(out.unpairedIds).toHaveLength(1);
+  });
+
+  it('leaves stateless callers (no knownUnpairedIds) emitting immediately', () => {
+    expect(map([MEAL]).treatments).toHaveLength(1);
+  });
+
+  it('mergeKnownUnpairedIds dedupes, keeps the newest entries and respects the cap', () => {
+    expect(mergeKnownUnpairedIds(['a', 'b'], ['b', 'c'], 10)).toEqual(['a', 'b', 'c']);
+    expect(mergeKnownUnpairedIds(['old1', 'old2'], ['new'], 2)).toEqual(['old2', 'new']);
   });
 });
 

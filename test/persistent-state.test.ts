@@ -50,6 +50,9 @@ describe('persistent-state', () => {
       // Added for #311: the accepted-reading watermark, so a restart during a
       // Nightscout write outage cannot reset the data-age clock to "never seen".
       newestAcceptedReadingTimestamp: null,
+      // Added for #358: unpaired MEAL/INSULIN row identifiers remembered across
+      // polls so a later partner updates the row instead of duplicating it.
+      knownUnpairedIds: [],
     });
     expect(defaultState().version).toBe(STATE_VERSION);
     expect(STATE_VERSION).toBe(2);
@@ -199,7 +202,37 @@ describe('persistent-state', () => {
       nextScheduledRefresh: 1_700_000_300_000,
       suspended: null,
       newestAcceptedReadingTimestamp: null,
+      knownUnpairedIds: [],
     });
+  });
+
+  it('round-trips knownUnpairedIds, defaults an old file to [] and caps oversized lists', () => {
+    const base = defaultState();
+    savePersistentState(file, { ...base, knownUnpairedIds: ['id-1', 'id-2'] });
+    expect(loadPersistentState(file).knownUnpairedIds).toEqual(['id-1', 'id-2']);
+
+    // A pre-#358 file has no such key; it must migrate to [] rather than
+    // invalidating the whole state and resetting the circuit breaker.
+    fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: undefined }));
+    expect(loadPersistentState(file).knownUnpairedIds).toEqual([]);
+
+    // A malformed value invalidates the state rather than silently loading it.
+    fs.writeFileSync(file, JSON.stringify({ ...base, consecutiveFailures: 5, knownUnpairedIds: 'nope' }));
+    const rejected = loadPersistentState(file);
+    expect(rejected).toEqual(base);
+    expect(rejected.consecutiveFailures).toBe(0);
+
+    // Save clamps the on-disk list itself (not only the load path), and load
+    // clamps a grown/hand-edited file written directly.
+    const big = Array.from({ length: 250 }, (_, i) => `id-${i}`);
+    savePersistentState(file, { ...base, knownUnpairedIds: big });
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8')) as { knownUnpairedIds: string[] };
+    expect(onDisk.knownUnpairedIds).toHaveLength(200);
+    expect(onDisk.knownUnpairedIds[0]).toBe('id-50');
+    fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: big }));
+    const loaded = loadPersistentState(file).knownUnpairedIds!;
+    expect(loaded).toHaveLength(200);
+    expect(loaded[0]).toBe('id-50');
   });
 
   it('writes mode 0600 and tightens a loose file on read', () => {

@@ -35,4 +35,16 @@ describe('main.ts runtime wiring (static source assertions)', () => {
       /metrics\.setNewestReading\(nextAge\.newestAcceptedReadingMs\);\s*(?:\/\/[^\n]*\n\s*)*persistState\(\);/,
     );
   });
+
+  it('passes knownUnpairedIds to transform, merges it back and persists it (#358)', () => {
+    // Match the argument inside the transform(...) call specifically: the
+    // merge line below also contains `knownUnpairedIds,` and used to satisfy
+    // this assertion even when the transform argument was deleted.
+    expect(main).toMatch(
+      /transform\(data, config\.sgvLimit, \{\s*suspendedPreviously: suspended,\s*(?:\/\/[^\n]*\n\s*)*knownUnpairedIds,\s*\}\)/,
+    );
+    expect(main).toContain('knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds)');
+    expect(main).toContain('Array.isArray(persisted.knownUnpairedIds)');
+    expect(main).toContain('let knownUnpairedIds: string[]');
+  });
 });

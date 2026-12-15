@@ -16,6 +16,7 @@
 
 import fs from 'node:fs';
 import * as logger from './logger.js';
+import { KNOWN_UNPAIRED_ID_LIMIT } from './transform/known-unpaired.js';
 
 const SECRET_FILE_MODE = 0o600;
 
@@ -40,6 +41,13 @@ export interface PersistentState {
   circuitOpenUntil: number;
   lastRefreshTokenUse: number | null;
   nextScheduledRefresh: number | null;
+  /**
+   * Unpaired MEAL row identifiers held or emitted in earlier polls (#358).
+   * Persisted so a restart between a meal marker and the next poll still emits a
+   * held standalone meal row instead of re-holding it indefinitely. Bounded to
+   * KNOWN_UNPAIRED_ID_LIMIT.
+   */
+  knownUnpairedIds?: string[];
   /**
    * Whether the pump was in a low-glucose suspend on the last observed payload,
    * or null when no payload carrying an LGS marker has been seen.
@@ -84,6 +92,7 @@ export function defaultState(): PersistentState {
     lastRefreshTokenUse: null,
     nextScheduledRefresh: null,
     suspended: null,
+    knownUnpairedIds: [],
     newestAcceptedReadingTimestamp: null,
   };
 }
@@ -124,6 +133,13 @@ function isValidState(data: unknown): data is Record<string, unknown> {
   // still load, or every upgrade would reset the circuit breaker and the
   // last-success clock along with it.
   if (d['suspended'] !== undefined && d['suspended'] !== null && typeof d['suspended'] !== 'boolean') return false;
+  if (
+    d['knownUnpairedIds'] !== undefined &&
+    (!Array.isArray(d['knownUnpairedIds']) ||
+      !d['knownUnpairedIds'].every((x: unknown) => typeof x === 'string'))
+  ) {
+    return false;
+  }
   if (!isOptionalNumberOrNull(d['newestAcceptedReadingTimestamp'])) return false;
   return true;
 }
@@ -145,6 +161,11 @@ function migrateState(d: Record<string, unknown>): PersistentState {
     lastRefreshTokenUse: nullableNumber(d['lastRefreshTokenUse']),
     nextScheduledRefresh: nullableNumber(d['nextScheduledRefresh']),
     suspended: typeof d['suspended'] === 'boolean' ? d['suspended'] : null,
+    knownUnpairedIds: Array.isArray(d['knownUnpairedIds'])
+      ? (d['knownUnpairedIds'] as unknown[])
+          .filter((x): x is string => typeof x === 'string')
+          .slice(-KNOWN_UNPAIRED_ID_LIMIT)
+      : [],
     newestAcceptedReadingTimestamp: nullableNumber(d['newestAcceptedReadingTimestamp']),
   };
 }
@@ -282,6 +303,11 @@ export function savePersistentState(filePath: string, state: PersistentState): v
   const toWrite: PersistentState = {
     ...state,
     version: STATE_VERSION,
+    knownUnpairedIds: Array.isArray(state.knownUnpairedIds)
+      ? state.knownUnpairedIds
+          .filter((x): x is string => typeof x === 'string')
+          .slice(-KNOWN_UNPAIRED_ID_LIMIT)
+      : [],
     newestAcceptedReadingTimestamp:
       typeof state.newestAcceptedReadingTimestamp === 'number'
         ? state.newestAcceptedReadingTimestamp

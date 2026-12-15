@@ -136,6 +136,9 @@ export const MARKER_SLOT_MS = 300_000;
 export const PAIRING_TOLERANCE_MS = 90_000;
 export const MARKER_LAST_SLOT = 287;
 
+export { KNOWN_UNPAIRED_ID_LIMIT, mergeKnownUnpairedIds } from './known-unpaired.js';
+import { KNOWN_UNPAIRED_ID_LIMIT } from './known-unpaired.js';
+
 /**
  * Snap a marker anchor onto the marker slot grid.
  *
@@ -718,6 +721,13 @@ export interface MarkerMappingResult {
    * whatever it had.
    */
   suspendLevel: boolean | null;
+  /**
+   * Standalone MEAL treatment identifiers present in this payload. Only set
+   * when `ctx.knownUnpairedIds` was supplied (deferral enabled): main.ts merges
+   * these into its remembered list so the held meal row is emitted on the next
+   * poll (or the paired Meal Bolus is emitted once if the partner arrives).
+   */
+  unpairedIds?: string[];
 }
 
 /**
@@ -756,6 +766,21 @@ export interface MarkerContext {
    * in progress.
    */
   suspendedPreviously?: boolean | null;
+  /**
+   * Identifiers of unpaired MEAL rows the caller has already held or emitted in
+   * a previous poll. Supplying this ARRAY (even an empty one) opts into
+   * one-poll deferral (#358): a standalone MEAL row whose identifier is not in
+   * the list is held for this poll and returned in `unpairedIds`; once the list
+   * contains it the row is emitted. Omitting the property preserves the
+   * historical immediate-emit behaviour for tests and callers that map a
+   * single payload statelessly.
+   *
+   * Bolus rows are NOT deferred: the paired Meal Bolus already anchors on the
+   * INSULIN marker (#330), so a standalone Correction Bolus and the later Meal
+   * Bolus share one identifier without any hold — deferring them would only
+   * add a poll of latency to correction insulin.
+   */
+  knownUnpairedIds?: readonly string[];
 }
 
 /**
@@ -866,6 +891,9 @@ export function mapMarkers(
     undatable: 0,
     suspendLevel: null,
   };
+  const deferUnpaired = ctx?.knownUnpairedIds !== undefined;
+  if (deferUnpaired) out.unpairedIds = [];
+  const knownUnpaired = new Set(ctx?.knownUnpairedIds ?? []);
   if (!Array.isArray(markers) || markers.length === 0) return out;
   // Snap once, here, so every marker in this payload is dated off the same
   // slot-aligned grid — see quantiseAnchor() for why the raw anchor is unusable.
@@ -1119,6 +1147,14 @@ export function mapMarkers(
    * hashed is the MARKER — its type, minute and (for a bolus) programmed
    * split — none of which the pairing outcome can move.
    */
+  const idForMarker = (m: CareLinkMarker, created: number): string =>
+    treatmentId(
+      identityOf(m, created),
+      String(m.type),
+      markerContent(m),
+      ordinals.get(m) ?? 0,
+    );
+
   const emit = (
     m: CareLinkMarker,
     eventType: string,
@@ -1127,12 +1163,7 @@ export function mapMarkers(
   ): Record<string, unknown> | null => {
     const created = resolveTime(m);
     if (created === null) { out.undatable++; return null; }
-    const id = treatmentId(
-      identityOf(m, created),
-      String(m.type),
-      markerContent(m),
-      ordinals.get(m) ?? 0,
-    );
+    const id = idForMarker(m, created);
     const t: Record<string, unknown> = {
       _id: id,
       // ⚠ THE DEDUPE KEY ON A REAL NIGHTSCOUT IS `identifier`, NOT `_id` (#240).
@@ -1445,6 +1476,11 @@ export function mapMarkers(
      */
     let identityMarker: CareLinkMarker = mealMarker;
     if (bolus) {
+      // Keep the bolus anchor (#330): the INSULIN marker is the one present in
+      // every poll that publishes either row, including when a meal marker
+      // drains out of CareLink's 24 h window before its bolus. Flipping to the
+      // meal marker here would duplicate the dose or erase `insulin` at the
+      // window edge.
       identityMarker = bolus;
     } else if (meal.at !== null) {
       // A bolus already spoken for belongs to ANOTHER meal. Anchoring this meal
@@ -1495,6 +1531,17 @@ export function mapMarkers(
       }
     } else if (carbs !== undefined && carbs > 0) {
       // A meal with no bolus still happened; record the carbs.
+      // #358: hold the first sighting for one poll. If the bolus arrives on the
+      // next payload the paired Meal Bolus is emitted once under the bolus
+      // anchor and no Carb Correction row was ever published. If the meal is
+      // still alone next poll, `knownUnpairedIds` lets it emit under its
+      // remembered identifier.
+      const created = resolveTime(identityMarker);
+      if (deferUnpaired && created !== null) {
+        const standaloneId = idForMarker(identityMarker, created);
+        out.unpairedIds!.push(standaloneId);
+        if (!knownUnpaired.has(standaloneId)) continue;
+      }
       emit(identityMarker, 'Carb Correction', round(carbs));
     } else {
       // 0 g of carbs corrects nothing and asserts nothing: an empty event.
@@ -1539,6 +1586,9 @@ export function mapMarkers(
         );
         continue;
       }
+      // Standalone boluses emit immediately: the paired row anchors on the
+      // same INSULIN marker (#330), so there is no identity to protect and a
+      // hold would only delay correction IOB by a poll.
       const t = emit(marker, 'Correction Bolus', undefined, round(insulin));
       if (t) {
         applyBolusShape(t, marker);
@@ -1702,5 +1752,6 @@ export function mapMarkers(
   // an onset on the next one.
   out.suspendLevel = sawSuspendMarker ? suspendLevel : null;
 
+  if (out.unpairedIds) out.unpairedIds = [...new Set(out.unpairedIds)];
   return out;
 }

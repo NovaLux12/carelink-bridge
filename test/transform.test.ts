@@ -1040,3 +1040,32 @@ describe('v13 marker future-date gate uses wall-clock now (audit 2026-12-15)', (
     expect(res.treatments[0]['created_at']).toBe('2026-11-29T11:08:21.000Z');
   });
 });
+
+describe('#358 transform propagates knownUnpairedIds and defers standalone rows', () => {
+  it('holds a first-sighting standalone meal, then emits it on the next poll', () => {
+    const base = {
+      clientTimeZoneName: 'GMT+00:00',
+      sgs: [{ timestamp: '2026-11-29T11:05:00', sg: 120 }],
+      markers: [{
+        type: 'MEAL',
+        timestamp: '2026-11-29T11:08:21',
+        displayTime: '2026-11-29T11:08:21',
+        data: { dataValues: { amount: 45 }, resourceValues: {} },
+      }],
+    } as unknown as CareLinkData;
+    const first = transform(base, 288, {
+      nowMs: Date.parse('2026-11-29T11:10:00Z'),
+      knownUnpairedIds: [],
+    });
+    expect(first.treatments).toHaveLength(0);
+    expect(first.unpairedIds).toHaveLength(1);
+
+    const second = transform(base, 288, {
+      nowMs: Date.parse('2026-11-29T11:10:00Z'),
+      knownUnpairedIds: first.unpairedIds,
+    });
+    expect(second.treatments).toHaveLength(1);
+    expect(second.treatments[0]['eventType']).toBe('Carb Correction');
+    expect(second.treatments[0]['_id']).toBe(first.unpairedIds![0]);
+  });
+});
