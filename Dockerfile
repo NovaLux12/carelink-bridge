@@ -6,17 +6,24 @@
 #
 #   docker build -t carelink-bridge .
 #   docker run -d --name carelink-bridge --env-file .env \
-#     -e CARELINK_STATE_FILE=/data/state.json -v carelink-data:/data \
+#     -e CARELINK_LOGINDATA_FILE=/data/logindata.json -v carelink-data:/data \
 #     carelink-bridge
-#   docker cp logindata.json carelink-bridge:/app/logindata.json
+#   docker cp logindata.json carelink-bridge:/data/logindata.json
 #   docker restart carelink-bridge
 #
 # ⚠ Do NOT bind-mount logindata.json, with or without :ro. Token refresh writes
 # a temp file and renames it over the destination, and rename onto a bind-mounted
 # FILE fails with EBUSY either way — after which every fetch fails with a bare
-# errno and the container never re-logins. Measured, not theorised. The `docker
-# cp` above is the write path that works; `docker exec carelink-bridge npm run
-# doctor:dist` is the pre-flight (the compiled form).
+# errno and the container never re-logins. Measured, not theorised. Mounting a
+# DIRECTORY and pointing CARELINK_LOGINDATA_FILE into it (#341) is what keeps the
+# token across rebuilds: the rename target is then a real inode in the volume.
+# `docker cp` into that volume is the write path that works; `docker exec
+# carelink-bridge npm run doctor:dist` is the pre-flight (the compiled form).
+#
+# A login can also be completed with no TTY at all by setting
+# CARELINK_LOGIN_CALLBACK_URL to the redirect URL — and with no token, no TTY and
+# no callback URL, `dist/main.js` exits 78 with a message naming the missing
+# login rather than waiting at a readline prompt forever (#341).
 #
 # The image enables the loopback-only observability server by default
 # (CARELINK_METRICS_PORT=8081) so the HEALTHCHECK can probe /healthz.
@@ -63,8 +70,9 @@ COPY package.json package-lock.json ./
 # fail to LOAD and `doctor`/`login`/the daemon would all be broken in this image.
 # Verified by hiding node_modules/puppeteer-core and importing the built module.
 #
-# Login in a container therefore uses strategy 3 (paste the redirect URL into
-# `docker run -it`), which is the documented path for headless installs.
+# Login in a container therefore uses strategy 3 — paste the redirect URL into
+# `docker run -it`, or set CARELINK_LOGIN_CALLBACK_URL so no prompt is needed at
+# all — which is the documented path for headless installs (#341).
 RUN npm ci --omit=dev --omit=optional && npm cache clean --force
 COPY --from=build --chown=node:node /app/dist ./dist
 # /app must be writable for state.json (USER node below).

@@ -80,12 +80,27 @@ describe('data-file path resolution is centralised', () => {
   it('every consumer imports the shared helper', () => {
     // Not "must contain the string" — must actually import it, so a stale copy
     // of the logic cannot sit alongside an unused import.
+    //
+    // The helper is `resolveLoginDataFile` (which wraps `siblingDataFile` and
+    // honours CARELINK_LOGINDATA_FILE, #341), not the raw path arithmetic:
+    // a consumer that imported only the older `siblingDataFile` would resolve a
+    // different file from the one login wrote as soon as the override is set.
     const consumers = ['login.ts', 'doctor.ts', 'carelink/client.ts'];
     for (const rel of consumers) {
       const src = fs.readFileSync(path.join(SRC, rel), 'utf8');
-      expect(src, `${rel} must import siblingDataFile`).toMatch(
-        /import\s*\{[^}]*siblingDataFile[^}]*\}\s*from\s*'\.\.?\/(\.\.\/)?data-paths\.js'/,
+      expect(src, `${rel} must import resolveLoginDataFile`).toMatch(
+        /import\s*\{[^}]*resolveLoginDataFile[^}]*\}\s*from\s*'\.\.?(\/\.\.)?\/data-paths\.js'/,
       );
     }
+  });
+
+  it('main.ts resolves the token through login.ts, never by hand', () => {
+    // main.ts is the daemon entrypoint and is unimportable (importing it starts
+    // the loop), so this is a source check like the shutdown wiring one. It must
+    // see the same path login() wrote — including a CARELINK_LOGINDATA_FILE
+    // override — which it only does by calling the helper's export.
+    const src = stripComments(fs.readFileSync(path.join(SRC, 'main.ts'), 'utf8'));
+    expect(src).toMatch(/import\s*\{[^}]*loginDataFile[^}]*\}\s*from\s*'\.\/login\.js'/);
+    expect(src).not.toMatch(/path\.(join|resolve)\([^)]*logindata\.json/);
   });
 });

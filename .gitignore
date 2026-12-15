@@ -12,6 +12,11 @@ state.json
 # STAGEABLE path — mode 0600 does not help, because `git add -A` runs as the
 # owner. `carelink_pkce_login.py` writes the same filename.
 *.json.tmp
+# The pending PKCE verifier a headless login parks beside the token
+# (`logindata.json.pending-login.json`, src/login-pending.ts). A verifier plus an
+# authorization code is a credential pair, and the destination rule above does not
+# match a sidecar with a longer name.
+logindata.json.pending-login.json
 # The PKCE helper's in-flight verifier, written to the repo root.
 .pkce-verifier
 *.env

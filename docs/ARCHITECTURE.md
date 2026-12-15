@@ -366,6 +366,20 @@ a substantially larger job than the current HTTP scrape, and a moving target.
 nothing. On a desktop, Strategy 2. The roadmap's "expect Strategy 1 to fail on
 MFA" framing is wrong — it fails *before* MFA is ever reached.
 
+**What that means for a non-interactive start (#341).** Because Strategy 1
+cannot work, there is no HTTP-only login to fall back on: a headless instance
+cannot authenticate itself. Two things are therefore explicit rather than
+implied. The one human step can be moved elsewhere — log in on a machine with a
+browser and supply the token file (whose path is `CARELINK_LOGINDATA_FILE`), or
+supply the redirect URL as `CARELINK_LOGIN_CALLBACK_URL` so Strategy 3 needs no
+prompt. And when neither is available, Strategy 3 throws instead of blocking:
+`readline` on a non-TTY stdin never settles, so the process used to report
+`active (running)` at a prompt forever while holding no credential (measured
+2026-12-04, `findings-log/2026-12-04-recovery-path-is-interactive` §1).
+`main.ts` now logs the missing path and exits 78, which the unit's
+`RestartPreventExitStatus=78` turns into a stop rather than a restart loop that
+re-posts credentials to Auth0.
+
 ### The discovery version pin
 
 The string `'android/3.6'` in `src/discovery.ts` is **load-bearing,

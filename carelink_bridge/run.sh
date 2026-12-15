@@ -14,10 +14,10 @@
 #   So take ownership, then hand the process back to `node`.
 #
 # JOB 2 — reconcile logindata.json.
-#   `LOGINDATA_FILE` is pinned to /app/logindata.json and is NOT configurable
-#   (verified in the published image: `import('/app/dist/login.js')` reports
-#   LOGINDATA_FILE=/app/logindata.json). /app is the container's own filesystem,
-#   so anything written there is destroyed on every container recreate — which in
+#   `LOGINDATA_FILE` defaults to /app/logindata.json and CAN be moved with
+#   CARELINK_LOGINDATA_FILE (#341); this app keeps that variable unset so the
+#   layout below is unchanged. /app is the container's own filesystem, so
+#   anything written there is destroyed on every container recreate — which in
 #   Home Assistant means every app update and every restore.
 #
 #   The token cannot be bind-mounted either: refresh rewrites it via

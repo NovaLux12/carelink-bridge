@@ -9,7 +9,8 @@ import qs from 'qs';
 import type { Browser, Page } from 'puppeteer-core';
 import type { LoginData, Auth0SSOConfig, DiscoverResponse } from './types/carelink.js';
 import { writeLoginDataAtomic } from './carelink/token.js';
-import { siblingDataFile, isBundledBuild } from './data-paths.js';
+import { clearPendingLogin, codeChallengeFor, loadPendingLogin, savePendingLogin, type PendingLogin } from './login-pending.js';
+import { resolveLoginDataFile, isBundledBuild } from './data-paths.js';
 import { selectAuth0ConfigUrl } from './login-errors.js';
 import { DISCOVERY_APP_VERSION, buildDiscoveryUrl } from './discovery.js';
 import { assertVendorHost } from './vendor-hosts.js';
@@ -20,11 +21,28 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 /**
  * Where `logindata.json` lives.
  *
- * Resolved through `siblingDataFile` so the compiled layout and the
- * single-file bundle agree — see `src/data-paths.ts` for why the two need
- * different arithmetic and what went wrong without it.
+ * Resolved on call through `resolveLoginDataFile` so three things stay true at
+ * once: the compiled layout and the single-file bundle agree (see
+ * `src/data-paths.ts`), `CARELINK_LOGINDATA_FILE` can move the token into a
+ * container volume, and the environment is read after `dotenv.config()` has run
+ * (ESM evaluates imports before any module body, so a constant here would miss
+ * a value set in `.env`).
+ *
+ * Exported as a function rather than a constant for that last reason — every
+ * consumer must resolve it at the moment it reads or writes the token, not at
+ * import time.
  */
-export const LOGINDATA_FILE = siblingDataFile(import.meta.url, 'logindata.json');
+export function loginDataFile(): string {
+  return resolveLoginDataFile(import.meta.url);
+}
+
+/**
+ * Env var that supplies the OAuth callback URL instead of a prompt (#341).
+ *
+ * The point is that the last interactive step becomes an environment variable,
+ * so a container can be given one and never needs a TTY.
+ */
+export const CALLBACK_URL_ENV = 'CARELINK_LOGIN_CALLBACK_URL';
 
 
 function toBase64Url(buf: Buffer): string {
@@ -34,13 +52,36 @@ function toBase64Url(buf: Buffer): string {
     .replace(/=/g, '');
 }
 
+/**
+ * Ask one question on the terminal.
+ *
+ * ⚠ THE CLOSE HANDLER IS NOT OPTIONAL (#341).
+ *
+ * `rl.question()` only invokes its callback when an answer arrives. Under
+ * systemd stdin is `/dev/null`, so it never does: the process sat at
+ * `readline` at `ActiveState=active / SubState=running` — looking healthy,
+ * holding no credential, and issuing no requests (measured 2026-12-04,
+ * `findings-log/2026-12-04-recovery-path-is-interactive`). Node eventually
+ * printed `Detected unsettled top-level await` and exited 13 with nothing
+ * naming the login.
+ *
+ * Rejecting on `close` means an EOF can never become an unanswered promise.
+ */
 function prompt(question: string): Promise<string> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise(resolve => {
-    rl.question(question, answer => {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
       rl.close();
-      resolve(answer.trim());
-    });
+      settle();
+    };
+    rl.on('close', () => finish(() => reject(new Error(
+      'The login prompt was closed before a callback URL was entered (stdin reached EOF). ' +
+        'Run `npm run login` on a machine with a browser, or set ' + CALLBACK_URL_ENV + '.',
+    ))));
+    rl.question(question, answer => finish(() => resolve(answer.trim())));
   });
 }
 
@@ -51,8 +92,66 @@ function openBrowser(url: string): void {
   exec(`${cmd} "${url}"`);
 }
 
-function findBrowserPath(): string | undefined {
-  if (process.platform === 'win32') {
+/**
+ * Absolute locations a Linux browser is installed at, in preference order.
+ *
+ * ⚠ CHECKED BEFORE THE `PATH` LOOKUP, AND THAT IS THE FIX (#341).
+ *
+ * `findBrowserPath()` used to shell out to `which` and nothing else. The systemd
+ * unit sets a deliberately narrow `PATH`, and Chromium on this host is
+ * `/snap/bin/chromium`, which was not on it — so strategy 2 aborted with
+ * "No Chrome, Edge, or Chromium browser found" under systemd while working from
+ * a login shell. A strategy that works when a human runs it and cannot work when
+ * the unit runs it is the wiring defect this repo keeps finding (measured
+ * 2026-12-04, `findings-log/2026-12-04-recovery-path-is-interactive` §2).
+ *
+ * The unit now also carries `/snap/bin` in its `PATH`; this list is the belt to
+ * that pair of braces, and it is what makes the lookup independent of whoever
+ * started the process.
+ */
+export const LINUX_BROWSER_PATHS = [
+  '/snap/bin/chromium',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/microsoft-edge',
+] as const;
+
+/** Browser names worth asking `PATH` about, in preference order. */
+const LINUX_PATH_BROWSERS = [
+  'google-chrome',
+  'google-chrome-stable',
+  'chromium-browser',
+  'chromium',
+  'microsoft-edge',
+] as const;
+
+export interface BrowserDiscoveryOptions {
+  /** Override the platform (tests). */
+  platform?: NodeJS.Platform;
+  /** Override the existence check (tests). */
+  exists?: (candidate: string) => boolean;
+  /** Override the `PATH` lookup (tests). Return `undefined` for "not found". */
+  which?: (name: string) => string | undefined;
+}
+
+/** `which`, without throwing. Only ever a fallback now — see LINUX_BROWSER_PATHS. */
+function whichSync(name: string): string | undefined {
+  try {
+    const result = execSync(`which ${name}`, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    return result === '' ? undefined : result;
+  } catch {
+    return undefined;
+  }
+}
+
+export function findBrowserPath(options: BrowserDiscoveryOptions = {}): string | undefined {
+  const platform = options.platform ?? process.platform;
+  const exists = options.exists ?? ((candidate: string) => fs.existsSync(candidate));
+  const which = options.which ?? whichSync;
+
+  if (platform === 'win32') {
     const prefixes = [
       process.env['LOCALAPPDATA'],
       process.env['PROGRAMFILES'],
@@ -66,27 +165,28 @@ function findBrowserPath(): string | undefined {
     for (const prefix of prefixes) {
       for (const browser of browsers) {
         const p = path.join(prefix, browser);
-        if (fs.existsSync(p)) return p;
+        if (exists(p)) return p;
       }
     }
     return undefined;
   }
 
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     const browsers = [
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
       '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
       '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
     ];
-    return browsers.find(p => fs.existsSync(p));
+    return browsers.find(p => exists(p));
   }
 
-  // Linux
-  for (const name of ['google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium', 'microsoft-edge']) {
-    try {
-      const result = execSync(`which ${name}`, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-      if (result) return result;
-    } catch { /* not found */ }
+  // Linux: absolute paths first — the unit's PATH is narrower than a shell's.
+  for (const candidate of LINUX_BROWSER_PATHS) {
+    if (exists(candidate)) return candidate;
+  }
+  for (const name of LINUX_PATH_BROWSERS) {
+    const found = which(name);
+    if (found) return found;
   }
   return undefined;
 }
@@ -454,44 +554,170 @@ async function loginViaBrowser(
 }
 
 // ---------------------------------------------------------------------------
-// Strategy 3: Terminal paste fallback
+// Strategy 3: Terminal paste fallback (or a supplied callback URL)
 // ---------------------------------------------------------------------------
+
+/**
+ * Pull the `code` parameter out of an OAuth callback URL.
+ *
+ * Pure, so it can be tested without a terminal or a network. Both shapes occur
+ * in practice: the real redirect is the custom scheme named by `redirect_uri`
+ * (`com.medtronic.carepartner:/sso?code=…`, note the single slash), and people
+ * paste an `https://…/callback` URL when their browser rewrote it. That is why
+ * this matches a query fragment rather than parsing an http URL.
+ */
+export function extractCallbackCode(raw: string): string | undefined {
+  const text = raw.trim();
+  if (text === '') return undefined;
+  const match = text.match(/[?&#]code=([^&?#\s]+)/);
+  if (!match) return undefined;
+  let code = match[1];
+  try {
+    code = decodeURIComponent(code);
+  } catch {
+    // An OAuth code is opaque; a malformed percent-escape is still usable raw.
+  }
+  return code === '' ? undefined : code;
+}
+
+/**
+ * Decide how strategy 3 gets its authorization code, without touching a
+ * terminal — the terminal is passed in as `ask`.
+ *
+ * Three cases, and the third is the one that used to hang:
+ *
+ * 1. Config: `CARELINK_LOGIN_CALLBACK_URL` is set → take the code from it. No
+ *    prompt, no URL printed, no browser opened. This is the only way to
+ *    complete a login with no human at all.
+ * 2. stdin is a TTY → ask, as before.
+ * 3. stdin is NOT a TTY and no URL was supplied → throw immediately. The old
+ *    code asked anyway, and under systemd that promise never settled: the unit
+ *    reported `active (running)` at a readline prompt forever while holding no
+ *    credential (measured 2026-12-04,
+ *    `findings-log/2026-12-04-recovery-path-is-interactive` §1).
+ *
+ * `expectedState` is the `state` of the authorize URL this attempt issued. When
+ * the supplied URL carries a different one it came from another attempt, and its
+ * code cannot be redeemed with this attempt's verifier — so that is rejected
+ * here rather than as an opaque `invalid_grant` from the token endpoint.
+ */
+export async function resolveTerminalAuthCode(
+  env: NodeJS.ProcessEnv,
+  isTTY: boolean,
+  ask: (question: string) => Promise<string>,
+  expectedState?: string,
+): Promise<string> {
+  const supplied = (env[CALLBACK_URL_ENV] ?? '').trim();
+  if (supplied !== '') {
+    const code = extractCallbackCode(supplied);
+    if (!code) {
+      throw new Error(
+        CALLBACK_URL_ENV + ' is set but contains no `code=` parameter. ' +
+          'Paste the full URL the browser was redirected to, e.g. ' +
+          "'<redirect-url>?code=…' — the address the browser actually landed on.",
+      );
+    }
+    const suppliedState = (supplied.match(/[?&#]state=([^&?#\s]+)/) ?? [])[1];
+    if (expectedState && suppliedState && suppliedState !== expectedState) {
+      throw new Error(
+        CALLBACK_URL_ENV + ' holds the result of a DIFFERENT login attempt ' +
+          "(its `state` does not match this attempt's). An authorization code is bound " +
+          'to the PKCE challenge that requested it, so it cannot be redeemed here. Open the ' +
+          'authorize URL the bridge logged for THIS attempt and supply that redirect URL, or ' +
+          'start a fresh login.',
+      );
+    }
+    logger.info('Using the callback URL from ' + CALLBACK_URL_ENV, { component: 'login' });
+    return code;
+  }
+
+  if (!isTTY) {
+    throw new Error(
+      'The login needs a human and stdin is not a terminal. Auth0\'s Universal Login ' +
+        'page is JavaScript-rendered, so there is no HTTP-only way to log in ' +
+        '(findings-log/2026-11-14-first-authenticated-login §4). Two supported ' +
+        'non-interactive options: run `npm run login` on a machine with a browser ' +
+        '(it writes logindata.json — copy it here, or point ' +
+        'CARELINK_LOGINDATA_FILE at it), or open the authorize URL logged above, log in, ' +
+        'and start again with ' + CALLBACK_URL_ENV + ' set to the redirect URL.',
+    );
+  }
+
+  const pastedUrl = await ask('Paste the URL here: ');
+  const code = extractCallbackCode(pastedUrl);
+  if (!code) {
+    throw new Error('No code= found in that URL.');
+  }
+  return code;
+}
+
+interface TerminalStrategyOptions {
+  /** The code is coming from `CARELINK_LOGIN_CALLBACK_URL`: print nothing, open nothing. */
+  suppliedCallbackUrl?: boolean;
+  /** The `state` from the authorize URL an earlier run issued, if any. */
+  expectedState?: string;
+  /** Where to park the PKCE verifier so a later run can redeem the code. */
+  tokenPath: string;
+}
+
 async function loginViaTerminal(
   ssoConfig: Auth0SSOConfig,
   baseUrl: string,
-  codeChallenge: string,
+  codeVerifier: string,
+  options: TerminalStrategyOptions,
 ): Promise<string> {
   const client = ssoConfig.client;
   const authorizeUrl = baseUrl + ssoConfig.system_endpoints.authorization_endpoint_path;
+  const state = options.expectedState ?? toBase64Url(crypto.randomBytes(16));
   const params = {
     client_id: client.client_id,
     response_type: 'code',
     scope: client.scope,
     audience: client.audience,
     redirect_uri: client.redirect_uri,
-    code_challenge: codeChallenge,
+    code_challenge: codeChallengeFor(codeVerifier),
     code_challenge_method: 'S256',
-    state: toBase64Url(crypto.randomBytes(16)),
+    state,
   };
   const fullUrl = authorizeUrl + '?' + qs.stringify(params);
 
-  console.log('');
-  console.log('Open this URL and log in:');
-  console.log(fullUrl);
-  console.log('');
-  console.log('After login the page will error — that\'s expected.');
-  console.log('Open DevTools (F12) > Network tab, filter for "code=".');
-  console.log('Right-click the request > Copy > Copy URL, then paste below.');
-  console.log('');
+  if (!options.suppliedCallbackUrl) {
+    console.log('');
+    console.log('Open this URL and log in:');
+    console.log(fullUrl);
+    console.log('');
+    console.log('After login the page will error — that\'s expected.');
+    console.log('Open DevTools (F12) > Network tab, filter for "code=".');
+    console.log('Right-click the request > Copy > Copy URL, then paste below.');
+    console.log('');
+    console.log('No terminal? Open that URL from the log, log in, then restart with');
+    console.log(CALLBACK_URL_ENV + '=<the redirect URL> set.');
+    console.log('');
 
-  openBrowser(fullUrl);
+    // Park the verifier BEFORE waiting, so the no-terminal route above works even
+    // when this run ends at a prompt that is never answered (#341). A new
+    // verifier is issued each run, so a stale record is worthless — which is why
+    // the two documents replace each other rather than accumulating.
+    try {
+      savePendingLogin(options.tokenPath, { verifier: codeVerifier, state, createdAt: Date.now() });
+    } catch (err) {
+      logger.warn('Could not save the pending PKCE verifier — the callback-URL route will not work for this attempt', {
+        component: 'login',
+        error: (err as Error).message,
+      });
+    }
 
-  const pastedUrl = await prompt('Paste the URL here: ');
-  const codeMatch = pastedUrl.match(/code=([^&]+)/);
-  if (!codeMatch) {
-    throw new Error('No code= found in that URL.');
+    // Only try to open a window when there IS a terminal session to show it in.
+    // On a headless box `xdg-open` fails silently and the URL is what matters.
+    if (process.stdin.isTTY) openBrowser(fullUrl);
   }
-  return codeMatch[1];
+
+  return resolveTerminalAuthCode(
+    process.env,
+    Boolean(process.stdin.isTTY),
+    prompt,
+    options.expectedState,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -500,16 +726,52 @@ async function loginViaTerminal(
 export async function login(isUS: boolean, username?: string, password?: string): Promise<LoginData> {
   const { ssoConfig, baseUrl } = await resolveAuth0Config(isUS);
   const client = ssoConfig.client;
+  const tokenPath = loginDataFile();
 
-  const codeVerifier = toBase64Url(crypto.randomBytes(32));
-  const codeChallenge = toBase64Url(
-    crypto.createHash('sha256').update(codeVerifier).digest(),
-  );
+  // A supplied callback URL is a COMPLETE answer to the login, so take strategy
+  // 3 directly. Attempting the other two first would be pointless — and strategy
+  // 1 in particular POSTs the username and password to Auth0, which is the exact
+  // request an operator supplying a code is trying to avoid (#341).
+  //
+  // ⚠ It also decides the PKCE verifier, and this is not an optimisation. A code
+  // is bound to the challenge in the authorize URL that requested it, so a code
+  // obtained from a URL an EARLIER run printed can only be redeemed with that
+  // run's verifier — which is why it was parked beside the token. Generating a
+  // fresh one here would fail the exchange with `invalid_grant`, which reads like
+  // a client bug rather than a two-run problem.
+  const callbackUrlSupplied = (process.env[CALLBACK_URL_ENV] ?? '').trim() !== '';
+  let pending: PendingLogin | undefined;
+  if (callbackUrlSupplied) {
+    pending = loadPendingLogin(tokenPath);
+    if (!pending) {
+      throw new Error(
+        CALLBACK_URL_ENV + ' is set, but no pending login attempt was found beside the ' +
+          'token (or it has expired). An authorization code is bound to the PKCE challenge ' +
+          'of the run that issued it, so the authorize URL has to come from a login attempt ' +
+          'this installation started. Start one — `npm run login`, or let the service start ' +
+          'and read the authorize URL from its log — then retry with the redirect URL.',
+      );
+    }
+  }
+
+  const codeVerifier = pending?.verifier ?? toBase64Url(crypto.randomBytes(32));
+  const codeChallenge = codeChallengeFor(codeVerifier);
 
   let authCode: string | undefined;
 
+  if (callbackUrlSupplied) {
+    logger.info('Using ' + CALLBACK_URL_ENV + ' — skipping the automated and browser strategies', {
+      component: 'login',
+    });
+    authCode = await loginViaTerminal(ssoConfig, baseUrl, codeVerifier, {
+      suppliedCallbackUrl: true,
+      expectedState: pending?.state,
+      tokenPath,
+    });
+  }
+
   // Strategy 1: Automated login (no browser)
-  if (username && password) {
+  if (!authCode && username && password) {
     try {
       authCode = await loginAutomated(username, password, ssoConfig, baseUrl, codeVerifier, codeChallenge);
     } catch (err) {
@@ -532,7 +794,7 @@ export async function login(isUS: boolean, username?: string, password?: string)
       const msg = (err as Error).message;
       logger.warn('Browser login failed', { component: 'login', error: msg });
       logger.info('Falling back to terminal...', { component: 'login' });
-      authCode = await loginViaTerminal(ssoConfig, baseUrl, codeChallenge);
+      authCode = await loginViaTerminal(ssoConfig, baseUrl, codeVerifier, { tokenPath });
     }
   }
 
@@ -564,8 +826,12 @@ export async function login(isUS: boolean, username?: string, password?: string)
     audience: client.audience,
   };
 
-  writeLoginDataAtomic(LOGINDATA_FILE, loginData);
-  logger.info('Saved to logindata.json', { component: 'login' });
+  writeLoginDataAtomic(tokenPath, loginData);
+  logger.info('Saved to ' + tokenPath, { component: 'login', path: tokenPath });
+  // The login succeeded with this verifier, so the parked copy is spent. Left
+  // behind, it would silently become the verifier for a LATER attempt's code and
+  // fail the exchange with an opaque `invalid_grant`.
+  clearPendingLogin(tokenPath);
   return loginData;
 }
 
@@ -601,8 +867,8 @@ export async function loginCli(): Promise<number> {
   const isUS = (process.env['MMCONNECT_SERVER'] || 'EU').toUpperCase() !== 'EU';
   logger.info(`Region: ${isUS ? 'US' : 'EU'}`, { component: 'login', region: isUS ? 'US' : 'EU' });
 
-  if (fs.existsSync(LOGINDATA_FILE)) {
-    logger.info('logindata.json already exists.', { component: 'login' });
+  if (fs.existsSync(loginDataFile())) {
+    logger.info('logindata.json already exists.', { component: 'login', path: loginDataFile() });
     logger.info('Delete it first if you want to re-login.', { component: 'login' });
     return 0;
   }

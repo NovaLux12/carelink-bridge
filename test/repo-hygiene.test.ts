@@ -152,6 +152,10 @@ describe('repo hygiene', () => {
     expect(ignored('logindata.json.tmp')).toBe(true);
     expect(ignored('state.json.tmp')).toBe(true);
     expect(ignored('.pkce-verifier')).toBe(true);
+    // #341: the parked PKCE verifier is `logindata.json.pending-login.json`, a
+    // DIFFERENT filename from the destination — the same sidecar trap, in a new
+    // file that pairs with an authorization code to form a credential.
+    expect(ignored('logindata.json.pending-login.json')).toBe(true);
   });
 
   it('keeps .dockerignore secret rules in step with .gitignore', () => {
@@ -164,7 +168,7 @@ describe('repo hygiene', () => {
       .split('\n')
       .map((l) => l.trim())
       .filter((l) => l !== '' && !l.startsWith('#'));
-    for (const required of ['.env.*', '*.env.*', 'logindata.json', 'state.json', '*.json.tmp']) {
+    for (const required of ['.env.*', '*.env.*', 'logindata.json', 'state.json', '*.json.tmp', 'logindata.json.pending-login.json']) {
       expect(patterns, `.dockerignore is missing ${required}`).toContain(required);
     }
   });
