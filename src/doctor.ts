@@ -12,7 +12,7 @@ import {
 import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, CumulusHttpError, cumulusRouteRetiredAdvice } from './carelink/cumulus.js';
 import { resolveServerName, buildUrls, cumulusSiblingGeneration } from './carelink/urls.js';
 import { newestReadingTimeMs, STALE_DATA_THRESHOLD_MINUTES } from './transform/index.js';
-import { siblingDataFile, isBundledBuild } from './data-paths.js';
+import { resolveLoginDataFile, isBundledBuild } from './data-paths.js';
 import type { LoginData, CareLinkData } from './types/carelink.js';
 
 /**
@@ -1305,7 +1305,9 @@ export const HELP = `carelink-bridge doctor [--deep] [--write-test]
  * authenticate is worse than no gate, because it is read as proof.
  */
 export async function doctorCli(argv: string[] = []): Promise<number> {
-  const loginDataPath = siblingDataFile(import.meta.url, 'logindata.json');
+  // Resolved on call, so CARELINK_LOGINDATA_FILE is honoured (and read after
+  // dotenv has loaded .env) — see `src/data-paths.ts`.
+  const loginDataPath = resolveLoginDataFile(import.meta.url);
 
   const args = parseDoctorArgs(argv);
   if (args.help) {

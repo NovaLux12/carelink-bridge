@@ -8,6 +8,9 @@ state.json
 # Same sidecar problem as .gitignore: the atomic writer's `.tmp` sibling holds
 # the full token set, and matching only the destination misses it.
 *.json.tmp
+# #341: the pending PKCE verifier parked beside the token is a credential pair
+# with the code it redeems, and the destination rules above do not match it.
+logindata.json.pending-login.json
 .pkce-verifier
 .env
 *.env

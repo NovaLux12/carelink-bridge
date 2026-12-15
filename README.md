@@ -143,33 +143,47 @@ EOF
 chmod 600 .env
 
 # 2. Log in once. This is interactive: it prints a URL, you open it, and paste
-#    the address you land on back into the terminal.
+#    the address you land on back into the terminal. The token is written into
+#    the /data volume, so rebuilds and recreates do NOT need a re-login.
 docker run -it --rm --env-file .env \
   -v "$PWD":/data \
-  -e CARELINK_STATE_FILE=/data/state.json \
+  -e CARELINK_LOGINDATA_FILE=/data/logindata.json \
   ghcr.io/novalux12/carelink-bridge:0.5.9 \
   node dist/login.js
 ```
 
-Then run it. `--env-file` reads the four settings, the volume keeps `state.json`
-and the token across restarts, and `/healthz` answers on `127.0.0.1:8081`:
+Then run it. `--env-file` reads the four settings, the volume keeps
+`logindata.json` and `state.json` across restarts and rebuilds, and `/healthz`
+answers on `127.0.0.1:8081`:
 
 ```bash
 docker run -d --name carelink-bridge --restart unless-stopped \
   --env-file .env \
   -v "$PWD":/data \
-  -e CARELINK_STATE_FILE=/data/state.json \
+  -e CARELINK_LOGINDATA_FILE=/data/logindata.json \
   -p 127.0.0.1:8081:8081 \
   ghcr.io/novalux12/carelink-bridge:0.5.9
 
 curl -s localhost:8081/healthz | jq
 ```
 
-**Read this before you skip the volume:** `state.json` and `logindata.json` live
-in `/data` here. Without the volume they are destroyed on every recreate, which
-silently resets the accepted-reading watermark and the circuit state, and costs
-you a re-login. The token also has to be re-copied after a recreate if you keep
-it outside the volume.
+**Read this before you skip the volume:** `CARELINK_LOGINDATA_FILE` and the
+default `state.json` both live in `/data` here. Without the volume the token is
+destroyed on every recreate — costing a re-login — and the accepted-reading
+watermark and circuit state reset silently. Mount the **directory**, never the
+single `logindata.json` file: token refresh renames a temp file over the
+destination, and a rename onto a bind-mounted file fails with `EBUSY`.
+
+Prefer not to paste anything at all? It is a two-run flow. Start the container
+once: it logs the authorize URL and exits 78 with that attempt parked beside the
+token. Open the URL in any browser, log in, then start again with
+`-e CARELINK_LOGIN_CALLBACK_URL='<the redirect URL you landed on>'` added to the
+run above (within 15 minutes) — the login takes the code from the environment and
+never prompts. Two runs are needed because an authorization code is bound to the
+PKCE challenge in the authorize URL that requested it. With no token, no TTY and
+no callback URL, `dist/main.js` logs what is missing and exits 78 instead of
+waiting at a prompt forever. Both are covered in
+[deploy/README.md](./deploy/README.md#login-npm-run-login).
 
 Pin the tag (`:0.5.9`) rather than using `:latest` — this talks to a
 reverse-engineered vendor API and you want to choose when it changes.

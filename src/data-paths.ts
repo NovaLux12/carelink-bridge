@@ -89,3 +89,54 @@ export function siblingDataFile(
   const root = findRoot(from);
   return path.join(root ?? from, filename);
 }
+
+/** Env var that overrides where `logindata.json` is read and written. */
+export const LOGINDATA_PATH_ENV = 'CARELINK_LOGINDATA_FILE';
+
+export interface LoginDataPathOptions extends DataPathOptions {
+  /** Environment source (tests). Defaults to `process.env`. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Where `logindata.json` lives: `CARELINK_LOGINDATA_FILE` when set, otherwise
+ * the sibling path from `siblingDataFile()`.
+ *
+ * WHY THE OVERRIDE EXISTS (#341)
+ * -----------------------------
+ * A container's token path was fixed at `/app/logindata.json` — the image's own
+ * filesystem — so every rebuild and every recreate destroyed the credential and
+ * cost a re-login. A bind-mounted *single file* cannot fix that either:
+ * `writeLoginDataAtomic` writes a sibling `.tmp` and renames over the
+ * destination, and `rename` onto a bind-mounted file returns `EBUSY` on `:ro`
+ * and `:rw` alike (measured 2026-11-14, `deploy/README.md`).
+ *
+ * A directory volume has no such problem — the rename target is a real inode in
+ * the volume — so pointing the token at a path *inside* the volume keeps it
+ * across rebuilds. That is what this env var is for:
+ *
+ *     -v carelink-data:/data -e CARELINK_LOGINDATA_FILE=/data/logindata.json
+ *
+ * The token still lands mode 0600 (see `writeLoginDataAtomic`), so the volume is
+ * no more readable than the package root was.
+ *
+ * WHY THIS IS A FUNCTION AND NOT A MODULE CONSTANT
+ * ------------------------------------------------
+ * `main.ts` calls `dotenv.config()` in its module body, and ESM evaluates every
+ * import before the first body statement — so a module-level resolution reads
+ * `process.env` *before* `.env` has been loaded and silently ignores a
+ * `CARELINK_LOGINDATA_FILE` set there. Resolving on call reads the environment
+ * the process actually has at the moment it uses the path, which is also the
+ * only way `login` and `client` cannot disagree about it.
+ */
+export function resolveLoginDataFile(
+  metaUrl: string,
+  options: LoginDataPathOptions = {},
+): string {
+  const env = options.env ?? process.env;
+  const override = (env[LOGINDATA_PATH_ENV] ?? '').trim();
+  if (override === '') return siblingDataFile(metaUrl, 'logindata.json', options);
+  // A relative override is resolved against the working directory, so it cannot
+  // mean one path in one entrypoint and another somewhere else.
+  return path.resolve(override);
+}

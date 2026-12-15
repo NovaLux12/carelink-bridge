@@ -102,15 +102,22 @@ The bridge authenticates to CareLink with OAuth. The first login is interactive
 — it needs a browser, or at minimum a terminal to paste a redirect URL into. It
 writes the result to `logindata.json`, and from then on refreshes it silently
 with the refresh token. **The container cannot do that first login**: the image
-has no browser at all, and the paste fallback blocks on a TTY that an app
-container does not have. Started without a token, the bridge enters the login
-flow, waits forever, and exits 13.
+has no browser at all, and the paste fallback needs a TTY that an app container
+does not have. Started without a token, with no TTY and no
+`CARELINK_LOGIN_CALLBACK_URL`, the bridge now logs the authorize URL and fails
+fast (exit 78, `EX_CONFIG`) instead of blocking forever at a prompt
+(#341). It still cannot complete a first login inside the app container by
+itself.
 
 Two further constraints, both measured rather than assumed:
 
-- **The path is not configurable.** `LOGINDATA_FILE` is pinned to
-  `/app/logindata.json` (verified inside the published image). There is no
-  `CARELINK_LOGINDATA_FILE` to point elsewhere.
+- **The path is configurable as of #341, but this app leaves it unset.** The
+  current source resolves `CARELINK_LOGINDATA_FILE` (default
+  `<deploy-dir>/logindata.json`, `/app/logindata.json` in the image) so a
+  container can keep the token in a persistent directory volume. The published
+  `0.5.9` image this app was verified against predates that and has the path
+  fixed; the app keeps the default so its `/app`, `/data` and `/config` seeding
+  below is unchanged.
 - **It cannot be bind-mounted.** Refresh rewrites the file atomically: it
   writes `logindata.json.tmp` and `rename`s it over the destination. A rename
   onto a bind-mounted *file* returns **`EBUSY`**, on `:ro` and `:rw` alike
@@ -282,8 +289,10 @@ Being precise about this matters more than the feature list.
   with exactly two platforms: `linux/amd64`, `linux/arm64`. There is **no
   armv7**, which is why `arch` here lists only `aarch64` and `amd64`.
 - The published image runs as `USER node` (uid 1000), `WORKDIR /app`,
-  `CMD ["node","dist/main.js"]`, and exposes `LOGINDATA_FILE=/app/logindata.json`
-  (read from inside the image).
+  `CMD ["node","dist/main.js"]`, and its token path is
+  `/app/logindata.json` (read from inside the image; the published `0.5.9`
+  image predates #341, which makes the path overridable with
+  `CARELINK_LOGINDATA_FILE` in current source).
 - Against a **root-owned `0755` `/data`** — the layout the Supervisor creates —
   `savePersistentState('/data/state.json')` fails with **`EACCES`**. That is why
   the entrypoint chowns `/data` before dropping privileges. With the entrypoint,

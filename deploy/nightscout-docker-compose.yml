@@ -100,6 +100,11 @@ services:
     environment:
       # Must point INTO the mounted volume above, or the mount is pointless and
       # state is still written to the container's /app.
+      #
+      # #341: the token can live in the volume too, so a rebuild/recreate does
+      # not cost a re-login. Set both, or just the token path — state.json
+      # defaults to the token's own directory.
+      CARELINK_LOGINDATA_FILE: /data/logindata.json
       CARELINK_STATE_FILE: /data/state.json
     volumes:
       # ⚠ DO NOT bind-mount logindata.json — not :ro and not :rw.
@@ -111,9 +116,10 @@ services:
       # refresh cannot be written, every fetch fails with a bare errno, and the
       # bridge never re-logins because the file is still sitting there.
       #
-      # Instead: leave the token out of the image entirely and copy it in with
-      # `docker cp`, or mount a DIRECTORY and point CARELINK_STATE_FILE at a
-      # volume. See deploy/README.md § "Docker: the token file".
+      # Instead: leave the token out of the image and seed it once with
+      # `docker cp` into the /data VOLUME (a real directory, so the refresh
+      # rename succeeds). CARELINK_LOGINDATA_FILE above is what points at it.
+      # See deploy/README.md § "Docker: the token file".
       #
       # Kept as a commented example of what not to do, because this line shipped
       # that way and looked harmless.

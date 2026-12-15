@@ -18,7 +18,7 @@ import { logPayloadCensus } from '../payload-census.js';
 import { assertUserInfoShape } from '../login-errors.js';
 import { payloadAge, fresherPayload } from './freshness.js';
 import { assertVendorHost } from '../vendor-hosts.js';
-import { siblingDataFile } from '../data-paths.js';
+import { resolveLoginDataFile } from '../data-paths.js';
 import type { CareLinkData, CareLinkUserInfo, CareLinkPatientLink, CareLinkCountrySettings, DiscoverResponse } from '../types/carelink.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -92,7 +92,11 @@ export class CareLinkClient {
     // `'..', '..'` here put the token at `/logindata.json` for a bundle in
     // `/tmp/bundletest` — the filesystem root — which cannot be the file login
     // wrote.
-    this.loginDataPath = siblingDataFile(import.meta.url, 'logindata.json');
+    //
+    // Resolved here, in the constructor, rather than at import time, so
+    // `CARELINK_LOGINDATA_FILE` (which can put the token in a container volume)
+    // is read after `dotenv.config()` has run — see `src/data-paths.ts`.
+    this.loginDataPath = resolveLoginDataFile(import.meta.url);
     this.circuitBreaker = new CircuitBreaker(
       options.circuitThreshold ?? DEFAULT_CIRCUIT_THRESHOLD,
       options.circuitCooldownMs ?? DEFAULT_CIRCUIT_COOLDOWN_MS,

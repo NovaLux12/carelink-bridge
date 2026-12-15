@@ -12,6 +12,46 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Login: the last interactive step can now be removed, and a missing login fails loudly (#341)
+
+Measured on the live deployment (2026-12-04): with no credential the unit
+reported `active (running)` forever, sitting at a `readline` prompt that would
+never be answered — while holding no token and issuing no requests. Three
+separate causes, three fixes.
+
+- **`CARELINK_LOGINDATA_FILE` sets where the token is read and written**, so a
+  container can keep `logindata.json` inside a persistent directory volume
+  (`/data/logindata.json`) and survive rebuilds. A bind-mounted single *file*
+  still cannot work — refresh renames a temp file over it and that returns
+  `EBUSY` — which is why an override path was needed rather than a mount.
+- **`findBrowserPath()` checks well-known absolute paths on Linux before
+  `PATH`** (`/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`,
+  `/usr/bin/chromium-browser`, `/usr/bin/chromium`, `/usr/bin/microsoft-edge`,
+  `/snap/bin/chromium`), and the unit now has `/snap/bin` in its
+  `Environment=PATH`. Previously the browser strategy
+  worked from a login shell and could not be attempted under systemd, because
+  Chromium is a snap that was not on the unit's `PATH`.
+- **`CARELINK_LOGIN_CALLBACK_URL` supplies the OAuth redirect URL**, so strategy
+  3 needs no prompt, prints no URL and opens no browser. It is a two-run flow by
+  necessity: a code is bound to the PKCE challenge of the run that issued the
+  authorize URL, so the verifier is parked beside the token
+  (`logindata.json.pending-login.json`, 0600, 15-minute expiry, deleted on
+  success) and a second run redeems the code with it. With no TTY and no callback
+  URL the login now throws immediately — and `prompt()` rejects on readline
+  close/EOF, so it cannot hang on any input.
+- **A login that cannot be obtained non-interactively exits 78** with a message
+  naming the token path and both remedies, and the unit sets
+  `RestartPreventExitStatus=78`. `Restart=on-failure` with `StartLimitBurst=5`
+  would otherwise relaunch it five times in five minutes, POSTing the username
+  and password to Auth0 on every attempt. A transient network/discovery error
+  still exits 1 and follows the normal retry path.
+
+No change to strategy 1: Auth0's Universal Login is JavaScript-rendered and
+serves no `<form>` element, so it cannot be scraped into working
+(`carelink-api-research` `findings-log/2026-11-14-first-authenticated-login` §4).
+The docs now say plainly that the login cannot be made fully headless, and list
+the two supported non-interactive paths instead.
+
 ### Changed
 
 - **Device identity now resolves the model from the fields a live payload

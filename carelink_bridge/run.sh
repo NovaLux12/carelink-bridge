@@ -14,10 +14,10 @@
 #   So take ownership, then hand the process back to `node`.
 #
 # JOB 2 — reconcile logindata.json.
-#   `LOGINDATA_FILE` is pinned to /app/logindata.json and is NOT configurable
-#   (verified in the published image: `import('/app/dist/login.js')` reports
-#   LOGINDATA_FILE=/app/logindata.json). /app is the container's own filesystem,
-#   so anything written there is destroyed on every container recreate — which in
+#   The token path defaults to /app/logindata.json and CAN be moved with
+#   CARELINK_LOGINDATA_FILE (#341); this app keeps that variable unset so the
+#   layout below is unchanged. /app is the container's own filesystem, so
+#   anything written there is destroyed on every container recreate — which in
 #   Home Assistant means every app update and every restore.
 #
 #   The token cannot be bind-mounted either: refresh rewrites it via
@@ -81,7 +81,7 @@ if [ -n "$SRC" ]; then
 else
   echo "[ha-app] WARNING: no logindata.json found in /config or /data." >&2
   echo "[ha-app] The bridge cannot log in here: the image has no browser, and the" >&2
-  echo "[ha-app] paste fallback needs a TTY, so it will exit 13 instead." >&2
+  echo "[ha-app] paste fallback needs a TTY, so it will fail fast with exit 78 instead." >&2
   echo "[ha-app] Put a logindata.json in the app's config folder and restart." >&2
   echo "[ha-app] See DOCS.md, 'Getting logindata.json in'." >&2
 fi

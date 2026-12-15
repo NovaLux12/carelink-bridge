@@ -41,6 +41,7 @@ const DOCS = [
   'CHANGELOG.md',
   'WHATS-NEW.md',
   'docs',
+  'carelink_bridge',
 ];
 
 /** Directories never worth scanning. */

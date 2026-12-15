@@ -34,7 +34,7 @@ import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
 import type { Server } from 'node:http';
 import { startObserveServer } from './observe-server.js';
-import { login, LOGINDATA_FILE } from './login.js';
+import { login, loginDataFile, LoginRequiresHumanError } from './login.js';
 import { loadPersistentState, savePersistentState, type PersistentState } from './persistent-state.js';
 import type { NightscoutSGVEntry, NightscoutDeviceStatus } from './types/nightscout.js';
 
@@ -44,7 +44,10 @@ logger.setLogFormat(config.logFormat);
 
 // Persistent state (issue #9 item 4): survives restarts, mode 0600.
 // Default sits next to logindata.json; override with CARELINK_STATE_FILE.
-const STATE_FILE = config.stateFile || path.join(path.dirname(LOGINDATA_FILE), 'state.json');
+// `loginDataFile()` is called here, after `dotenv.config()` above, so a
+// CARELINK_LOGINDATA_FILE set in .env moves BOTH files to the same directory
+// (e.g. a container volume) rather than sending state.json somewhere else.
+const STATE_FILE = config.stateFile || path.join(path.dirname(loginDataFile()), 'state.json');
 const persisted: PersistentState = loadPersistentState(STATE_FILE);
 if (persisted.lastSuccessTimestamp !== null) {
   logger.info(`Restored last success: ${new Date(persisted.lastSuccessTimestamp).toISOString()}`, { component: 'state' });
@@ -565,11 +568,63 @@ async function requestLoop(): Promise<void> {
   shutdown.markLoopExited();
 }
 
+/**
+ * Exit code for "this configuration cannot authenticate without a human".
+ *
+ * 78 is sysexits' `EX_CONFIG`, and it is load-bearing: the systemd unit sets
+ * `RestartPreventExitStatus=78`, so a missing login stops the unit instead of
+ * relaunching it. `Restart=on-failure` + `StartLimitBurst=5` would otherwise
+ * retry five times in five minutes, and every retry POSTs the username and
+ * password to Auth0 — turning a data outage into a possible account lockout
+ * (`findings-log/2026-12-04-recovery-path-is-interactive` §5).
+ */
+const EXIT_CONFIG_ERROR = 78;
+
+/**
+ * Make sure a CareLink token exists before the loop starts.
+ *
+ * ⚠ NO CREDENTIAL + NO HUMAN MUST BE A LOUD, FINITE FAILURE (#341).
+ *
+ * The old code entered the login flow and left it to strategy 3 to block on a
+ * `readline` prompt. Under systemd stdin is `/dev/null`, so the unit sat
+ * `active (running)` at that prompt forever: no credential, no requests, no
+ * retry, and nothing in the journal naming the cause. Node's eventual
+ * `Detected unsettled top-level await` → exit 13 at least stopped it, but the
+ * message pointed at the runtime rather than the login.
+ *
+ * Now the login fails fast (see `resolveTerminalAuthCode`) and this reports it
+ * with the remedies, then exits 78 so the unit stops rather than loops.
+ */
 async function ensureLogin(): Promise<void> {
-  if (!fs.existsSync(LOGINDATA_FILE)) {
-    logger.info('No logindata.json found — starting login flow...', { component: 'bridge' });
+  const tokenPath = loginDataFile();
+  if (!fs.existsSync(tokenPath)) {
+    logger.info('No logindata.json found — starting login flow...', {
+      component: 'bridge',
+      path: tokenPath,
+    });
     const isUS = (process.env['MMCONNECT_SERVER'] || 'EU').toUpperCase() !== 'EU';
-    await login(isUS, config.username, config.password);
+    try {
+      await login(isUS, config.username, config.password);
+    } catch (err) {
+      // Only a "needs a human / wrong configuration" failure stops the unit.
+      // A discovery/DNS/Auth0-5xx blip is transient: rethrow it so the outer
+      // handler exits 1 and `Restart=on-failure` retries normally.
+      if (!(err instanceof LoginRequiresHumanError)) throw err;
+      logger.error(
+        'Cannot start: no CareLink login at ' + tokenPath + ', and one could not be ' +
+          'obtained without a human. Run `npm run login` on a machine with a browser ' +
+          '(it writes logindata.json; copy it here or point CARELINK_LOGINDATA_FILE at ' +
+          'it), or set CARELINK_LOGIN_CALLBACK_URL. Exiting 78 so the service does not ' +
+          'restart-loop and re-post credentials to Auth0.',
+        {
+          component: 'bridge',
+          path: tokenPath,
+          error: (err as Error).message,
+          exitCode: EXIT_CONFIG_ERROR,
+        },
+      );
+      process.exit(EXIT_CONFIG_ERROR);
+    }
     console.log('');
   }
 }

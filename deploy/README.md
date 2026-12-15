@@ -77,6 +77,8 @@ The service loads `~/carelink-bridge/.env` (via `EnvironmentFile=`; the unit use
 | `CARELINK_STALE_THRESHOLD_MINUTES` | no | `15` | Minutes without a successful fetch before a `STALE` warning is logged (one-shot per stale period) |
 | `STALE_WEBHOOK_URL` | no | blank | If set, POSTs JSON `{bridge, since, threshold_ms}` when the bridge goes stale |
 | `CARELINK_STATE_FILE` | no | `<dir of logindata.json>/state.json` | Persistent state (last success, consecutive failures, circuit state), written mode `0600`; survives restarts |
+| `CARELINK_LOGINDATA_FILE` | no | `<deploy-dir>/logindata.json` (`/app/logindata.json` in the image) | Where the CareLink token is read and written. Set it inside a persistent **directory** (e.g. `/data/logindata.json` in a volume) so a rebuild does not cost a re-login. Not a bind-mounted single file — see the `EBUSY` note below (#341) |
+| `CARELINK_LOGIN_CALLBACK_URL` | no | blank | The OAuth redirect URL (`…?code=…`) from a login completed elsewhere. When set, the login takes the code from here with no prompt and no browser. Unset + no TTY now fails immediately with exit 78 (#341) |
 | `CARELINK_CIRCUIT_THRESHOLD` | no | `5` | Consecutive failed fetches before the circuit breaker opens |
 | `CARELINK_CIRCUIT_COOLDOWN_S` | no | `60` | Seconds the circuit stays open |
 | `CARELINK_METRICS_PORT` | no | `0` | `0` = disabled (no listener). A non-zero port starts the **loopback-only** `/healthz` + `/metrics` server on `127.0.0.1` |
@@ -109,8 +111,20 @@ on a systemd host.
 CareLink uses OAuth2 with a browser-based flow for the initial login. The bridge tries three strategies in order:
 
 1. **Automated** — POST credentials directly to Auth0. **Known broken since 2026-11-14 and cannot work for anyone**: Auth0's Universal Login page is JavaScript-rendered with no `<form>` element, so there is nothing to scrape and nowhere to POST. The bridge logs the failure and falls through. See [ARCHITECTURE](../docs/ARCHITECTURE.md#strategy-1-is-broken-and-the-reason-is-structural-measured-2026-11-14).
-2. **Browser window** — opens Chrome/Edge/Chromium via Puppeteer, you log in manually, the bridge intercepts the OAuth redirect. The normal path on a desktop; handles CAPTCHA / MFA.
-3. **Terminal paste fallback** — prints the Auth0 authorize URL, you open it in any browser, log in, copy the redirect URL with the `code=...` parameter, paste it back. The normal path on a headless host.
+2. **Browser window** — opens Chrome/Edge/Chromium via Puppeteer, you log in manually, the bridge intercepts the OAuth redirect. The normal path on a desktop; handles CAPTCHA / MFA. On Linux the browser is looked up at well-known **absolute paths first** (`/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, `/usr/bin/chromium-browser`, `/usr/bin/chromium`, `/usr/bin/microsoft-edge`, `/snap/bin/chromium`) and only then on `PATH` — the unit's `PATH` is narrower than a login shell's, and that difference used to make strategy 2 work by hand and fail under systemd (#341).
+3. **Terminal paste, or a supplied callback URL** — prints the Auth0 authorize URL, you open it in any browser, log in, copy the redirect URL with the `code=...` parameter, paste it back. The normal path on a headless host. If `CARELINK_LOGIN_CALLBACK_URL` is set, that URL is used instead and strategies 1 and 2 are skipped entirely: no credential POST, no browser attempted, no URL printed, no prompt. It needs the authorize URL from a run of this installation (see the two-run note below) — a code is bound to the PKCE challenge that requested it.
+
+**The login cannot be made fully headless, and that is a property of the vendor page, not a gap here.** Auth0's Universal Login renders its form in JavaScript and serves no `<form>` element, so strategy 1 has nothing to scrape and nowhere to POST and cannot work for anyone (measured 2026-11-14, `carelink-api-research` `findings-log/2026-11-14-first-authenticated-login/FINDINGS.md` §4). Making it work would mean executing Auth0's client bundle or reimplementing the Universal Login protocol — a different project, against a moving target. What the bridge supports instead are two non-interactive paths, and both consist of doing the one human step somewhere else:
+
+- **Supply the token file.** Log in once on a machine with a browser (or with the paste flow) and put the resulting `logindata.json` where the bridge will read it. `CARELINK_LOGINDATA_FILE` names that path, so a container can keep the token inside a persistent **directory** volume (e.g. `/data/logindata.json`) and survive rebuilds. Do not point it at a bind-mounted single file — see the `EBUSY` note in the container section below. **systemd caveat:** the shipped unit has `ProtectSystem=strict` with `ReadWritePaths=%h/carelink-bridge`, so a token path outside `~/carelink-bridge` fails to write unless the unit also grants that directory.
+- **Supply the callback URL.** With `CARELINK_LOGIN_CALLBACK_URL` set, the login takes the code from the environment and never prompts. It is a **two-run** flow, and the reason is PKCE: an authorization code is bound to the `code_challenge` in the authorize URL that requested it, so a code obtained from one run cannot be redeemed by a later run that generated a fresh verifier. So:
+  1. Start the login once (`npm run login`, or just the service). It prints the authorize URL and parks `{verifier, state}` beside the token, then fails non-interactively.
+  2. Open that URL in any browser, log in, and copy the redirect URL it lands on.
+  3. Start again with `CARELINK_LOGIN_CALLBACK_URL='com.medtronic.carepartner:/sso?code=…&state=…'`. The parked verifier is used, the `state` is checked against the URL, and the exchange completes.
+
+  The parked record expires after 15 minutes — chosen to be conservative rather than measured against Auth0's session lifetime — and is deleted once a token is written. A supplied URL whose `state` does not match — or carries no `state` at all when an attempt is parked — is rejected with that explanation rather than as an opaque `invalid_grant`.
+
+**With no token and no human, startup fails fast rather than hanging.** If strategy 3 is reached and stdin is not a TTY and `CARELINK_LOGIN_CALLBACK_URL` is unset, it throws immediately, and `dist/main.js` logs `Cannot start: no CareLink login at …` and **exits 78**. The unit carries `RestartPreventExitStatus=78`, so systemd stops the service instead of relaunching it. Only failures that need a human or a configuration fix (no TTY, a malformed callback URL, a missing or mismatched `state`, wrong credentials) exit 78; a rejection at the token exchange itself and any transient network/discovery/Auth0-5xx error still exit 1 and get the normal `Restart=on-failure` retry. Before this, the service sat at a `readline` prompt reporting `ActiveState=active / SubState=running` — holding no credential and issuing no requests — and a version of it that did exit would have been relaunched `StartLimitBurst=5` times, POSTing your username and password to Auth0 on every attempt (measured 2026-12-04, `carelink-api-research` `findings-log/2026-12-04-recovery-path-is-interactive/FINDINGS.md` §1–§5).
 
 Run `npm run login` from `~/carelink-bridge` — **not** from `deploy/`. There is
 no `package.json` in `deploy/`, so the command does not exist there. (This page
@@ -124,13 +138,15 @@ cd ~/carelink-bridge && npm run login
 On success, `logindata.json` (gitignored) is written and the service can start. **The bridge refreshes the OAuth tokens automatically using the refresh token; you only need to re-run `npm run login` if the refresh token itself dies (revoked, or a permanent 4xx).** Token lifetime is whatever the JWT `exp` claim says, not a fixed number — and whether a refresh token survives ~30 days of continuous uptime is untested (it is an open question in `docs/validation-day-instinct.md`), so do not plan around a 30-day figure.
 
 **You must log in before you start the service.** With no `logindata.json`,
-`dist/main.js` does not exit with a message — it enters the login flow, and
-strategy 3 blocks on a `readline` prompt. Under systemd stdin is not a TTY, so
-that promise never settles: node prints `Detected unsettled top-level await` and
-**exits 13**, and the unit retries it `StartLimitBurst=5` times before giving
-up. The journal then says nothing about the missing login, only the crash and
-`start request repeated too quickly`. If you hit that, the fix is
-`cd ~/carelink-bridge && npm run login`, then `systemctl --user start`.
+`dist/main.js` enters the login flow; if it cannot finish — no browser, no TTY,
+no `CARELINK_LOGIN_CALLBACK_URL` — it logs `Cannot start: no CareLink login at
+<path>` and exits 78, and the unit stays stopped because that code is in
+`RestartPreventExitStatus`. The fix is the two commands below:
+
+```bash
+cd ~/carelink-bridge && npm run login
+systemctl --user start carelink-bridge
+```
 
 ### Pre-flight check (`npm run doctor`)
 
@@ -281,8 +297,8 @@ browser (and `puppeteer-core` does not download one), so Strategy 2 is
 unavailable there and it falls back to the terminal paste flow — which needs an
 interactive TTY and is therefore awkward through `docker exec`. **For a first
 login, run it on the host** and `docker cp` the resulting `logindata.json` in;
-use `login:dist` only for the re-login case where you are already attached to
-the container with a TTY.
+use `login:dist` for the re-login case, either attached with a TTY or with
+`CARELINK_LOGIN_CALLBACK_URL` set so no prompt is needed at all (#341).
 
 **Do not bind-mount `logindata.json` at all — not `:ro`, not `:rw`.** Token
 refresh rewrites the file atomically: `writeLoginDataAtomic` writes
@@ -297,9 +313,11 @@ Verified against a built image (2026-11-14): `writeLoginDataAtomic('/app/loginda
 → `EBUSY` on both a `:ro` and an `:rw` file mount; `unlinkSync` on the `:ro`
 mount → `EBUSY` too, so even the delete-then-re-login path fails.
 
-The token path is fixed at `/app/logindata.json` (it is not configurable), so
-the arrangement that works is to put the file in the container's own writable
-filesystem and re-place it after each host-side login:
+The token path defaults to `/app/logindata.json` — the container's own writable
+filesystem, which is destroyed on every recreate — but it is now **configurable**
+with `CARELINK_LOGINDATA_FILE` (#341). Point it inside a mounted **directory**
+and the token survives rebuilds and recreates, so a rebuilt container does not
+cost a re-login:
 
 ```bash
 # 1. Log in ON THE HOST — the image cannot do this well (no browser, and the
@@ -310,31 +328,39 @@ cd ~/carelink-bridge
 npm run doctor          # host only
 npm run login           # host only; writes ~/carelink-bridge/logindata.json
 
-# 2a. Standalone container. Persist state in a volume (see below).
+# 2a. Standalone container. Persist the token AND state in one volume.
 #     Either pull the published image (multi-arch: amd64 + arm64, so this works
 #     on a Raspberry Pi). Pin a version rather than `latest` if the deployment
 #     matters to you: `latest` is only ever minted by a release tag, so it does
 #     not move on a manual rebuild, but it does move when the next release is cut.
 docker pull ghcr.io/novalux12/carelink-bridge:0.5.9
 docker run -d --name carelink-bridge --env-file .env \
-  -e CARELINK_STATE_FILE=/data/state.json -v carelink-data:/data \
+  -e CARELINK_LOGINDATA_FILE=/data/logindata.json -v carelink-data:/data \
   ghcr.io/novalux12/carelink-bridge:0.5.9
 #     …or build it locally if you want to run a commit that has no release.
 # docker build -t carelink-bridge .
 # docker run -d --name carelink-bridge --env-file .env \
-#   -e CARELINK_STATE_FILE=/data/state.json -v carelink-data:/data \
+#   -e CARELINK_LOGINDATA_FILE=/data/logindata.json -v carelink-data:/data \
 #   carelink-bridge
-docker cp logindata.json carelink-bridge:/app/logindata.json
+#
+#     Seed the volume with the token once. `docker cp` into a VOLUME works
+#     because /data is a real directory, which is the whole point: a `rename`
+#     inside it succeeds, so refresh keeps working.
+docker cp logindata.json carelink-bridge:/data/logindata.json
 docker restart carelink-bridge
 
 # 2b. Or as part of the Nightscout stack (same steps after `up`).
 cd deploy && docker compose up -d --build carelink-bridge
 ```
 
-**`CARELINK_STATE_FILE` must point into a mounted directory**, not at a mounted
-file, for the same atomic-write reason — `/data/state.json` under the
-`carelink-data` volume is a real directory, so the `rename` succeeds. Without
-it, `state.json` lands in `/app` and is lost when the container is recreated.
+`CARELINK_STATE_FILE` is not needed when `CARELINK_LOGINDATA_FILE` is set:
+`state.json` defaults to the token's own directory, so both land in `/data`.
+Setting it explicitly still works and still must point into a mounted directory,
+not at a mounted file, for the same atomic-write reason.
+
+If you leave `CARELINK_LOGINDATA_FILE` unset, the token stays at
+`/app/logindata.json` and you are back to `docker cp` after every recreate —
+which also works, and is what this page documented before #341.
 
 **Re-login procedure**, which is the normal recovery path for a Docker
 deployment (the refresh token can be revoked at any time, e.g. by logging into
@@ -343,8 +369,22 @@ the CareLink phone app):
 ```bash
 cd ~/carelink-bridge
 npm run login                                  # host; refuses if logindata.json already exists
-docker cp logindata.json carelink-bridge:/app/logindata.json
+docker cp logindata.json carelink-bridge:/data/logindata.json
 docker restart carelink-bridge
+```
+
+Without `CARELINK_LOGINDATA_FILE` the `docker cp` target is
+`/app/logindata.json` instead. And if you would rather not touch a TTY inside
+the container at all, complete the login in any browser and hand the redirect
+URL to the container on its next start:
+
+```bash
+docker run -it --rm --env-file .env \
+  -e CARELINK_LOGINDATA_FILE=/data/logindata.json \
+  -e CARELINK_LOGIN_CALLBACK_URL='com.medtronic.carepartner:/sso?code=…&state=…' \
+  -v carelink-data:/data \
+  ghcr.io/novalux12/carelink-bridge:0.5.9 \
+  node dist/login.js
 ```
 
 `npm run login` exits early with `logindata.json already exists` if the file is

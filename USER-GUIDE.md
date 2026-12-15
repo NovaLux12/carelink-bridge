@@ -366,7 +366,23 @@ bridge falls through. See
 
 You only need to do this once. Your tokens are saved in
 `logindata.json` and the bridge will refresh them
-automatically.
+automatically. Set `CARELINK_LOGINDATA_FILE` if you want that
+file somewhere else — e.g. inside a container volume, so a
+rebuild does not cost you a re-login.
+
+**With no token and no human, startup fails fast.** If the login reaches the
+paste step with no terminal attached and no `CARELINK_LOGIN_CALLBACK_URL`, it
+does not wait: `dist/main.js` prints `Cannot start: no CareLink login at …` and
+**exits 78**, and a systemd unit carrying `RestartPreventExitStatus=78` stays
+stopped instead of relaunching. Run `npm run login` on a machine with a
+browser and copy `logindata.json` over; or open the authorize URL the bridge
+logged, log in, and start again with `CARELINK_LOGIN_CALLBACK_URL='<redirect
+URL>'` — a two-run flow, because the code is bound to the PKCE challenge of the
+run that issued that URL (see the two-run note in
+[deploy/README.md](./deploy/README.md#login-npm-run-login)). There is
+no fully headless HTTP login to offer as an alternative — Auth0's page is
+JavaScript-rendered and serves no `<form>`, so there is nothing to post to
+([ARCHITECTURE.md](./docs/ARCHITECTURE.md#strategy-1-is-broken-and-the-reason-is-structural-measured-2026-11-14)).
 
 ## Step 7: Start the bridge
 
