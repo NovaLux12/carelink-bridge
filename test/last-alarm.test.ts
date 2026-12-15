@@ -4,7 +4,7 @@ import path from 'node:path';
 import { transform } from '../src/transform/index.js';
 import { evaluateLastAlarm, logLastAlarm } from '../src/last-alarm.js';
 import type { CareLinkData } from '../src/types/carelink.js';
-import { data } from './fixtures.js';
+import { data, makeSG } from './fixtures.js';
 
 /**
  * P0.2-lite lastAlarm plumbing. Verification bar from the user:
@@ -200,6 +200,18 @@ describe('transform surfaces data.lastAlarm in devicestatus.annotation', () => {
   it('leaves last_alarm undefined when data.lastAlarm is absent', () => {
     const result = transform(data({ lastAlarm: undefined }));
     expect(result.devicestatus[0].last_alarm).toBeUndefined();
+  });
+
+  it('normalises last_alarm.sg from mmol/L to mg/dL on a genuine mmol payload', () => {
+    const result = transform(data({
+      bgunits: 'MMOL_L',
+      bgUnits: 'MMOL_L',
+      sgBelowLimit: 3.8,
+      aboveHyperLimit: 10,
+      sgs: [makeSG(6.5), makeSG(7.2)],
+      lastAlarm: { ...alarmFixture({ code: 4, datetime: '2026-12-15T09:00:00Z' }), sg: 3.4 } as never,
+    }));
+    expect(result.devicestatus[0].last_alarm!.sg).toBe(61);
   });
 });
 

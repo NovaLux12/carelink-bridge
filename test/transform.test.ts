@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { data, makeSG } from './fixtures.js';
 import { missingLastSgv } from './samples.js';
 import { transform } from '../src/transform/index.js';
+import type { CareLinkData } from '../src/types/carelink.js';
 
 describe('transform()', () => {
   it('should obey sgvLimit', () => {
@@ -768,6 +769,31 @@ describe('unit decision is a population test, not a maximum (#238)', () => {
     const r = transform(mmolPayload([120, 140, 160, 180, 200]));
     expect(r.entries.map((e) => e.sgv)).toEqual([120, 140, 160, 180, 200]);
   });
+
+  it('still relabels when most readings are <=40 but the payload thresholds are mg/dL', () => {
+    // A severe-low window (mostly 35-38) is mostly <= the mmol ceiling, so a
+    // pure reading majority accepts an MMOL_L label over a mg/dL payload and
+    // publishes 35 as 631. The payload's own low alert limit (68) cannot be
+    // mmol/L and is decisive regardless of the reading mix.
+    const base = Date.parse('2026-12-15T00:00:00Z');
+    const values = [
+      ...Array.from({ length: 150 }, (_, i) => 35 + (i % 4)),
+      ...Array.from({ length: 138 }, (_, i) => 60 + (i % 40)),
+    ];
+    const r = transform(
+      data({
+        bgunits: 'MMOL_L',
+        bgUnits: 'MMOL_L',
+        sgBelowLimit: 50,
+        aboveHyperLimit: 250,
+        limits: [{ lowLimit: 68, highLimit: 250 }],
+        sgs: values.map((sg, i) => makeSG(sg, new Date(base + i * 5 * 60_000).toISOString())),
+      } as never),
+    );
+    expect(r.entries).toHaveLength(288);
+    expect(r.entries[0].sgv).toBe(35);
+    expect(r.entries[287].sgv).toBeLessThan(100);
+  });
 });
 
 /**
@@ -982,5 +1008,35 @@ describe('marker glucose above the ceiling is converted, not published raw (#253
     // 39.9 -> 719, 41 -> 739. The old code jumped from 719 to 41.
     expect(below?.glucose).toBe(719);
     expect(above?.glucose).toBeGreaterThan(below?.glucose as number);
+  });
+});
+
+describe('v13 marker future-date gate uses wall-clock now (audit 2026-12-15)', () => {
+  it('keeps a marker 3 min after the newest reading but before wall-clock now', () => {
+    // v13 has no device clock and its newest slot can sit up to 5 min (or a
+    // whole sensor gap) behind real time. A marker 3 min after that slot is
+    // genuine, not future-dated. The gate is wall-clock now, not the slot.
+    const base = {
+      clientTimeZoneName: 'GMT+00:00',
+      sgs: [{ timestamp: '2026-11-29T11:05:00', sg: 120 }],
+      markers: [
+        {
+          type: 'MEAL',
+          timestamp: '2026-11-29T11:08:21',
+          displayTime: '2026-11-29T11:08:21',
+          data: { dataValues: { amount: 30 }, resourceValues: {} },
+        },
+        {
+          type: 'INSULIN',
+          timestamp: '2026-11-29T11:08:21',
+          displayTime: '2026-11-29T11:08:21',
+          data: { dataValues: { amount: 4 }, resourceValues: {} },
+        },
+      ],
+    } as unknown as CareLinkData;
+    const res = transform(base, 288, { nowMs: Date.parse('2026-11-29T11:10:00Z') });
+    expect(res.treatments).toHaveLength(1);
+    expect(res.treatments[0]['eventType']).toBe('Meal Bolus');
+    expect(res.treatments[0]['created_at']).toBe('2026-11-29T11:08:21.000Z');
   });
 });

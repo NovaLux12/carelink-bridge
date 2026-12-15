@@ -178,12 +178,19 @@ function unitDeclarationIsImplausible(data: CareLinkData): boolean {
     readings.push(n);
   };
 
-  push(raw['sgBelowLimit']);
-  push(raw['belowHypoLimit']);
-  push(raw['aboveHyperLimit']);
+  const thresholdValues: number[] = [];
+  const pushThreshold = (v: unknown): void => {
+    const n = typeof v === 'number' ? v : Number(v);
+    if (!Number.isFinite(n) || n <= 0 || UNIT_EVIDENCE_SENTINELS.has(n)) return;
+    thresholdValues.push(n);
+    readings.push(n);
+  };
+  pushThreshold(raw['sgBelowLimit']);
+  pushThreshold(raw['belowHypoLimit']);
+  pushThreshold(raw['aboveHyperLimit']);
   for (const limit of limits) {
-    push(limit['lowLimit']);
-    push(limit['highLimit']);
+    pushThreshold(limit['lowLimit']);
+    pushThreshold(limit['highLimit']);
   }
   for (const s of Array.isArray(data.sgs) ? data.sgs : []) {
     // #306: only rows the publisher will PLOT may vote on the unit. Counting
@@ -196,21 +203,29 @@ function unitDeclarationIsImplausible(data: CareLinkData): boolean {
   if (readings.length === 0) return false;
 
   const above = readings.filter((v) => v > MMOL_PLAUSIBILITY_CEILING).length;
-  // Strict majority: half is not enough evidence to re-label a payload, and a
-  // tie must fall on the side of believing the declaration.
-  if (above * 2 <= readings.length) return false;
+  // A payload's OWN alert threshold above 40 is decisive mg/dL evidence: no
+  // pump configures a 68 mmol/L low alert. Once the population is mostly
+  // <= 40 (a severe-low window), a majority vote can otherwise let a
+  // mislabelled mg/dL population be accepted as mmol/L and published 18x high.
+  const thresholdProvesMgdl = thresholdValues.some((v) => v > MMOL_PLAUSIBILITY_CEILING);
+  // Strict majority for the readings otherwise: half is not enough evidence to
+  // re-label a payload, and a tie must fall on the side of believing the
+  // declaration.
+  if (!thresholdProvesMgdl && above * 2 <= readings.length) return false;
 
   const max = Math.max(...readings);
   const lowLimit = raw['sgBelowLimit'] ?? limits[0]?.['lowLimit'] ?? '?';
   const declared = String(raw['bgUnits'] ?? raw['bgunits']);
-  const shape = `${declared}|max=${max}|above=${above}/${readings.length}|low=${String(lowLimit)}`;
+  const shape = `${declared}|max=${max}|above=${above}/${readings.length}|low=${String(lowLimit)}|thresholdProof=${thresholdProvesMgdl}`;
   if (!mislabelledUnitShapesReported.has(shape)) {
     mislabelledUnitShapesReported.add(shape);
     logger.warn(
-      `Payload declares ${declared} but ${above} of ${readings.length} values exceed ` +
-        `${MMOL_PLAUSIBILITY_CEILING}, which cannot be mmol/L. Treating readings as mg/dL. ` +
-        `(Low limit ${String(lowLimit)} is the tell.)`,
-      { component: 'transform', declared, above, total: readings.length },
+      `Payload declares ${declared} but ` +
+        (thresholdProvesMgdl
+          ? `its own alert limit exceeds ${MMOL_PLAUSIBILITY_CEILING} (low limit ${String(lowLimit)}), which cannot be mmol/L. `
+          : `${above} of ${readings.length} values exceed ${MMOL_PLAUSIBILITY_CEILING}, which cannot be mmol/L. `) +
+        `Treating readings as mg/dL.`,
+      { component: 'transform', declared, above, total: readings.length, thresholdProvesMgdl },
     );
   }
   return true;
@@ -377,10 +392,14 @@ function parseInZone(rawTime: string, zone: string): number {
 
   /** Offset (ms) of `zone` at instant `at`, i.e. localWallClock - utc. */
   const offsetAt = (at: number): number => {
-    const r = fmt.formatToParts(new Date(at));
+    // Whole-second fields only: truncate `at` to its own second so the
+    // sub-second residue cannot leak into the offset (each solver pass
+    // otherwise adds the residue again: .021 became .063, three times late).
+    const base = Math.floor(at / 1000) * 1000;
+    const r = fmt.formatToParts(new Date(base));
     const g = (t: string) => Number(r.find((p) => p.type === t)?.value);
     const asIfUtc = Date.UTC(g('year'), g('month') - 1, g('day'), g('hour') % 24, g('minute'), g('second'));
-    return Number.isFinite(asIfUtc) ? asIfUtc - at : NaN;
+    return Number.isFinite(asIfUtc) ? asIfUtc - base : NaN;
   };
 
   let instant = scaffold;
@@ -389,6 +408,28 @@ function parseInZone(rawTime: string, zone: string): number {
     if (!Number.isFinite(off)) return NaN;
     instant = scaffold - off;
   }
+
+  // Ambiguous local times (DST fall-back) have two valid instants. The seed
+  // `scaffold` sits after the transition, so the plain solve picks the LATER
+  // occurrence — dating the repeated hour an hour ahead and suppressing the
+  // genuine reading when it arrives. Probe offsets around BOTH the scaffold
+  // and the solved instant: for +10:30/+11/+13 zones the transition is
+  // 10–14 h from the scaffold, so a ±6 h window around the scaffold alone
+  // never samples the pre-transition offset. The solved instant is within one
+  // offset shift of the transition, so ±6 h around it sees both sides.
+  const offsets = new Set<number>();
+  for (const centre of [scaffold, instant]) {
+    for (const delta of [-6, -3, 0, 3, 6]) {
+      const o = offsetAt(centre + delta * 3_600_000);
+      if (Number.isFinite(o)) offsets.add(o);
+    }
+  }
+  const candidates: number[] = [];
+  for (const off of offsets) {
+    const candidate = scaffold - off;
+    if (offsetAt(candidate) === off) candidates.push(candidate);
+  }
+  if (candidates.length > 1) return Math.min(...candidates);
   return instant;
 }
 
@@ -914,6 +955,12 @@ function deviceStatusEntry(
   // publishes to /api/v1/treatments.json — see src/last-alarm.ts.
   const lastAlarmEval = evaluateLastAlarm(data.lastAlarm, data);
   if (lastAlarmEval) {
+    // The alarm glucose is in the payload's own unit, as the type documents
+    // "normalised to mg/dL". Convert it with the same guarded unit decision
+    // the readings and marker glucose use.
+    if (isMmolL(data) && lastAlarmEval.annotation.sg !== undefined) {
+      lastAlarmEval.annotation.sg = Math.round(lastAlarmEval.annotation.sg * MMOL_L_TO_MGDL);
+    }
     logLastAlarm(lastAlarmEval); // priority-1 codes always warn
   }
   const lastAlarm: NightscoutLastAlarmAnnotation | undefined =
@@ -1577,6 +1624,13 @@ export interface TransformOptions {
    * 2026-11-29). Null/absent means "no previous observation".
    */
   suspendedPreviously?: boolean | null;
+  /**
+   * Override "now" for the marker future-date gate (tests / replay).
+   * Defaults to Date.now(). The gate must not use the newest READING's slot as
+   * the clock on the v13 route, which has no device clock and whose newest
+   * reading is up to a slot (or a whole sensor gap) behind real time.
+   */
+  nowMs?: number;
 }
 
 export interface TransformResultWithSuspend extends TransformResult {
@@ -1676,6 +1730,8 @@ export function transform(
   const markerAnchor = Number.isFinite(data.lastMedicalDeviceDataUpdateServerTime)
     ? (data.lastMedicalDeviceDataUpdateServerTime as number)
     : newestReadingTime(data);
+  const wallNow = opts?.nowMs ?? Date.now();
+  const markerFutureCutoff = Math.max(markerAnchor, wallNow) + 2 * 60_000;
 
   // Date markers from the pump's own `dateTime` string, NOT from the slot index.
   //
@@ -1731,7 +1787,7 @@ export function transform(
         // Allow a couple of minutes of pump/server skew before calling it
         // future-dated; a genuinely future marker is the defect corrected for
         // elsewhere and must not be emitted.
-        if (parsed <= markerAnchor + 2 * 60_000) return parsed;
+        if (parsed <= markerFutureCutoff) return parsed;
         logger.warn(
           'Dropping future-dated marker: ' + marker.dateTime + ' is after the payload anchor',
         );
@@ -1749,7 +1805,7 @@ export function transform(
     if (typeof marker.timestamp === 'string' && marker.timestamp.trim() !== '') {
       const parsed = resolveReadingTime(marker.timestamp, offsetMilliseconds, data);
       if (Number.isFinite(parsed)) {
-        if (parsed <= markerAnchor + 2 * 60_000) return parsed;
+        if (parsed <= markerFutureCutoff) return parsed;
         logger.warn(
           'Dropping future-dated marker: ' + marker.timestamp + ' is after the payload anchor',
         );

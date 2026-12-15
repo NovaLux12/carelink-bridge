@@ -12,6 +12,29 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Time/unit correctness fixes (2026-12-15 audit)
+
+- **Ambiguous fall-back times resolve to the earlier instant.** For a repeated
+  hour such as 2026-10-25T01:05 Europe/London, the local wall-clock seeded as
+  UTC sits after the transition, so the old solve returned the later occurrence
+  (01:05Z) rather than the first (00:05Z) — dating the first pass an hour into
+  the future.
+- **The IANA offset solve keeps sub-second components exact.** `offsetAt()`
+  formatted the raw instant, leaving milliseconds in the offset and adding them
+  again on each solver pass (`12:00:00.021` became `12:00:00.063`). It now
+  truncates to whole seconds.
+- **A payload's own alert threshold above 40 is decisive mg/dL evidence.**
+  Previously a payload declaring `MMOL_L` over mg/dL readings with a low limit
+  of 68 could pass the unit guard when most severe-low readings were <=40, and
+  publish 35 as 631. The threshold check now overrides the reading majority.
+- **The v13 marker future-date gate uses wall-clock now.** On the route with no
+  device clock, comparing a marker against the newest SGV slot + 2 min dropped
+  genuine meals/boluses 2–5 min after the newest reading. The gate now bounds by
+  `max(anchor, now)` (with an injectable `nowMs` for tests/replay).
+- **`devicestatus.last_alarm.sg` is converted from mmol/L to mg/dL.** It was
+  documented as normalised but left at its raw value (e.g. 3.4 instead of 61)
+  on genuine mmol payloads.
+
 ### Runtime/doctor/config reliability fixes (2026-12-15 audit)
 
 - **A stale feed now alerts once, not every poll, and the data-age watermark

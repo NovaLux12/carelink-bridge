@@ -235,6 +235,27 @@ describe('v13 display/message shape: fixed-offset zone and ISO timestamps', () =
   it('still resolves the legacy spelled-out form', () => {
     expect(atV13('Nov 29, 2026 21:00:00', 'GMT+00:00')).toBe('2026-11-29T21:00:00.000Z');
   });
+
+  it('prefers the earlier instant in the repeated fall-back hour', () => {
+    // 2026-10-25: clocks go back at 02:00 BST to 01:00 GMT, so 01:05 local
+    // happens twice (00:05Z and 01:05Z). Choosing the later occurrence dates
+    // the genuine reading an hour into the future once the first arrives.
+    expect(atV13('2026-10-25T01:05:00', 'Europe/London')).toBe('2026-10-25T00:05:00.000Z');
+  });
+
+  it('prefers the earlier instant in southern-hemisphere fall-back hours (+10:30/+11/+13)', () => {
+    // The transition in these zones sits 10-14 h from the wall-clock scaffold;
+    // probing only ±6 h around the scaffold never saw the pre-transition offset.
+    expect(atV13('2026-04-05T02:30:00', 'Australia/Adelaide')).toBe('2026-04-04T16:00:00.000Z');
+    expect(atV13('2026-04-05T02:30:00', 'Australia/Sydney')).toBe('2026-04-04T15:30:00.000Z');
+    expect(atV13('2026-04-05T02:30:00', 'Pacific/Auckland')).toBe('2026-04-04T13:30:00.000Z');
+  });
+
+  it('keeps the sub-second component exact through the IANA solver', () => {
+    // offsetAt() formatted the raw instant, leaving the ms in the offset and
+    // adding it back twice in the solve.
+    expect(atV13('2026-12-15T12:00:00.021', 'Europe/London')).toBe('2026-12-15T12:00:00.021Z');
+  });
 });
 
 describe('fixedOffsetZoneMs()', () => {
