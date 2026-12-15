@@ -24,7 +24,9 @@ looks obvious from outside:
    `writeLoginDataAtomic`: write a sibling `.tmp`, then `rename` over the
    destination. A rename onto a bind-mounted *file* returns `EBUSY` on `:ro` and
    `:rw` alike (measured 2026-11-14, `deploy/README.md`). The path is also not
-   configurable — `LOGINDATA_FILE` is pinned to `/app/logindata.json` — and
+   configurable in this build — the token path is pinned to `/app/logindata.json`
+   (superseded by ADR 0016: `CARELINK_LOGINDATA_FILE` now moves it; this app
+   still leaves it unset) — and
    `/app` is destroyed on every container recreate, which in Home Assistant
    means every app update.
 
