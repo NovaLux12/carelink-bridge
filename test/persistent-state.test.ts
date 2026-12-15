@@ -206,7 +206,7 @@ describe('persistent-state', () => {
     });
   });
 
-  it('round-trips knownUnpairedIds and defaults a file that predates it to []', () => {
+  it('round-trips knownUnpairedIds, defaults an old file to [] and caps oversized lists', () => {
     const base = defaultState();
     savePersistentState(file, { ...base, knownUnpairedIds: ['id-1', 'id-2'] });
     expect(loadPersistentState(file).knownUnpairedIds).toEqual(['id-1', 'id-2']);
@@ -215,8 +215,21 @@ describe('persistent-state', () => {
     // invalidating the whole state and resetting the circuit breaker.
     fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: undefined }));
     expect(loadPersistentState(file).knownUnpairedIds).toEqual([]);
-    fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: 'nope' }));
-    expect(loadPersistentState(file)).toEqual(base);
+
+    // A malformed value invalidates the state rather than silently loading it.
+    fs.writeFileSync(file, JSON.stringify({ ...base, consecutiveFailures: 5, knownUnpairedIds: 'nope' }));
+    const rejected = loadPersistentState(file);
+    expect(rejected).toEqual(base);
+    expect(rejected.consecutiveFailures).toBe(0);
+
+    // Load and save both clamp a grown/hand-edited list to the cap.
+    const big = Array.from({ length: 250 }, (_, i) => `id-${i}`);
+    savePersistentState(file, { ...base, knownUnpairedIds: big });
+    const saved = loadPersistentState(file).knownUnpairedIds!;
+    expect(saved).toHaveLength(200);
+    expect(saved[0]).toBe('id-50');
+    fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: big }));
+    expect(loadPersistentState(file).knownUnpairedIds).toHaveLength(200);
   });
 
   it('writes mode 0600 and tightens a loose file on read', () => {

@@ -16,6 +16,7 @@
 
 import fs from 'node:fs';
 import * as logger from './logger.js';
+import { KNOWN_UNPAIRED_ID_LIMIT } from './transform/treatments.js';
 
 const SECRET_FILE_MODE = 0o600;
 
@@ -41,10 +42,10 @@ export interface PersistentState {
   lastRefreshTokenUse: number | null;
   nextScheduledRefresh: number | null;
   /**
-   * Unpaired MEAL/INSULIN row identifiers held or emitted in earlier polls
-   * (#358). Persisted so a restart between a meal marker and its later bolus
-   * marker still reuses the identifier rather than inserting a duplicate row.
-   * Bounded by the caller (KNOWN_UNPAIRED_ID_LIMIT).
+   * Unpaired MEAL row identifiers held or emitted in earlier polls (#358).
+   * Persisted so a restart between a meal marker and the next poll still emits a
+   * held standalone meal row instead of re-holding it indefinitely. Bounded to
+   * KNOWN_UNPAIRED_ID_LIMIT.
    */
   knownUnpairedIds?: string[];
   /**
@@ -161,7 +162,9 @@ function migrateState(d: Record<string, unknown>): PersistentState {
     nextScheduledRefresh: nullableNumber(d['nextScheduledRefresh']),
     suspended: typeof d['suspended'] === 'boolean' ? d['suspended'] : null,
     knownUnpairedIds: Array.isArray(d['knownUnpairedIds'])
-      ? (d['knownUnpairedIds'] as unknown[]).filter((x): x is string => typeof x === 'string')
+      ? (d['knownUnpairedIds'] as unknown[])
+          .filter((x): x is string => typeof x === 'string')
+          .slice(-KNOWN_UNPAIRED_ID_LIMIT)
       : [],
     newestAcceptedReadingTimestamp: nullableNumber(d['newestAcceptedReadingTimestamp']),
   };
@@ -301,7 +304,9 @@ export function savePersistentState(filePath: string, state: PersistentState): v
     ...state,
     version: STATE_VERSION,
     knownUnpairedIds: Array.isArray(state.knownUnpairedIds)
-      ? state.knownUnpairedIds.filter((x): x is string => typeof x === 'string')
+      ? state.knownUnpairedIds
+          .filter((x): x is string => typeof x === 'string')
+          .slice(-KNOWN_UNPAIRED_ID_LIMIT)
       : [],
     newestAcceptedReadingTimestamp:
       typeof state.newestAcceptedReadingTimestamp === 'number'

@@ -1632,11 +1632,11 @@ export interface TransformOptions {
    */
   nowMs?: number;
   /**
-   * Unpaired treatment identifiers remembered from earlier polls.
+   * Unpaired MEAL row identifiers remembered from earlier polls.
    *
-   * Supplying this array opts into one-poll deferral of standalone MEAL /
-   * INSULIN rows (#358) — see `MarkerContext.knownUnpairedIds`. Omitting it
-   * keeps stateless immediate-emit behaviour.
+   * Supplying this array opts into one-poll deferral of standalone MEAL rows
+   * (#358) — see `MarkerContext.knownUnpairedIds`. Omitting it keeps stateless
+   * immediate-emit behaviour.
    */
   knownUnpairedIds?: readonly string[];
 }

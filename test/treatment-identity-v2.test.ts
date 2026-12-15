@@ -284,7 +284,7 @@ describe('pairing tolerance is 90 s, inclusive', () => {
 // ---------------------------------------------------------------------------
 // #358 — meal-first / bolus-first arrival must not duplicate a row
 // ---------------------------------------------------------------------------
-describe('#358 one-poll deferral and late-pair identifier reuse', () => {
+describe('#358 one-poll deferral for a meal published before its bolus', () => {
   const MEAL = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
   const BOLUS = { dateTime: '2026-12-02T09:00:20.000Z', type: 'INSULIN', deliveredFastAmount: 3 };
   const mapWith = (markers: M[], knownUnpairedIds: string[]) =>
@@ -304,38 +304,34 @@ describe('#358 one-poll deferral and late-pair identifier reuse', () => {
     expect(second.treatments[0]._id).toBe(id);
   });
 
-  it('updates the emitted meal row when its bolus arrives a poll later (no duplicate)', () => {
+  it('emits a paired Meal Bolus once when the bolus arrives on the next poll', () => {
     const first = mapWith([MEAL], []);
-    const held = first.unpairedIds![0];
-    const second = mapWith([MEAL], [held]);
-    const known = mergeKnownUnpairedIds([held], second.unpairedIds!);
-
-    const paired = mapWith([MEAL, BOLUS], known);
-    expect(paired.treatments).toHaveLength(1);
-    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
-    expect(paired.treatments[0]._id).toBe(held);
-    expect(paired.treatments[0].carbs).toBe(45);
-    expect(paired.treatments[0].insulin).toBe(3);
-    expect(paired.unpairedIds).toEqual([]);
-  });
-
-  it('holds a bolus-first standalone row and reuses its id when the meal pairs later', () => {
-    const first = mapWith([BOLUS], []);
     expect(first.treatments).toHaveLength(0);
     const held = first.unpairedIds![0];
 
-    const second = mapWith([BOLUS], [held]);
-    expect(second.treatments).toHaveLength(1);
-    expect(second.treatments[0].eventType).toBe('Correction Bolus');
-    expect(second.treatments[0]._id).toBe(held);
-
-    const known = mergeKnownUnpairedIds([held], second.unpairedIds!);
-    const paired = mapWith([MEAL, BOLUS], known);
+    const paired = mapWith([MEAL, BOLUS], [held]);
+    const statelessPaired = mapWith([MEAL, BOLUS], []);
     expect(paired.treatments).toHaveLength(1);
     expect(paired.treatments[0].eventType).toBe('Meal Bolus');
-    expect(paired.treatments[0]._id).toBe(held);
     expect(paired.treatments[0].carbs).toBe(45);
     expect(paired.treatments[0].insulin).toBe(3);
+    // Identity stays on the INSULIN anchor (#330); flipping to the held meal id
+    // would duplicate the dose or erase insulin when a marker drains first.
+    expect(paired.treatments[0]._id).toBe(statelessPaired.treatments[0]._id);
+    expect(paired.treatments[0]._id).not.toBe(held);
+    expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('does not defer a standalone bolus and keeps the bolus id when the meal pairs later', () => {
+    const alone = mapWith([BOLUS], []);
+    expect(alone.treatments).toHaveLength(1);
+    expect(alone.treatments[0].eventType).toBe('Correction Bolus');
+    expect(alone.unpairedIds).toEqual([]);
+
+    const paired = mapWith([MEAL, BOLUS], []);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.treatments[0]._id).toBe(alone.treatments[0]._id);
   });
 
   it('emits an already-paired meal+bolus immediately and remembers nothing as unpaired', () => {
@@ -343,6 +339,12 @@ describe('#358 one-poll deferral and late-pair identifier reuse', () => {
     expect(paired.treatments).toHaveLength(1);
     expect(paired.treatments[0].eventType).toBe('Meal Bolus');
     expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('returns each held meal identifier once even if the marker repeats', () => {
+    const out = mapWith([MEAL, MEAL], []);
+    expect(out.treatments).toHaveLength(0);
+    expect(out.unpairedIds).toHaveLength(1);
   });
 
   it('leaves stateless callers (no knownUnpairedIds) emitting immediately', () => {
