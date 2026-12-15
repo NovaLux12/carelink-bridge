@@ -129,7 +129,7 @@ describe('fetchDisplayMessage', () => {
       getUser: async () => ({ username: 'jlee', role: 'PATIENT' }) as never,
     });
 
-    const [url, body] = post.mock.calls[0];
+    const [url, body, config] = post.mock.calls[0];
     expect(url).toBe('https://clcloud.minimed.eu/connect/carepartner/v13/display/message');
     expect(body).toMatchObject({
       username: 'jlee',
@@ -137,6 +137,11 @@ describe('fetchDisplayMessage', () => {
       appVersion: '3.8.0',
       os: 'android',
     });
+    // 204 (wrong role/patientId) and 206 (retired route) must reach
+    // unwrapDisplayMessage; a 200-only predicate turns them into bare axios errors.
+    expect(config.validateStatus(204)).toBe(true);
+    expect(config.validateStatus(206)).toBe(true);
+    expect(config.validateStatus(400)).toBe(false);
   });
 
   it('resolves the linked patient for a care-partner account', async () => {
@@ -174,6 +179,18 @@ describe('fetchDisplayMessage', () => {
         getUser: async () => ({}) as never,
       }),
     ).rejects.toThrow(/no username/);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('refuses to send a request with a username but NO role', async () => {
+    const post = vi.fn();
+    await expect(
+      fetchDisplayMessage({
+        http: mockHttp(post),
+        baseUrlCumulus: 'https://x/v13',
+        getUser: async () => ({ username: 'u' }) as never,
+      }),
+    ).rejects.toThrow(/no role/);
     expect(post).not.toHaveBeenCalled();
   });
 });
