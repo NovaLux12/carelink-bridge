@@ -9,6 +9,7 @@ import {
   CUMULUS_V13_PATH_SUFFIX,
   VERIFIED_AUTH0_V13_FAMILY,
 } from './discovery.js';
+import { configuredEnvRaw } from './config.js';
 import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, isCarePartnerRole, CumulusHttpError, cumulusRouteRetiredAdvice } from './carelink/cumulus.js';
 import { resolveServerName, buildUrls, cumulusSiblingGeneration } from './carelink/urls.js';
 import { newestReadingTimeMs, STALE_DATA_THRESHOLD_MINUTES } from './transform/index.js';
@@ -36,10 +37,14 @@ export type Probe = (
   headers?: Record<string, string>,
 ) => Promise<{ status: number; data: unknown }>;
 
-const REQUIRED_VARS = ['CARELINK_USERNAME', 'CARELINK_PASSWORD', 'API_SECRET', 'NS'] as const;
-
 export function checkConfig(env: NodeJS.ProcessEnv): CheckResult {
-  const missing = REQUIRED_VARS.filter(v => !env[v] && !env[v.toLowerCase()]);
+  const required = ['CARELINK_USERNAME', 'CARELINK_PASSWORD', 'API_SECRET'] as const;
+  const missing: string[] = required.filter(v => !configuredEnvRaw(env, v));
+  // Nightscout needs a base URL in one of the two documented forms. Requiring
+  // NS alone called a valid WEBSITE_HOSTNAME-only deployment "misconfigured".
+  if (!configuredEnvRaw(env, 'NS') && !configuredEnvRaw(env, 'WEBSITE_HOSTNAME')) {
+    missing.push('NS (or WEBSITE_HOSTNAME)');
+  }
   if (missing.length > 0) {
     return {
       name: 'Config (.env)',
@@ -47,7 +52,21 @@ export function checkConfig(env: NodeJS.ProcessEnv): CheckResult {
       detail: `Missing required setting(s): ${missing.join(', ')}. See .env.example.`,
     };
   }
-  return { name: 'Config (.env)', status: 'ok', detail: `All ${REQUIRED_VARS.length} required settings present.` };
+  return {
+    name: 'Config (.env)',
+    status: 'ok',
+    detail: `All ${required.length + 1} required settings present (including a Nightscout base URL).`,
+  };
+}
+
+/**
+ * True when the access token's own `exp` claim is at or before `nowMs`.
+ * doctor --deep never refreshes, so a 401 from an expired token must not be
+ * reported as a region mismatch while the token row says a refresh is available.
+ */
+function isExpiredAccessToken(loginData: LoginData, nowMs: number): boolean {
+  const payload = decodeTokenPayload(loginData.access_token);
+  return !!payload && typeof payload.exp === 'number' && payload.exp * 1000 <= nowMs;
 }
 
 export function checkLoginData(loginData: LoginData | null, now = Date.now()): CheckResult {
@@ -244,7 +263,17 @@ export function checkRegion(document: unknown, env: NodeJS.ProcessEnv): CheckRes
     };
   }
 
-  const code = (env['MMCONNECT_COUNTRYCODE'] || 'gb').trim().toUpperCase();
+  if (env['MMCONNECT_COUNTRYCODE']?.trim() === undefined || env['MMCONNECT_COUNTRYCODE'].trim() === '') {
+    return {
+      name,
+      status: 'warn',
+      detail:
+        `MMCONNECT_COUNTRYCODE is unset, so the account country could not be cross-checked ` +
+        `against MMCONNECT_SERVER selecting ${configuredRegion}. Set MMCONNECT_COUNTRYCODE to your ` +
+        `country code to run the check.`,
+    };
+  }
+  const code = env['MMCONNECT_COUNTRYCODE'].trim().toUpperCase();
   const regions = countryRegions(document);
   if (regions.size === 0) {
     return {
@@ -440,6 +469,7 @@ export async function checkAccountIdentity(
   loginData: LoginData | null,
   env: NodeJS.ProcessEnv,
   document: unknown,
+  now = Date.now(),
 ): Promise<{ result: CheckResult; user?: Record<string, unknown>; region?: string }> {
   const name = 'CareLink account (/users/me)';
 
@@ -469,14 +499,19 @@ export async function checkAccountIdentity(
   }
 
   if (status === 401 || status === 403) {
+    const expired = isExpiredAccessToken(loginData, now);
     return {
       result: {
         name,
         status: 'fail',
-        detail:
-          `${urls.me} answered HTTP ${status}. The token is not valid for this host — the usual ` +
-          `cause is a region mismatch (login went to a different server than the data calls). ` +
-          `Check MMCONNECT_SERVER/MMCONNECT_SERVERNAME against the "CareLink region" row.`,
+        detail: expired
+          ? `${urls.me} answered HTTP ${status}. The access token in logindata.json is expired and ` +
+            `doctor --deep does not refresh it, so this call could not authenticate. This is NOT a ` +
+            `region mismatch: the token row above reports the refresh token, and the daemon will ` +
+            `refresh on its next fetch. Re-run doctor after a fetch or "npm run login".`
+          : `${urls.me} answered HTTP ${status}. The token is not valid for this host — the usual ` +
+            `cause is a region mismatch (login went to a different server than the data calls). ` +
+            `Check MMCONNECT_SERVER/MMCONNECT_SERVERNAME against the "CareLink region" row.`,
       },
     };
   }
@@ -928,6 +963,7 @@ export async function checkCumulusData(
   user: Record<string, unknown> | undefined,
   env: NodeJS.ProcessEnv,
   loginData: LoginData | null,
+  now = Date.now(),
 ): Promise<{ result: CheckResult; payload?: CareLinkData }> {
   const name = 'CareLink data (display/message)';
 
@@ -1097,12 +1133,18 @@ export async function checkCumulusData(
     };
   }
   if (status === 401 || status === 403) {
+    const expired = loginData ? isExpiredAccessToken(loginData, now) : false;
     return {
       result: {
         name,
         status: 'fail',
-        detail: `${answeredOn} answered HTTP ${status} — the token was refused on the data plane. This is the ` +
-          `region/track mismatch shape, not a data problem.`,
+        detail: expired
+          ? `${answeredOn} answered HTTP ${status} — the access token in logindata.json is expired ` +
+            `and doctor --deep does not refresh it, so the call was refused before reaching the data ` +
+            `plane. This is not a region/track mismatch; the token row above reports the refresh ` +
+            `token. The daemon refreshes on its next fetch — re-run doctor after a fetch or "npm run login".`
+          : `${answeredOn} answered HTTP ${status} — the token was refused on the data plane. This is the ` +
+            `region/track mismatch shape, not a data problem.`,
       },
     };
   }
@@ -1234,7 +1276,7 @@ async function runDeepChecks(opts: {
   const token = checkTokenUsable(opts.loginData, opts.now);
   results.push(token);
 
-  const identity = await checkAccountIdentity(opts.http, opts.loginData, opts.env, opts.discoveryDocument);
+  const identity = await checkAccountIdentity(opts.http, opts.loginData, opts.env, opts.discoveryDocument, opts.now);
   results.push(identity.result);
 
   const data = await checkCumulusData(
@@ -1244,6 +1286,7 @@ async function runDeepChecks(opts: {
     identity.user,
     opts.env,
     opts.loginData,
+    opts.now,
   );
   results.push(data.result);
   results.push(checkNewestSgvAge(data.payload, opts.now));
