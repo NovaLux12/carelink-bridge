@@ -147,7 +147,7 @@ Reading it:
 | `therapyAlgorithmState` in `present` with `*Known: false` | **A token outside the recorded vocabulary.** This is a finding, not a bug in the bridge — file it with the token value. |
 | `therapyAlgorithmState` in `absent` | The object never arrives on your account. The `autoMode` devicestatus block will simply not appear, which is the correct behaviour and worth knowing before you go looking for a fault. |
 | `markerTypes` includes `MEAL` / `INSULIN` | Treatments will populate. Check Nightscout for `Meal Bolus` entries. |
-| `markerTypes` includes `AUTO_BASAL_DELIVERY` or `AUTO_MODE_STATUS` | These are declared by the vendor and never handled by anyone. Their payload shape is unknown — **capture one and open an issue**; nobody has ever seen what they carry. |
+| `markerTypes` includes `AUTO_BASAL_DELIVERY` or `AUTO_MODE_STATUS` | Neither is mapped to a treatment — see the note above. Their shape is now observed (2026-12-15): `AUTO_BASAL_DELIVERY` markers carry `dataValues` exactly `{bolusAmount, maxAutoBasalRate}` (159/159 in a live capture) and `AUTO_MODE_STATUS` carries `{}`; what `bolusAmount` means as delivered insulin is still unestablished, so the bridge counts and logs them rather than inventing a treatment. |
 | `unknownMarkerTypes` non-empty | A marker type outside the 11-token vocabulary. File the token. |
 | `alarm` present with `suppressed: true` | The pump fired a code the vendor's own client refuses to name. Expected for `00-1` and `121`. |
 

@@ -1135,6 +1135,13 @@ function deviceStatusEntry(
         // What basal is actually programmed. The BASAL pill shows the
         // Nightscout PROFILE's rate, which is a different number and was
         // 2.08 against the pump's 1.2 until 2026-11-27.
+        //
+        // ⚠ 2026-12-15: the live v13 `display/message` payload carried
+        // `basal: null` and no pump-setting field of any kind (research area
+        // EK), so this row — and the `carelink.basal` block below — simply do
+        // not render on that payload shape. Kept for the manual-mode /
+        // basal-carrying shape; nothing here should be read as saying the
+        // pump's programmed rate is unavailable by accident.
         const rate = data.basal?.basalRate;
         if (typeof rate === 'number' && Number.isFinite(rate)) {
           rows['Pump basal'] = `${rate} U/hr (${data.basal?.activeBasalPattern ?? 'profile'})`;
@@ -1191,11 +1198,15 @@ function deviceStatusEntry(
      *  - `softwareRevision` answers the FDA Class 2 recall check (Z-2698-2026:
      *    6.62 + Instinct stops delivery). The pump in use reports 6.63V, so
      *    the fix is present — a fact nothing else in Nightscout records.
-     *  - `basalRate` is the only record of what basal was running. In MANUAL
-     *    mode it IS the delivered rate; under SmartGuard the algorithm sets
-     *    delivery and this is the underlying profile, which is why it is
-     *    nested under `pump.basal` rather than presented as `pump.basal` at
-     *    top level where it would read as an enacted rate.
+     *  - `basalRate` is the only record of what basal was running — WHEN IT IS
+     *    PRESENT. The live 2026-12-15 v13 `display/message` payload carried
+     *    `basal: null` and no pump-setting/TDD/profile key (areas EK/EU), so
+     *    `carelink.basal` is absent on that shape; the field stays typed for
+     *    the manual-mode/basal-carrying payload. In MANUAL mode it IS the
+     *    delivered rate; under SmartGuard the algorithm sets delivery and this
+     *    is the underlying profile, which is why it is nested under
+     *    `pump.basal` rather than presented as `pump.basal` at top level where
+     *    it would read as an enacted rate.
      *
      * Emitted only when the payload carries something: a CGM-only account must
      * not gain a phantom pump block, same rule as `autoMode`.

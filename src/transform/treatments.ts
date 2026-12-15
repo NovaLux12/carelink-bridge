@@ -35,12 +35,15 @@ import { offsetTime } from './reading-offset.js';
  * The 2026-12-06 and 2026-12-15 research passes re-opened this and left it
  * closed, on better evidence than "unmeasured":
  *
- *  - **`AUTO_BASAL_DELIVERY`'s data surface is STILL unresolved** (areas CA,
- *    CG). No committed body describes a live marker's payload; `bolusAmount` is
- *    a field in a recovered schema, never established as delivered basal; and
- *    v13 drops the marker `index`, `id`, `autoModeOn` and `previousDateTime`, so
+ *  - **`AUTO_BASAL_DELIVERY`'s shape is observed, its SEMANTICS are STILL
+ *    unresolved** (areas CA, CG, EK). A live 2026-12-15 capture recorded
+ *    159/159 `AUTO_BASAL_DELIVERY` markers whose `dataValues` were exactly
+ *    `{bolusAmount, maxAutoBasalRate}`, and `AUTO_MODE_STATUS` carrying `{}`.
+ *    What `bolusAmount` *means* as delivered basal is not established; v13
+ *    drops the marker `index`, `id`, `autoModeOn` and `previousDateTime`, so
  *    even the five-minute bucket is not established for a v13 marker.
- *    [source: findings-log/2026-12-06-area-cg-basal-representation]
+ *    [source: findings-log/2026-12-15-area-ek-display-message-fields;
+ *     findings-log/2026-12-06-area-cg-basal-representation]
  *  - **A within-window marker gap is DURABLE — do not treat it as a pending
  *    arrival.** Area CB's positive ("markers back-fill into an earlier gap")
  *    was **withdrawn by area CC**: across three captures the marker set only
@@ -503,6 +506,21 @@ function round(v: number): number {
  * moment the true figure matters, so `programmed*` is never used as a dose —
  * it is only ever the fallback when the delivered fields are absent, and then
  * only because a payload that reports nothing delivered yet is mid-bolus.
+ *
+ * ⚠ THE PUBLISHED CORRECTION AMOUNT CARRIES ~0.21 U OF CO-DELIVERED BASAL
+ * (measured 2026-12-15, research areas EX / RECON). Across the pump's own
+ * 13–14 Dec DataTable, every auto-correction sent on the wire/treatment path
+ * exceeded the pump's delivered bolus record by a constant — 0.211 U (39/39 on
+ * 13 Dec) and 0.205 U (27/27 on 14 Dec) — while meals agreed exactly. The
+ * pump books that quantum in its basal column; the bridge publishes no basal
+ * series, so correction rows (INSULIN without a MEAL partner) read high by
+ * that constant and the two errors partly cancel in total insulin. Its origin
+ * is unresolved, so **do not subtract a fudge constant here** — a made-up
+ * offset in a dosing field is worse than the documented bias. A clinician
+ * reading the bolus total is reading a split that is ~16 % over the pump's own
+ * bolus sum for the day; the pump report is the authority for the split.
+ * [source: findings-log/2026-12-15-area-ex-report-totals;
+ *  findings-log/2026-12-15-area-recon-datatable-accounting]
  */
 function bolusDelivered(m: CareLinkMarker): number | undefined {
   const fastPresent = m.deliveredFastAmount !== undefined;

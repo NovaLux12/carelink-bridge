@@ -468,7 +468,7 @@ Medtronic fact.
 
 ### Research deltas since 2026-12-05 (2026-12-15)
 
-Seventeen research findings landed between v0.5.9 (2026-12-05) and 2026-12-15.
+Research findings landed through 2026-12-15 after v0.5.9 (2026-12-05).
 Only the ones that touch something this bridge does, or a claim this page
 makes, are recorded here. Each is dated and cites the finding; nothing below
 changes the bridge's documented behaviour unless it says so.
@@ -531,9 +531,13 @@ pump-setting field of any kind — so `basal` being "present on a real NGP
 payload" is too strong a claim; the field stays typed for the
 manual-mode/basal-carrying shape. See research areas [CM](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cm-maxautobasal-source/FINDINGS.md), [EK](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-ek-display-message-fields/FINDINGS.md), [EU](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-eu-maxautobasal-setter/FINDINGS.md).
 
-**`AUTO_BASAL_DELIVERY` marker data is still unresolved, and gaps are
-durable.** Nothing new describes a live `AUTO_BASAL_DELIVERY` payload; the
-bridge still deliberately does not map it (see `src/transform/treatments.ts`).
+**`AUTO_BASAL_DELIVERY`'s shape is observed, its semantics are not — and gaps
+are durable.** A live 2026-12-15 capture (area EK §3) recorded **159/159**
+`AUTO_BASAL_DELIVERY` markers carrying `dataValues` of exactly
+`{bolusAmount, maxAutoBasalRate}`, and `AUTO_MODE_STATUS` carrying `{}`; what
+`bolusAmount` *means* as delivered basal, and the v13 marker's 5-minute slot,
+remain unestablished (CD/CE/CA). The bridge still deliberately does not map
+anything it cannot represent truthfully (see `src/transform/treatments.ts`).
 Two related corrections, both load-bearing if anyone revisits it:
 
 - **Markers do not back-fill.** Area CB's positive ("markers arrive late into
@@ -549,6 +553,20 @@ Two related corrections, both load-bearing if anyone revisits it:
   `bolusAmount` settle) still holds; no Nightscout basal write path ships.
 
 See research areas [CC](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-06-area-cc-marker-window-advance/FINDINGS.md) and [CG](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-06-area-cg-basal-representation/FINDINGS.md).
+
+**Published correction doses run ~0.21 U high per event, and basal is not
+published at all.** The pump's own 2026-12-13/14 DataTable (areas EX/RECON)
+puts each auto-correction sent to Nightscout **0.211 U (13 Dec, 39/39) or
+0.205 U (14 Dec, 27/27)** above the amount the pump records as delivered; meals
+match exactly. The difference is a co-delivered basal quantum the pump books in
+its basal column. Because the bridge publishes no basal series, Nightscout's
+treatment bolus total overstates the bolus split by that constant per
+correction while the two errors broadly cancel in total insulin. **Do not
+subtract a fudge constant** — its origin is unresolved, and an invented
+correction to a dosing field would be worse than documenting it. Area EW/ER
+also measured a mean **28.5 U/day** of SmartGuard auto-basal (~35% of daily
+insulin, ~1.19 U/h) that reaches Nightscout only as an un-mapped
+`AUTO_BASAL_DELIVERY` marker. See research areas [EX](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-ex-report-totals/FINDINGS.md), [RECON](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-recon-datatable-accounting/FINDINGS.md) and [EW](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-ew-daily-auto-basal/FINDINGS.md).
 
 **`lastAlarm`: an audit of what this bridge and xDrip actually read.** Area BO
 found **no** named client corpus outside one patient lazy chunk names

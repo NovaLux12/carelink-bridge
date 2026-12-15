@@ -66,11 +66,22 @@ record, not reconstructed.
   max basal of 2.40; what sets it is undetermined. The same live payload
   carried `basal: null`, so "present on a real NGP payload" was too strong a
   claim. Comments only — no behaviour change.
-- **`AUTO_BASAL_DELIVERY` note extended** (areas CA, CB, CC, CG): its data
-  surface is unresolved, a within-window marker gap is **durable** (CB's
-  back-fill positive is withdrawn by CC — no back-fill, do not read a gap as
-  pending), and the Nightscout basal write path stays gated. No behaviour
-  change.
+- **`AUTO_BASAL_DELIVERY` note extended** (areas CA, CB, CC, CG, EK): its live
+  shape is observed (`dataValues` = `{bolusAmount, maxAutoBasalRate}`, 159/159
+  markers; `AUTO_MODE_STATUS` = `{}`), its semantics remain unresolved, a
+  within-window marker gap is **durable** (CB's back-fill positive is withdrawn
+  by CC — no back-fill, do not read a gap as pending), and the Nightscout basal
+  write path stays gated. No behaviour change.
+- **Treatment-record limits disclosed** (areas EX, RECON, EW): the bridge
+  publishes no basal series (SmartGuard auto-basal measured ~28.5 U/day, ~35 %
+  of daily insulin, absent from Nightscout) and published correction bolus rows
+  carry the pump's co-delivered basal quantum, reading ~0.2 U high per event
+  while meals match. Documented in README, USER-GUIDE and OPERATIONS; **no
+  subtraction fudge** — the quantum's origin is unresolved.
+- **OPERATIONS maintenance note** for the announced vendor window (2026-12-18
+  17:00–17:45 GMT), including the correction that `206 "Upgrade application"` is
+  a retired-route signal, not a version floor, and the BLE_X observation that
+  `GET /patient/connect/data` answers 204 empty (areas BK/DZ, DV).
 
 ## [0.5.9] — 2026-12-05
 

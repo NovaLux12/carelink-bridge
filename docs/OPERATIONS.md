@@ -154,6 +154,15 @@ upstream looks like. The log line cannot tell them apart, and that is the defect
 - If it is flat at ~your interval → the bridge genuinely is up to date. This is
   normal.
 
+**What Nightscout does NOT contain (read this before quoting a total):** the
+bridge deliberately publishes **no basal series**. `AUTO_BASAL_DELIVERY`
+markers are counted and logged, not mapped, because what their `bolusAmount`
+means as delivered insulin is still unestablished; on a SmartGuard 780G a
+measured ~28.5 U/day (~35% of daily insulin) is auto-basal and therefore absent
+from Nightscout. Correction bolus rows also carry the pump's co-delivered basal
+quantum, so each reads ~0.2 U above the pump's own delivered bolus record. Use
+the CareLink report for the pump's basal/bolus split.
+
 `newSgvCount: 0` is not evidence of a fault on its own, in either direction.
 
 ### 2. Readings arrive but the graph is flat / behind
@@ -262,7 +271,36 @@ Payload declares MMOL_L but N of M values exceed 40, which cannot be mmol/L.
 That warning is correct behaviour *if* N is a majority. If N is 1 or 2 out of
 288, the decision is wrong — that is #238.
 
-### 7. Nothing works and `doctor` says everything is fine
+### 7b. Planned CareLink maintenance — **2026-12-18, 17:00–17:45 GMT**
+
+Medtronic's notice: CareLink Personal and associated services (mobile apps,
+care partner connectivity) will be unavailable for up to 45 minutes on
+**18 December 2026, 17:00–17:45 local (GMT)**, and mobile apps may ask you to
+log in again afterwards.
+
+- **Watch the data age, not the unit state.** A 45-minute gap produces `stale`
+  on `/healthz`; that is expected. After the window, check whether new readings
+  resume before touching anything. **Do not restart the bridge to "fix" an
+  upstream outage** — a restart cannot fix it and, if the token was deleted,
+  turns a self-recovering gap into a login.
+- **If the bridge is stuck at a missing login:** `logindata.json` absent or
+  deleted is the signal a human is needed. Run `npm run login` (see §4). A
+  `206 {"message":"Upgrade application"}` is a **retired-route** signal, NOT a
+  version floor — raising `CARELINK_APP_VERSION` cannot fix it (measured
+  2026-12-04: the same 33-byte body at 3.8.0 and 10.0.0). If the `v13` route is
+  retired, `v12` serves the identical `{metadata, patientData}` envelope; the
+  fallback URL helper exists but is not wired.
+- **Readings may back-fill after an upstream freeze; markers do not.** A
+  reading that arrives late is still within the bridge's forward window.
+  `AUTO_BASAL_DELIVERY` marker gaps are durable — research area CC withdrew the
+  earlier "markers back-fill" positive — so a gap in the marker stream must not
+  be read as zero delivery or filled by hand.
+- **A BLE_X account's `GET /patient/connect/data` answers 204 with an empty
+  body** and `monitor/data` answers only the 24-byte identity probe; the data
+  outage is on the POST `display/message` side, not the legacy GET fallback
+  (research area DV, 2026-12-15).
+
+### 8. Nothing works and `doctor` says everything is fine
 
 `doctor --deep` is an authenticated pre-flight: it proves credentials work and
 CareLink is reachable. It **fetches independently, in its own process**, and

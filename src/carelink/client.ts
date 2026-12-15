@@ -755,9 +755,14 @@ export class CareLinkClient {
    * else is logged and stepped over. Two deliberate differences:
    *
    * - An empty body does NOT count as success. A host that no longer serves
-   *   the endpoint answers 200 with nothing in it, which is indistinguishable
-   *   from a working fetch unless you look — the very failure mode this is
-   *   meant to catch.
+   *   the endpoint answers 200 (or 204) with nothing in it, which is
+   *   indistinguishable from a working fetch unless you look — the very
+   *   failure mode this is meant to catch. Measured 2026-12-15 on a BLE_X
+   *   account: `GET /patient/connect/data` answered **204,
+   *   application/json, 0 bytes**, while `monitor/data` answered the 24-byte
+   *   identity probe `{"deviceFamily":"BLE_X"}` (research area DV). On that
+   *   account the GET fallback is provably empty, so a data outage is on the
+   *   POST `display/message` side, not the legacy chain.
    * - A candidate that errors does not abort the loop. The error from the
    *   configured host is re-thrown if every candidate fails, so fetch()'s
    *   retry policy sees the same failure it always did.

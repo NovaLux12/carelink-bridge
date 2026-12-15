@@ -126,6 +126,12 @@ function connectDataUrl(serverName: string, timestamp: number): string {
  * 64-key `patientData`, 288 slots), so it needs no transform change — only the
  * URL.
  *
+ * ⚠ Do not use a bare HTTP 200 as liveness for a v12 URL: measured 2026-12-15
+ * (areas BK/DZ), `GET clcloud.<region>/connect/carepartner/v12/discover/android/3.6`
+ * answers **200 with a 282-byte S3 NoSuchKey error body** — the origin handed
+ * the request to a bucket with no such key. A caller wiring this fallback must
+ * validate a JSON payload, not the status line.
+ *
  * Deliberately a PURE string transform with no I/O and no policy: it says what
  * the v12 URL would be, not that the bridge should switch. Choosing to switch
  * is a caller decision (and today that caller is not wired — see the handover
