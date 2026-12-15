@@ -1,17 +1,28 @@
 import type { Config } from './types/config.js';
 
 function readEnv(key: string, defaultVal?: string): string | boolean | null | undefined {
-  let val: string | undefined =
-    process.env[key] ||
-    process.env[key.toLowerCase()] ||
-    process.env['CUSTOMCONNSTR_' + key] ||
-    process.env['CUSTOMCONNSTR_' + key.toLowerCase()];
+  let val: string | undefined = configuredEnvRaw(process.env, key);
 
   if (val === 'true') return true as unknown as string;
   if (val === 'false') return false as unknown as string;
   if (val === 'null') return null;
 
   return val !== undefined ? val : defaultVal;
+}
+
+/**
+ * Raw configured value in every spelling loadConfig() accepts: the key, its
+ * lowercase, and Azure's `CUSTOMCONNSTR_` variants. Exported so doctor's
+ * checkConfig() reads the SAME sources the daemon does and cannot call a
+ * running config "missing".
+ */
+export function configuredEnvRaw(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  return (
+    env[key] ||
+    env[key.toLowerCase()] ||
+    env['CUSTOMCONNSTR_' + key] ||
+    env['CUSTOMCONNSTR_' + key.toLowerCase()]
+  );
 }
 
 function readEnvString(key: string, defaultVal?: string): string | undefined {
