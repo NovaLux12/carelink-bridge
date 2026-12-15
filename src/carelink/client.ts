@@ -11,7 +11,7 @@ import { isPermanentRefreshFailure, refreshOutcomeUnknown } from '../refresh-fai
 import { decideRetry } from '../retry-policy.js';
 import { resolveServerName, buildUrls, type CareLinkUrls } from './urls.js';
 import { classifyPayloadShape } from '../payload-shape.js';
-import { cumulusBaseUrlFrom, fetchDisplayMessage } from './cumulus.js';
+import { cumulusBaseUrlFrom, fetchDisplayMessage, isCarePartnerRole } from './cumulus.js';
 import { buildDiscoveryUrl, DISCOVERY_APP_VERSION } from '../discovery.js';
 import { incTokenRefresh } from '../metrics.js';
 import { logPayloadCensus } from '../payload-census.js';
@@ -403,7 +403,7 @@ export class CareLinkClient {
     if (cumulus) return cumulus;
 
     try {
-      if (role === 'CARE_PARTNER_OUS' || role === 'CARE_PARTNER') {
+      if (isCarePartnerRole(role)) {
         return await this.fetchAsCarepartner(role);
       }
       return await this.fetchAsPatient();

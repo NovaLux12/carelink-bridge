@@ -148,7 +148,7 @@ describe('fetchDisplayMessage', () => {
       getLinkedPatients: async () => [{ username: 'jlee' }],
     });
 
-    expect(post.mock.calls[0][1]).toMatchObject({ patientId: 'jlee', role: 'CARE_PARTNER_OUS' });
+    expect(post.mock.calls[0][1]).toMatchObject({ patientId: 'jlee', role: 'carepartner' });
   });
 
   it('sends no patientId for a plain patient account', async () => {
@@ -477,7 +477,7 @@ describe('v13 identity body (measured live 2026-11-29)', () => {
     expect(p.mock.calls[0][1].role).toBe('PATIENT');
   });
 
-  it('leaves a care-partner role unchanged, because no account was measured', async () => {
+  it('lowers the care-partner family to the accepted token', async () => {
     const p = post();
     await fetchDisplayMessage({
       http: http(p),
@@ -486,7 +486,8 @@ describe('v13 identity body (measured live 2026-11-29)', () => {
       fallbackUsername: 'carer@example.com',
       getLinkedPatients: async () => [{ username: 'p' }],
     });
-    expect(p.mock.calls[0][1]).toMatchObject({ role: 'CARE_PARTNER_OUS', username: 'carer@example.com' });
+    // CARE_PARTNER_OUS / CARE_PARTNER -> HTTP 400; carepartner -> HTTP 200 (#352).
+    expect(p.mock.calls[0][1]).toMatchObject({ role: 'carepartner', username: 'carer@example.com', patientId: 'p' });
   });
 
   it('still prefers a username that /users/me DOES report', async () => {
@@ -519,8 +520,17 @@ describe('cumulusBodyRole()', () => {
     expect(cumulusBodyRole('PATIENT_US')).toBe('PATIENT');
   });
 
-  it('passes care-partner roles through untouched', () => {
-    expect(cumulusBodyRole('CARE_PARTNER_OUS')).toBe('CARE_PARTNER_OUS');
+  it('maps the care-partner family to lowercase carepartner (#352)', () => {
+    // Measured on an EU care-partner account: CARE_PARTNER_OUS and
+    // CARE_PARTNER answer 400; only lowercase `carepartner` answers 200.
+    expect(cumulusBodyRole('CARE_PARTNER_OUS')).toBe('carepartner');
+    expect(cumulusBodyRole('CARE_PARTNER')).toBe('carepartner');
+    expect(cumulusBodyRole('care_partner_ous')).toBe('carepartner');
+    expect(cumulusBodyRole('CARE_PARTNER_US')).toBe('carepartner');
+  });
+
+  it('leaves an unknown role uppercase rather than inventing a token', () => {
+    expect(cumulusBodyRole('SOMETHING_ELSE')).toBe('SOMETHING_ELSE');
   });
 
   it('returns undefined for a missing role so callers can refuse', () => {
