@@ -35,6 +35,22 @@ record, not reconstructed.
   documented as normalised but left at its raw value (e.g. 3.4 instead of 61)
   on genuine mmol payloads.
 
+### Runtime wiring and doctor env agreement (2026-12-15 audit)
+
+- **Breaker failures from 200-with-unusable/stale payloads are persisted
+  immediately (#315).** `client.fetch()` records the failure and returns the
+  payload rather than throwing, so `main.ts` now calls `persistState()` on both
+  the `shape !== 'ok'` and `transformed.stale` branches. Previously `state.json`
+  kept `consecutiveFailures: 0` for the whole outage, and a supervisor restart
+  restored zero and prevented the breaker from staying open.
+- **`doctor` reads the same env spellings as the daemon everywhere.** After
+  `checkConfig`, `runDoctor`, `checkRegion`, `checkAccountIdentity` and
+  `checkCumulusData` now go through `configuredEnvRaw()` for `NS`,
+  `WEBSITE_HOSTNAME`, `API_SECRET`, `CARELINK_USERNAME`, `CARELINK_PATIENT` and
+  `MMCONNECT_COUNTRYCODE`/`MMCONNECT_LANGCODE`. A deployment configured with
+  lowercase or Azure `CUSTOMCONNSTR_` spellings no longer passes `loadConfig`
+  while doctor reports the NS URL, secret, region or username missing.
+
 ### Runtime/doctor/config reliability fixes (2026-12-15 audit)
 
 - **A stale feed now alerts once, not every poll, and the data-age watermark
