@@ -305,7 +305,7 @@ describe('isBleDevice() call sites in the fetch paths', () => {
       if (url.includes('/countries/settings')) {
         return {
           status: 200,
-          data: { blePereodicDataEndpoint: 'https://clcloud.example/connect/carepartner/v6/display/message' },
+          data: { blePereodicDataEndpoint: 'https://clcloud.minimed.eu/connect/carepartner/v6/display/message' },
         };
       }
       throw new Error('unexpected url: ' + url);
@@ -335,7 +335,7 @@ describe('isBleDevice() call sites in the fetch paths', () => {
       if (url.includes('/countries/settings')) {
         return {
           status: 200,
-          data: { blePereodicDataEndpoint: 'https://clcloud.example/connect/carepartner/v6/display/message' },
+          data: { blePereodicDataEndpoint: 'https://clcloud.minimed.eu/connect/carepartner/v6/display/message' },
         };
       }
       throw new Error('unexpected url: ' + url);
@@ -364,7 +364,7 @@ describe('isBleDevice() call sites in the fetch paths', () => {
       if (url.includes('/countries/settings')) {
         return {
           status: 200,
-          data: { blePereodicDataEndpoint: 'https://clcloud.example/connect/carepartner/v6/display/message' },
+          data: { blePereodicDataEndpoint: 'https://clcloud.minimed.eu/connect/carepartner/v6/display/message' },
         };
       }
       throw new Error('unexpected url: ' + url);
