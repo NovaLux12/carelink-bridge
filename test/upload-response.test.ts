@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import crypto from 'node:crypto';
 import axios from 'axios';
 import { upload } from '../src/nightscout/upload.js';
 
@@ -24,6 +25,15 @@ function respond(data: unknown, status = 200) {
 
 describe('upload() response verification', () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it('sends the SHA-1 api-secret header and a bounded timeout', async () => {
+    respond([{ _id: 'a' }]);
+    await upload([{}], 'https://ns/api/v1/entries', 's');
+    const [endpoint, , config] = post.mock.calls[0] as unknown as [string, unknown, { headers: Record<string, string>; timeout: number }];
+    expect(endpoint).toBe('https://ns/api/v1/entries');
+    expect(config.headers['api-secret']).toBe(crypto.createHash('sha1').update('s').digest('hex'));
+    expect(config.timeout).toBe(30_000);
+  });
 
   it('returns the number Nightscout says it stored', async () => {
     respond([{ _id: 'a' }, { _id: 'b' }]);

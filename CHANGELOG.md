@@ -134,6 +134,15 @@ the two supported non-interactive paths instead.
   care-partner family to `carepartner`, and the linked-patient lookup runs on
   that mapped token so `patientId` is still sent. `doctor --deep` uses the same
   mapping and resolves the linked patient when `CARELINK_PATIENT` is unset.
+- **Transport hardening**: a refused discovery cumulus host is no longer cached
+  before validation (it was re-POSTed the token on every fetch after the first);
+  the BLE endpoint gets the same vendor-host guard as the care-partner route;
+  a frozen-but-reachable 200 is counted as a failed fetch in one place for
+  every route (bounded by the payload's own clock) instead of being undone by
+  `recordSuccess()`; the care-partner version loop preserves the last HTTP
+  error (so 401 still refreshes and 429 keeps `Retry-After`); and `forceRefresh`
+  is consumed by one attempt so a 401 followed by a 5xx rotates the refresh
+  token once, not twice.
 
 ## [0.5.9] — 2026-12-05
 
