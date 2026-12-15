@@ -443,7 +443,8 @@ silently.
 What the research repo has **added or moved** since this section was written —
 read it before relying on anything below:
 
-- **`/patient/v2/configuration/public` is unauthenticated** and carries 69 keys, including the complete device-family vocabulary. Nothing below knows about it.
+- **`/patient/v2/configuration/public` is unauthenticated** and carries **69 top-level keys** on `carelink.minimed.eu` and `carelink.minimed.com`, including the complete device-family vocabulary. Nothing below knows about it.
+  *Corrected 2026-12-10 (#347): the trials host drifted. `carelink-trials.minimed.com` now carries **75** top-level keys (six added: `csr.cl.operations.feature.settings`, `csr.recent.activity.settings`, `personal.daily.achievements.settings`, `personal.patient.preferences.presents`, `pow.device.family.to.model.mapping`, `system.default.report.settings`) and a **distinct** family map — sorted-JSON sha256 prefix `fd3a41ffb7b8`, against `8ce419a22fd3` on EU/`.com`, differing in the three entries `SIMPLERA`, `SIMPLERACC` and `SIMPLERACCOLID`. All **16** family names and `CC880` remain on all three hosts, so the bridge's device-family matcher is unaffected; the earlier "69 keys on all three hosts" wording was true when written and is now stale, not wrong.* See research [`findings-log/2026-12-10-trials-config-drift/FINDINGS.md`](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-10-trials-config-drift/FINDINGS.md).
 - **`/patient/v2/monitor/data` is live, 405 POST-only**, and `/patient/v2/users/me` is 401 — the v2 tree is a real data plane, not just config.
 - **`/patient/reports/*` is live on all three patient deployments** — `carelink.minimed.eu`, `carelink.minimed.com` **and** `carelink-trials.minimed.com`, with no region split and byte-identical responses across hosts — so the reports surface behind issue #76 is not `commoncore`-only. `commoncore.medtronic.*` now returns a CloudFront **502 "could not resolve the origin domain name"** — an origin DNS failure, not an absence.
 - **There is a patient-facing client** on `carelink.minimed.eu` / `carelink-support.minimed.eu` with 70 `/patient/*` endpoints not in the clinician bundle, and the clinician bundle now replicates across **five** hosts.
@@ -464,6 +465,99 @@ Anything that could not be probed without credentials is labelled
 **inferred** or **unverified**; anything sourced from a third-party
 client's source code is labelled as such and is never stated as
 Medtronic fact.
+
+### Research deltas since 2026-12-05 (2026-12-15)
+
+Seventeen research findings landed between v0.5.9 (2026-12-05) and 2026-12-15.
+Only the ones that touch something this bridge does, or a claim this page
+makes, are recorded here. Each is dated and cites the finding; nothing below
+changes the bridge's documented behaviour unless it says so.
+
+**Discovery: the `v11` base is host-dependent, the pin is not.** The 2026-11-11
+reading of "`v11` = the trials tenant" (ADR 0002) was too tidy, and area BV
+closed it with 69 committed cell records:
+
+- `clcloud.minimed.com` **`v11` `3.6`** returns the **legacy 99-country,
+  2-entry** document (18,105 B).
+- `clcloud.minimed.eu` **and** `clcloud-trials.minimed.com` at the **same**
+  `(v11, 3.6)` return the **current 109-country, 3-entry** clinical/trials
+  document (20,345 B, identical to each other).
+- At `v13` `3.6` all **three** hosts return the same 109-country document
+  (`f8488626…`, 20,256 B) — that cell is byte-identical across hosts.
+- Tails `3.4` and `3.5` are **shared across bases and hosts**: `3.4` is one
+  109-country, 19,283 B document on every host and base measured, and `3.5` is
+  one 20,256 B document (`192c47c062d71c15…`) at both `v11` and `v13` on all
+  three hosts. The base segment is *inert* at those tails and decisive at
+  `3.6`. A `.com` `v11` tail sweep also showed the table is non-monotone
+  (`3.5` → 109-class, `3.6`–`3.9` → 99-class).
+- **Consequence for the bridge: none.** It pins `android/3.6` on the `v13`
+  base, which is the one cell where the host makes no difference. See the
+  [ADR 0002 amendment](./adr/0002-discovery-app-version-pin.md#amendment-2026-12-15--the-v11-base-is-host-dependent-and-the-pin-is-not)
+  and research areas [BV](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-bv-country-split/FINDINGS.md), [CY](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cy-v11-tails/FINDINGS.md), [CP](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cp-v11-base/FINDINGS.md), [DK](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-dk-v13-tails/FINDINGS.md).
+
+**The live patient payload carries no `deviceModel` and no `sensorModel`.**
+Measured 2026-12-15 on a live 780G + Instinct account, 64 top-level keys:
+`sensorModel` **absent**, `deviceModel` **absent**, and instead
+`sensorProductModel = "SKU-"` (bare, no comma, stable across two samples 30.5 s
+apart), `modelNumber = "MMT-1885"`, `medicalDeviceFamily = "NGP"`,
+`sensorType = "OEM"`. So the two fields the matcher's doc comment describes as
+"the model numbers" are not the ones the payload actually uses. `deviceIdentity()`
+therefore falls back through `modelNumber`, `sensorProductModel` and
+`pumpModelNumber` after `deviceModel`/`sensorModel`; `MMT-1885` then classifies
+BLE through the existing `MMT1885` prefix. See research areas [CQ](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cq-sensormodel-payload/FINDINGS.md), [CZ](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cz-devicemodel-live/FINDINGS.md), [DN](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-dn-sensorproductmodel-reader/FINDINGS.md), [DO](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-do-pumpmodelnumber-reader/FINDINGS.md).
+
+**Vendor portals split comma-separated model lists; the bridge now does too.**
+The clinic portal receives `sensorModel` lists and passes
+`sensorModel.split(",")` into its resolver item-wise (with **no** per-item
+`.trim()`, so a space after the comma drops the second code — area BQ). No
+committed capture carries a comma-bearing `sensorModel` value (area BZ,
+negative), so this is a hazard the vendor's code path has, not an observed
+wire value. `isBleDevice()` splits comma-separated family and model strings
+and matches **any** item, trimming each; a value with no comma behaves exactly
+as before. See research areas [BQ](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-06-area-bq-comma-trimming/FINDINGS.md) and [BZ](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-bz-sensormodel-comma/FINDINGS.md).
+
+**`maxAutoBasalRate` is fetch-time metadata, and not the printed max basal.**
+Five reads on record (2.3859 U/h on 2026-12-06; 2.4635 twice on
+2026-12-14 23:52–23:53Z; 2.4489 twice on 2026-12-15) show it **moving within a
+day** — 2.4635 → 2.4489 across 27 minutes — so it is re-stamped onto the whole
+returned window at fetch time, not read from each marker. It does not equal the
+pump's printed Max basal of **2.40** U/h, and what sets it (a rolling TDD, a
+scheduled recalc, a settings change) is **undetermined**: no committed body
+assigns it and no pump-settings snapshot was captured beside a fetch. The
+bridge does not use the value for anything; the comment on the type now says so
+rather than calling it "the highest basal the pump will accept". The same
+2026-12-15 `display/message` payload carried **`basal: null`** and no
+pump-setting field of any kind — so `basal` being "present on a real NGP
+payload" is too strong a claim; the field stays typed for the
+manual-mode/basal-carrying shape. See research areas [CM](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cm-maxautobasal-source/FINDINGS.md), [EK](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-ek-display-message-fields/FINDINGS.md), [EU](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-eu-maxautobasal-setter/FINDINGS.md).
+
+**`AUTO_BASAL_DELIVERY` marker data is still unresolved, and gaps are
+durable.** Nothing new describes a live `AUTO_BASAL_DELIVERY` payload; the
+bridge still deliberately does not map it (see `src/transform/treatments.ts`).
+Two related corrections, both load-bearing if anyone revisits it:
+
+- **Markers do not back-fill.** Area CB's positive ("markers arrive late into
+  an earlier gap") is **withdrawn by area CC**: across three captures the
+  marker set *advances* with the ~24-hour window — new slots at the leading
+  edge, old ones at the trailing edge, **0** added inside an already-covered
+  window. So a within-window gap is a **durable absence** for as long as that
+  slot stays in the window; it must not be read as "pending", and it still
+  does not license calling it zero delivery (the gap's meaning is UNDETERMINED,
+  area CA).
+- **The write path stays shut.** Area CG's conclusion (G1–G5: truthful
+  representation is not viable until the meaning of an absent marker and of
+  `bolusAmount` settle) still holds; no Nightscout basal write path ships.
+
+See research areas [CC](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-06-area-cc-marker-window-advance/FINDINGS.md) and [CG](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-06-area-cg-basal-representation/FINDINGS.md).
+
+**`lastAlarm`: an audit of what this bridge and xDrip actually read.** Area BO
+found **no** named client corpus outside one patient lazy chunk names
+`lastAlarm` at all, and no corpus reads any of its nine unread members as an
+alarm property; area CS's consumer audit confirms this bridge reads only
+`referenceGUID`, `instanceId` and `sg` from `lastAlarm`, while `version` and
+`pnpId` have **no defined semantics** anywhere observed (they are declared in
+`src/types/carelink.ts`, which is not the same as being read). Nothing to
+change: the audit *confirms* the current shape rather than correcting it. See research areas [BO](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-bo-lastalarm-members/FINDINGS.md) and [CS](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cs-consumer-reads/FINDINGS.md).
 
 ### Host families — which ones are the patient API
 
@@ -645,7 +739,14 @@ is worth re-probing, not wiring into the fetch loop.
 A CareLink data response identifies the device three ways:
 `medicalDeviceFamily` (older endpoints), `deviceFamily` (`monitor/data`),
 and the model numbers `deviceModel` / `sensorModel` — the last with the
-sentinel `"NO_SENSOR"` meaning "no sensor attached". The **Nightscout
+sentinel `"NO_SENSOR"` meaning "no sensor attached". *(Corrected 2026-12-15:
+the **live patient payload carries neither model field**. It carries
+`modelNumber` (e.g. `MMT-1885`), `sensorProductModel` (e.g. `SKU-`) and
+`pumpModelNumber` instead, so `deviceIdentity()` falls back through those three
+after `deviceModel`/`sensorModel`. See the research-deltas block above and
+areas [CQ](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cq-sensormodel-payload/FINDINGS.md),
+[CZ](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cz-devicemodel-live/FINDINGS.md)
+and [DO](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-do-pumpmodelnumber-reader/FINDINGS.md).)* The **Nightscout
 side of the bridge never sees the model fields**: `src/transform/index.ts`
 reads only the `*Family` strings. The model fields are used for one thing
 only — deciding whether the account needs the BLE data endpoint — and

@@ -256,12 +256,41 @@ export interface CareLinkData {
 
   // ---- pump identity, basal and algorithm settings (780G BLE payload) -------
   //
-  // All present on a real NGP payload and previously unread. `basal` is the
-  // one that changes a delivered-dose statement: without it there is no record
-  // of what basal rate was running during any given hour.
+  // These were previously unread. `basal` is the one that would change a
+  // delivered-dose statement: without it there is no record of what basal rate
+  // was running during any given hour.
+  //
+  // ⚠ Corrected 2026-12-15 — "all present on a real NGP payload" was too
+  // strong. That day's live `display/message` payload carried
+  // `basal: null` at top level and **no pump-setting field of any kind** (no
+  // max-basal setting, no TDD, no profile, no basal schedule), so absence is an
+  // observed shape, not a theoretical one. The field stays typed because the
+  // manual-mode / basal-carrying payload shape still exists and this type is
+  // descriptive; nothing reads it either way.
   medicalDeviceInformation?: CareLinkMedicalDeviceInformation;
   basal?: CareLinkActiveBasal;
-  /** Highest temp/programmed basal the pump will accept, U/hr. */
+  /**
+   * Observed fetch-time metadata, U/hr — NOT a pump setting and NOT the printed
+   * max basal.
+   *
+   * Five reads on record moved within a single day: 2.3859 (2026-12-06),
+   * 2.4635 twice on 2026-12-14 23:52–23:53Z, then 2.4489 twice on 2026-12-15
+   * (00:20:47Z and 13:20:01Z). Across 149 common 5-minute slots the same fetch
+   * held `bolusAmount` constant 149/149 while this value changed 2.4635 →
+   * 2.4489 in 27 minutes — so it is re-stamped onto the whole returned window
+   * at fetch time, not read per marker. It does not match the pump's printed
+   * Max basal of **2.40** U/h, and it does not bound the per-slot amount on a
+   * ×12 basis (17/153 markers at 0.225 U/5 min = 2.70 U/h exceed it).
+   *
+   * **What sets it is undetermined.** A rolling total daily dose, a scheduled
+   * recalculation and a settings change are all consistent with the readings;
+   * no committed body assigns it and no pump-settings snapshot was captured
+   * beside a fetch. Do not use it as a ceiling or a setting — the bridge reads
+   * it for nothing.
+   * [source: findings-log/2026-12-15-area-cm-maxautobasal-source,
+   *  findings-log/2026-12-15-area-ek-display-message-fields,
+   *  findings-log/2026-12-15-area-eu-maxautobasal-setter]
+   */
   maxAutoBasalRate?: number;
   /** Largest single bolus the pump will accept, U. */
   maxBolusAmount?: number;

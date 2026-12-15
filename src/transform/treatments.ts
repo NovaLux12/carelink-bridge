@@ -31,6 +31,31 @@ import { offsetTime } from './reading-offset.js';
  * for a token whose semantics are unmeasured would be fabrication. They are
  * counted and logged instead, so an operator can see they exist and are not
  * silently lost.
+ *
+ * The 2026-12-06 and 2026-12-15 research passes re-opened this and left it
+ * closed, on better evidence than "unmeasured":
+ *
+ *  - **`AUTO_BASAL_DELIVERY`'s data surface is STILL unresolved** (areas CA,
+ *    CG). No committed body describes a live marker's payload; `bolusAmount` is
+ *    a field in a recovered schema, never established as delivered basal; and
+ *    v13 drops the marker `index`, `id`, `autoModeOn` and `previousDateTime`, so
+ *    even the five-minute bucket is not established for a v13 marker.
+ *    [source: findings-log/2026-12-06-area-cg-basal-representation]
+ *  - **A within-window marker gap is DURABLE — do not treat it as a pending
+ *    arrival.** Area CB's positive ("markers back-fill into an earlier gap")
+ *    was **withdrawn by area CC**: across three captures the marker set only
+ *    *advances* with the ~24-hour retention window — new slots at the leading
+ *    edge, old ones at the trailing edge, **0** added inside an already-covered
+ *    window. So a gap present in one poll stays absent for as long as that slot
+ *    remains in the window. It is still not "zero delivery": its meaning is
+ *    UNDETERMINED (area CA), and it is not "unlogged delivery" either.
+ *    [source: findings-log/2026-12-06-area-cc-marker-window-advance]
+ *  - **The Nightscout write path remains GATED.** Area CG closed NOT VIABLE
+ *    YET for both existing and new users — no truthful delivered-basal series
+ *    or event type is expressible until the meaning of an absent marker and of
+ *    `bolusAmount` settle (its gates G1–G5). No basal write path ships before
+ *    then, and this function's job is to keep saying so.
+ *    [source: findings-log/2026-12-06-area-cg-basal-representation]
  */
 
 /**

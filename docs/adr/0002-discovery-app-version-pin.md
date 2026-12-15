@@ -371,3 +371,88 @@ monotone rule over the numeric value describes it. `src/discovery.ts` now carrie
 `test/discovery.test.ts` asserts the reasoning above against it, so a future
 contributor who edits either the table or the pin is forced to reconcile them.
 That table, not this prose, is the guard.
+
+## Amendment (2026-12-15) — the v11 base is host-dependent, and the pin is not
+
+Appended under the evidence-correction clause in
+[docs/adr/README.md](./README.md). **The decision above is unchanged:
+`android/3.6` is still the pin.** What changed is a piece of *context* — the
+claim that the `v11` base path means "the trials tenant" — which this ADR
+states as though it were host-independent. It is not, and a maintainer
+reasoning from the old wording would expect `.eu` and `.com` to agree at `v11`.
+
+The 2026-12-15 research pass (area BV, a zero-request census of 69 committed
+cell records; confirmed live by CP, CY and DK) measured the `(base, tail)`
+matrix across all three discovery hosts:
+
+| base | tail | `clcloud.minimed.com` | `clcloud.minimed.eu` | `clcloud-trials.minimed.com` |
+|---|---|---|---|---|
+| `v11` | `3.6` | **99 countries, 2 `CP[]` entries** (18,105 B) | **109, 3 entries** (20,345 B) | **109, 3 entries** (20,345 B) |
+| `v13` | `3.6` | 109, 3 entries (20,256 B) | 109, 3 entries | 109, 3 entries |
+| `v11`/`v13` | `3.4` | — | 109 (19,283 B, shared) | 109 (19,283 B, shared) |
+| `v11`/`v13` | `3.5` | 109 (20,256 B, shared) | 109 (shared) | 109 (shared) |
+
+Three consequences for this ADR's Context:
+
+1. **`v11` on `.com` does not serve the trials tenant.** It serves the *legacy
+   2-entry* document — the same class `v13` serves for the off-track tails
+   (`3.9`, `4.0`, an absent tail). So the old sentence "`v11` = the trials
+   tenant" is wrong for one of the two hosts this bridge can be pointed at.
+2. **The correct statement is that `v11`'s meaning is host-scoped.** `v11`
+   serves the clinical/trials document on `.eu` and `-trials`, and the legacy
+   patient-family document on `.com`. The country count is a property of
+   whichever document class the server selects, keyed jointly by
+   `(host, base, tail)`; neither the host nor the base segment alone predicts
+   it.
+3. **`v13` `3.6` is byte-identical on all three hosts** — so the cell this pin
+   actually uses is the one place where the host makes no difference. That is
+   why the pin needs no change and why the `isUS ? 'clcloud.minimed.com' :
+   'clcloud.minimed.eu'` host split in `buildDiscoveryUrl()` remains cosmetic
+   for this bridge's purposes, as the ADR already says. (`.com` and `.eu` are
+   byte-identical at `v13 3.6`; `-trials` returns the same document too.)
+
+Also measured, and load-bearing if anyone re-derives the table: tails `3.4`
+and `3.5` are **shared across bases and hosts** (one digest each), so the base
+segment is *inert* at those tails and decisive only at `3.6`; and the `.com`
+`v11` tail table is **non-monotone** — `3.5` returns the 109-class document
+while `3.6` through `3.9` return the 99-class. A numeric rule over the tail
+value does not describe it, exactly as the 2026-11-11 amendment already says
+of the `v13` table.
+
+### Superseded 2026-12-15 — the "`v11` = the trials tenant" reading
+
+Quoted verbatim from the Context section above, both halves, so the history is
+recoverable without the git log:
+
+> - **Base path = which tenant / deployment** is being served. It is *not*
+>   an API-generation number: `v11` does not mean "older API", it means a
+>   different tenant.
+
+and from the base-path table:
+
+> | **`v11`** | **the trials tenant** — all three regions (US, EU, CLINICAL) point at `*-trials` hosts, and `baseUrlCumulus` is `…trials…/v13` for every region |
+
+Both were true as measured on 2026-10-08/2026-10-09 — against
+`clcloud.minimed.{eu,com}`, whose `v11` cells then returned the same document.
+The 2026-12-15 census found `.com` and `.eu` disagreeing at `(v11, 3.6)`, which
+neither pass had compared in one sweep. The corrected statement is the
+host-scoped one above.
+
+### What this amendment does NOT change
+
+- **The decision.** `android/3.6` remains the pin, and the guards that protect
+  it (`baseUrlCumulus` must end in `/connect/carepartner/v13`, and
+  `NoAuth0SSOConfigurationError` when the Auth0 key is absent) are untouched.
+  `DISCOVERY_TAIL_TRACKS` and `test/discovery.test.ts` are untouched.
+- **The "host split is cosmetic" note.** It is now *more* supported, not less:
+  the one cell the bridge reads is byte-identical across all three hosts.
+- **Any reversal condition.** Nothing here adds or removes one. A reversal
+  still requires a probed cell that is both Auth0 and cumulus v13, or
+  Medtronic moving the Auth0 track off v13 entirely.
+
+The wider cell-by-cell record, including the 76-country legacy class that
+`-trials` serves for off-track tails, stays in the research repo — see
+[area BV](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-bv-country-split/FINDINGS.md),
+[CY](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cy-v11-tails/FINDINGS.md),
+[CP](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-cp-v11-base/FINDINGS.md)
+and [DK](https://github.com/NovaLux12/carelink-api-research/blob/main/findings-log/2026-12-15-area-dk-v13-tails/FINDINGS.md).
