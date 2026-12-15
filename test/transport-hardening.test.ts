@@ -91,6 +91,37 @@ describe('transport hardening', () => {
     expect(discoveryCalls).toBe(2);
   });
 
+  it('caches a validated cumulus base so discovery runs once across fetches', async () => {
+    let discoveryCalls = 0;
+    axiosInstance.get.mockImplementation(async (url: string) => {
+      if (url.includes('/discover/')) {
+        discoveryCalls++;
+        return {
+          status: 200,
+          data: {
+            CP: [{
+              region: 'EU',
+              UseSSOConfiguration: 'Auth0SSOConfiguration',
+              Auth0SSOConfiguration: 'https://carelink.minimed.eu/sso.json',
+              baseUrlCumulus: 'https://clcloud.minimed.eu/connect/carepartner/v13',
+            }],
+          },
+        };
+      }
+      if (url.includes('/users/me')) return { status: 200, data: { role: 'PATIENT' } };
+      return { status: 200, data: {} };
+    });
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', countryCode: 'gb', lang: 'en', dataPath: 'cumulus',
+    } as never);
+    await client.fetch();
+    await client.fetch();
+
+    expect(discoveryCalls).toBe(1);
+    expect(axiosInstance.post).toHaveBeenCalledTimes(2);
+  });
+
   it('refuses a poisoned BLE endpoint on the patient route before POSTing credentials', async () => {
     axiosInstance.get.mockImplementation(async (url: string) => {
       if (url.includes('/users/me')) return { status: 200, data: { role: 'PATIENT' } };
