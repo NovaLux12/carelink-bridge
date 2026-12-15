@@ -1390,7 +1390,10 @@ export function isBleDevice(deviceFamily?: string, deviceModel?: string): boolea
  *    64-key `patientData` envelope (288 slots, 282 populated) — so v12 is a
  *    verified live fallback, not just a candidate
  *    [source: findings-log/2026-12-04-release-readiness-live-probe/FINDINGS.md
- *    §3]. The caller that would switch to it is still not wired.
+ *    §3]. v12 is already a live candidate in this list (the POST loop uses
+ *    `buildEndpointCandidates`); only the separate cumulus route-retired
+ *    advice path that would substitute a v12 URL is unwired (see
+ *    `CumulusRouteRetiredError` in `cumulus.ts`).
  *  - **11** — live, token-gated, and the version the trials-tenant discovery
  *    document advertises; kept as a candidate for the same reason.
  *  - **6** — **POST-only**, not dead: `GET v6/display/message` is 403 but

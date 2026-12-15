@@ -271,7 +271,7 @@ Payload declares MMOL_L but N of M values exceed 40, which cannot be mmol/L.
 That warning is correct behaviour *if* N is a majority. If N is 1 or 2 out of
 288, the decision is wrong — that is #238.
 
-### 7b. Planned CareLink maintenance — **2026-12-18, 17:00–17:45 GMT**
+### 7. Planned CareLink maintenance — **2026-12-18, 17:00–17:45 GMT**
 
 Medtronic's notice: CareLink Personal and associated services (mobile apps,
 care partner connectivity) will be unavailable for up to 45 minutes on

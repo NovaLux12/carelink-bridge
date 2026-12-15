@@ -450,9 +450,9 @@ SmartGuard 780G in December 2026:
 - **Correction bolus rows read a little high.** Every auto-correction the pump
   sent on the treatment stream was **~0.2 U above** the pump's own delivered
   bolus record (0.211 U on 13 Dec, 0.205 U on 14 Dec) — a co-delivered basal
-  quantum the pump books in its basal column. Meals match the pump exactly, and
-  the two errors broadly cancel in a daily total, but the day's bolus total
-  from Nightscout reads **~16 % high** (`+0.2 U` on each correction row). **Use
+  quantum the pump books in its basal column. Meals match the pump exactly,
+  while the day's bolus total from Nightscout reads **~16 % high** (`+0.2 U`
+  on each correction row). **Use
   the CareLink report for the pump's own basal/bolus split**; do not adjust
   doses from the Nightscout treatment total alone.
 

@@ -131,9 +131,9 @@ function connectDataUrl(serverName: string, timestamp: number): string {
  * …/connect/carepartner/v12/discover/android/3.6` answers **200 with a 282-byte
  * S3 NoSuchKey error body** — the origin handed the request to a bucket with no
  * such key. Scope that to the v12 base path: area BK could not generalise (0
- * requests, no token) and area DZ's five anonymous absent-tail reads on v13
- * returned real JSON with 0 S3 bodies. A caller wiring this fallback must
- * validate a JSON payload, not the status line.
+ * requests, no token) and area DZ's five anonymous v13 reads (four absent
+ * tails) returned real JSON with 0 S3 bodies. A caller wiring this fallback
+ * must validate a JSON payload, not the status line.
  *
  * Deliberately a PURE string transform with no I/O and no policy: it says what
  * the v12 URL would be, not that the bridge should switch. Choosing to switch

@@ -27,8 +27,9 @@ import { offsetTime } from './reading-offset.js';
  * `AUTO_MODE_STATUS` are declared in the 11-token vocabulary but are never
  * handled by the vendor's own client either (area S4 §5.2 — declared but
  * unreachable, falling to `default`). They are dropped here for the same
- * reason: nobody has observed their payload, and inventing a treatment shape
- * for a token whose semantics are unmeasured would be fabrication. They are
+ * reason stated when this map was written: their payload was unobserved then,
+ * and inventing a treatment shape whose semantics are unmeasured would be
+ * fabrication. They are
  * counted and logged instead, so an operator can see they exist and are not
  * silently lost.
  *
