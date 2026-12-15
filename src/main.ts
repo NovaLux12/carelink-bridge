@@ -34,7 +34,7 @@ import * as metrics from './metrics.js';
 import type { UploadEndpoint } from './metrics.js';
 import type { Server } from 'node:http';
 import { startObserveServer } from './observe-server.js';
-import { login, loginDataFile } from './login.js';
+import { login, loginDataFile, LoginRequiresHumanError } from './login.js';
 import { loadPersistentState, savePersistentState, type PersistentState } from './persistent-state.js';
 import type { NightscoutSGVEntry, NightscoutDeviceStatus } from './types/nightscout.js';
 
@@ -606,6 +606,10 @@ async function ensureLogin(): Promise<void> {
     try {
       await login(isUS, config.username, config.password);
     } catch (err) {
+      // Only a "needs a human / wrong configuration" failure stops the unit.
+      // A discovery/DNS/Auth0-5xx blip is transient: rethrow it so the outer
+      // handler exits 1 and `Restart=on-failure` retries normally.
+      if (!(err instanceof LoginRequiresHumanError)) throw err;
       logger.error(
         'Cannot start: no CareLink login at ' + tokenPath + ', and one could not be ' +
           'obtained without a human. Run `npm run login` on a machine with a browser ' +

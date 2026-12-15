@@ -72,6 +72,15 @@ export function pendingLoginFile(tokenPath: string): string {
 export function savePendingLogin(tokenPath: string, pending: PendingLogin): void {
   const target = pendingLoginFile(tokenPath);
   const tmp = target + '.tmp';
+  // A crash between open and rename leaves `*.tmp` behind, and an O_EXCL open
+  // would then fail forever with EEXIST — turning a one-off crash into a
+  // permanent "the callback route cannot be saved" failure. Clear a stale
+  // sidecar first (same defence as src/carelink/token.ts).
+  try {
+    fs.unlinkSync(tmp);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
   // 0600 at creation, not via a later chmod — the window is the bug ADR 0003
   // exists to close.
   const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);

@@ -44,6 +44,21 @@ export function loginDataFile(): string {
  */
 export const CALLBACK_URL_ENV = 'CARELINK_LOGIN_CALLBACK_URL';
 
+/**
+ * A login failure that needs a human/configuration decision, not a retry.
+ *
+ * `main.ts` maps this class to exit 78 (with `RestartPreventExitStatus=78` in
+ * the unit) so systemd stops instead of relaunching in a loop. A transient
+ * failure — discovery unreachable, DNS, Auth0 5xx — is NOT this class and keeps
+ * the normal `Restart=on-failure` retry path.
+ */
+export class LoginRequiresHumanError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LoginRequiresHumanError';
+  }
+}
+
 
 function toBase64Url(buf: Buffer): string {
   return buf.toString('base64')
@@ -110,12 +125,12 @@ function openBrowser(url: string): void {
  * started the process.
  */
 export const LINUX_BROWSER_PATHS = [
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
   '/usr/bin/google-chrome',
   '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/chromium',
   '/usr/bin/microsoft-edge',
+  '/snap/bin/chromium',
 ] as const;
 
 /** Browser names worth asking `PATH` about, in preference order. */
@@ -611,17 +626,17 @@ export async function resolveTerminalAuthCode(
   if (supplied !== '') {
     const code = extractCallbackCode(supplied);
     if (!code) {
-      throw new Error(
+      throw new LoginRequiresHumanError(
         CALLBACK_URL_ENV + ' is set but contains no `code=` parameter. ' +
           'Paste the full URL the browser was redirected to, e.g. ' +
           "'<redirect-url>?code=…' — the address the browser actually landed on.",
       );
     }
     const suppliedState = (supplied.match(/[?&#]state=([^&?#\s]+)/) ?? [])[1];
-    if (expectedState && suppliedState && suppliedState !== expectedState) {
-      throw new Error(
+    if (expectedState && suppliedState !== expectedState) {
+      throw new LoginRequiresHumanError(
         CALLBACK_URL_ENV + ' holds the result of a DIFFERENT login attempt ' +
-          "(its `state` does not match this attempt's). An authorization code is bound " +
+          "(its `state` is missing or does not match this attempt's). An authorization code is bound " +
           'to the PKCE challenge that requested it, so it cannot be redeemed here. Open the ' +
           'authorize URL the bridge logged for THIS attempt and supply that redirect URL, or ' +
           'start a fresh login.',
@@ -632,7 +647,7 @@ export async function resolveTerminalAuthCode(
   }
 
   if (!isTTY) {
-    throw new Error(
+    throw new LoginRequiresHumanError(
       'The login needs a human and stdin is not a terminal. Auth0\'s Universal Login ' +
         'page is JavaScript-rendered, so there is no HTTP-only way to log in ' +
         '(findings-log/2026-11-14-first-authenticated-login §4). Two supported ' +
@@ -646,7 +661,7 @@ export async function resolveTerminalAuthCode(
   const pastedUrl = await ask('Paste the URL here: ');
   const code = extractCallbackCode(pastedUrl);
   if (!code) {
-    throw new Error('No code= found in that URL.');
+    throw new LoginRequiresHumanError('No code= found in that URL.');
   }
   return code;
 }
@@ -744,7 +759,7 @@ export async function login(isUS: boolean, username?: string, password?: string)
   if (callbackUrlSupplied) {
     pending = loadPendingLogin(tokenPath);
     if (!pending) {
-      throw new Error(
+      throw new LoginRequiresHumanError(
         CALLBACK_URL_ENV + ' is set, but no pending login attempt was found beside the ' +
           'token (or it has expired). An authorization code is bound to the PKCE challenge ' +
           'of the run that issued it, so the authorize URL has to come from a login attempt ' +
@@ -776,7 +791,7 @@ export async function login(isUS: boolean, username?: string, password?: string)
       authCode = await loginAutomated(username, password, ssoConfig, baseUrl, codeVerifier, codeChallenge);
     } catch (err) {
       const msg = (err as Error).message;
-      if (msg.includes('Invalid username or password')) throw err;
+      if (msg.includes('Invalid username or password')) throw new LoginRequiresHumanError(msg);
       if (msg.includes('CAPTCHA')) {
         logger.warn('CAPTCHA detected — opening browser', { component: 'login' });
       } else {

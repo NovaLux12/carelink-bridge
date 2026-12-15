@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import crypto from 'node:crypto';
 import fs, { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,11 +15,21 @@ import {
 import {
   CALLBACK_URL_ENV,
   LINUX_BROWSER_PATHS,
+  LoginRequiresHumanError,
   extractCallbackCode,
   findBrowserPath,
+  login,
   loginDataFile,
   resolveTerminalAuthCode,
 } from '../src/login.js';
+
+const { axiosGetMock, axiosPostMock } = vi.hoisted(() => ({
+  axiosGetMock: vi.fn(),
+  axiosPostMock: vi.fn(),
+}));
+vi.mock('axios', () => ({
+  default: { get: axiosGetMock, post: axiosPostMock, create: vi.fn() },
+}));
 
 /**
  * Login was the last interactive step (#341).
@@ -218,6 +227,22 @@ describe('a supplied callback URL replaces the prompt, and a non-TTY fails fast 
     )).rejects.toThrow(/DIFFERENT login attempt/);
   });
 
+  it('rejects a callback URL with NO state when an attempt is parked', async () => {
+    // Omitting `state` must not bypass the check: a URL with no state cannot be
+    // shown to belong to this attempt, so it is rejected like a mismatched one.
+    await expect(resolveTerminalAuthCode(
+      { [CALLBACK_URL_ENV]: 'com.medtronic.carelink://login?code=abc' },
+      false,
+      vi.fn(),
+      'this-attempt',
+    )).rejects.toThrow(/DIFFERENT login attempt/);
+  });
+
+  it('throws LoginRequiresHumanError from the no-TTY path (so main exits 78)', async () => {
+    const err = await resolveTerminalAuthCode({}, false, vi.fn()).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(LoginRequiresHumanError);
+  });
+
   it('accepts a callback URL whose state matches the attempt', async () => {
     await expect(resolveTerminalAuthCode(
       { [CALLBACK_URL_ENV]: 'com.medtronic.carelink://login?code=abc&state=this-attempt' },
@@ -300,14 +325,22 @@ describe('the PKCE verifier is carried between the two runs a headless login nee
     expect(loadPendingLogin(tokenPath)).toBeUndefined();
   });
 
+  it('survives a leftover temp file from an earlier crash', () => {
+    // open(..., O_EXCL) would fail with EEXIST forever if a crash left the
+    // sidecar behind; the save clears it first.
+    fs.writeFileSync(pendingLoginFile(tokenPath) + '.tmp', 'stale');
+    savePendingLogin(tokenPath, { verifier: 'v-2', state: 's-2', createdAt: 2_000 });
+    expect(loadPendingLogin(tokenPath, 2_100)).toEqual({
+      verifier: 'v-2', state: 's-2', createdAt: 2_000,
+    });
+  });
+
   it('computes the S256 challenge the authorize URL must carry', () => {
     // Guards the arithmetic the two runs have to agree on: a mismatch here is a
     // token exchange that fails after the human step has already been done.
+    // RFC 7636 Appendix B vector — independent of our own hash call.
     const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
-    expect(codeChallengeFor(verifier)).toBe(
-      crypto.createHash('sha256').update(verifier).digest('base64url'),
-    );
-    expect(codeChallengeFor(verifier)).not.toContain('=');
+    expect(codeChallengeFor(verifier)).toBe('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');
   });
 });
 
@@ -340,6 +373,98 @@ describe('the unit and main.ts make the failure finite (#341)', () => {
       main.indexOf('// Start'),
     );
     expect(ensureLogin).toMatch(/await login\(/);
+    expect(ensureLogin).toMatch(/if \(!\(err instanceof LoginRequiresHumanError\)\) throw err;/);
     expect(ensureLogin).toMatch(/catch[\s\S]*process\.exit\(EXIT_CONFIG_ERROR\)/);
+  });
+});
+
+describe('login() redeems the parked verifier for a supplied callback URL (#341)', () => {
+  let dir: string;
+  let tokenPath: string;
+  let prevTokenEnv: string | undefined;
+  let prevCallbackEnv: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'carelink-login-exchange-'));
+    tokenPath = path.join(dir, 'logindata.json');
+    prevTokenEnv = process.env[LOGINDATA_PATH_ENV];
+    prevCallbackEnv = process.env[CALLBACK_URL_ENV];
+    process.env[LOGINDATA_PATH_ENV] = tokenPath;
+    process.env[CALLBACK_URL_ENV] = 'com.medtronic.carelink://login?code=abc%2F123&state=st-42';
+    savePendingLogin(tokenPath, {
+      verifier: 'parked-verifier-xyz',
+      state: 'st-42',
+      createdAt: Date.now(),
+    });
+
+    axiosGetMock.mockReset();
+    axiosPostMock.mockReset();
+    axiosGetMock.mockImplementation(async (url: string) => {
+      if (url.includes('/discover/')) {
+        return {
+          status: 200,
+          data: {
+            CP: [{
+              region: 'EU',
+              UseSSOConfiguration: 'Auth0SSOConfiguration',
+              Auth0SSOConfiguration: 'https://carelink.minimed.eu/configs/v1/sso.json',
+              baseUrlCumulus: 'https://clcloud.minimed.eu/connect/carepartner/v13',
+            }],
+            certificates: [],
+          },
+        };
+      }
+      if (url.includes('/configs/')) {
+        return {
+          status: 200,
+          data: {
+            client: {
+              client_id: 'cid',
+              scope: 'openid profile offline_access',
+              audience: 'aud',
+              redirect_uri: 'com.medtronic.carelink://login',
+            },
+            server: { hostname: 'carelink-login.minimed.eu', port: 443, prefix: '' },
+            system_endpoints: {
+              authorization_endpoint_path: '/authorize',
+              token_endpoint_path: '/oauth/token',
+            },
+          },
+        };
+      }
+      throw new Error('unexpected GET ' + url);
+    });
+    axiosPostMock.mockResolvedValue({
+      status: 200,
+      data: { access_token: 'at', refresh_token: 'rt', scope: 'openid profile offline_access' },
+    });
+  });
+
+  afterEach(() => {
+    if (prevTokenEnv === undefined) delete process.env[LOGINDATA_PATH_ENV];
+    else process.env[LOGINDATA_PATH_ENV] = prevTokenEnv;
+    if (prevCallbackEnv === undefined) delete process.env[CALLBACK_URL_ENV];
+    else process.env[CALLBACK_URL_ENV] = prevCallbackEnv;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('sends the parked verifier to the token endpoint and clears the pending record', async () => {
+    await login(false);
+
+    expect(axiosPostMock).toHaveBeenCalledTimes(1);
+    const [tokenUrl, body] = axiosPostMock.mock.calls[0];
+    expect(tokenUrl).toContain('/oauth/token');
+    const params = new URLSearchParams(String(body));
+    expect(params.get('grant_type')).toBe('authorization_code');
+    expect(params.get('code')).toBe('abc/123');
+    expect(params.get('code_verifier')).toBe('parked-verifier-xyz');
+    expect(fs.existsSync(pendingLoginFile(tokenPath))).toBe(false);
+    expect(fs.existsSync(tokenPath)).toBe(true);
+  });
+
+  it('throws LoginRequiresHumanError when no attempt is parked', async () => {
+    fs.rmSync(pendingLoginFile(tokenPath), { force: true });
+    await expect(login(false)).rejects.toBeInstanceOf(LoginRequiresHumanError);
+    expect(axiosPostMock).not.toHaveBeenCalled();
   });
 });
