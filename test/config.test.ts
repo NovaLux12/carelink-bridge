@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { loadConfig } from '../src/config.js';
+import { checkConfig } from '../src/doctor.js';
 
 /**
  * src/config.ts had zero direct coverage (#89). It turns operator env vars
@@ -104,5 +105,23 @@ describe('CUSTOMCONNSTR_ fallback', () => {
     delete process.env['CARELINK_USERNAME'];
     process.env['CUSTOMCONNSTR_CARELINK_USERNAME'] = 'azure-user';
     expect(loadConfig().username).toBe('azure-user');
+  });
+
+  it('doctor checkConfig agrees with loadConfig on accepted env spellings', () => {
+    delete process.env['CARELINK_USERNAME'];
+    delete process.env['CARELINK_PASSWORD'];
+    delete process.env['API_SECRET'];
+    process.env['CUSTOMCONNSTR_CARELINK_USERNAME'] = 'azure-user';
+    process.env['carelink_password'] = 'pw';
+    process.env['CUSTOMCONNSTR_API_SECRET'] = 'secret';
+    process.env['NS'] = 'https://ns.example.test';
+    expect(checkConfig(process.env).status).toBe('ok');
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('doctor checkConfig accepts WEBSITE_HOSTNAME without NS, as runDoctor does', () => {
+    delete process.env['NS'];
+    process.env['WEBSITE_HOSTNAME'] = 'ns.example.test';
+    expect(checkConfig(process.env).status).toBe('ok');
   });
 });
