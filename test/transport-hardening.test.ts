@@ -83,7 +83,9 @@ describe('transport hardening', () => {
     await client.fetch();
     await client.fetch();
 
-    const evilPosts = axiosInstance.post.mock.calls.filter(([url]) => String(url).includes('evil.example.com'));
+    const evilPosts = axiosInstance.post.mock.calls.filter(
+      ([url]) => new URL(String(url)).hostname === 'evil.example.com',
+    );
     expect(evilPosts).toHaveLength(0);
     // The refused base was NOT cached, so the guard ran again on fetch 2.
     expect(discoveryCalls).toBe(2);
