@@ -16,7 +16,11 @@
  * markers indistinguishable on everything else.
  */
 import { describe, expect, it } from 'vitest';
-import { mapMarkers, markerTimeOrOffset } from '../src/transform/treatments.js';
+import {
+  mapMarkers,
+  markerTimeOrOffset,
+  mergeKnownUnpairedIds,
+} from '../src/transform/treatments.js';
 
 const ANCHOR = Date.parse('2026-12-02T09:30:00Z');
 
@@ -274,6 +278,80 @@ describe('pairing tolerance is 90 s, inclusive', () => {
     expect(mealRow?.insulin).toBeUndefined();
     expect(bolusRow?.insulin).toBe(3);
     expect(bolusRow?.carbs).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #358 — meal-first / bolus-first arrival must not duplicate a row
+// ---------------------------------------------------------------------------
+describe('#358 one-poll deferral and late-pair identifier reuse', () => {
+  const MEAL = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
+  const BOLUS = { dateTime: '2026-12-02T09:00:20.000Z', type: 'INSULIN', deliveredFastAmount: 3 };
+  const mapWith = (markers: M[], knownUnpairedIds: string[]) =>
+    mapMarkers(markers as Parameters<typeof mapMarkers>[0], ANCHOR, resolver(ANCHOR), {
+      knownUnpairedIds,
+    });
+
+  it('holds a meal-first standalone row for one poll, then emits it under its held id', () => {
+    const first = mapWith([MEAL], []);
+    expect(first.treatments).toHaveLength(0);
+    expect(first.unpairedIds).toHaveLength(1);
+    const id = first.unpairedIds![0];
+
+    const second = mapWith([MEAL], [id]);
+    expect(second.treatments).toHaveLength(1);
+    expect(second.treatments[0].eventType).toBe('Carb Correction');
+    expect(second.treatments[0]._id).toBe(id);
+  });
+
+  it('updates the emitted meal row when its bolus arrives a poll later (no duplicate)', () => {
+    const first = mapWith([MEAL], []);
+    const held = first.unpairedIds![0];
+    const second = mapWith([MEAL], [held]);
+    const known = mergeKnownUnpairedIds([held], second.unpairedIds!);
+
+    const paired = mapWith([MEAL, BOLUS], known);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.treatments[0]._id).toBe(held);
+    expect(paired.treatments[0].carbs).toBe(45);
+    expect(paired.treatments[0].insulin).toBe(3);
+    expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('holds a bolus-first standalone row and reuses its id when the meal pairs later', () => {
+    const first = mapWith([BOLUS], []);
+    expect(first.treatments).toHaveLength(0);
+    const held = first.unpairedIds![0];
+
+    const second = mapWith([BOLUS], [held]);
+    expect(second.treatments).toHaveLength(1);
+    expect(second.treatments[0].eventType).toBe('Correction Bolus');
+    expect(second.treatments[0]._id).toBe(held);
+
+    const known = mergeKnownUnpairedIds([held], second.unpairedIds!);
+    const paired = mapWith([MEAL, BOLUS], known);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.treatments[0]._id).toBe(held);
+    expect(paired.treatments[0].carbs).toBe(45);
+    expect(paired.treatments[0].insulin).toBe(3);
+  });
+
+  it('emits an already-paired meal+bolus immediately and remembers nothing as unpaired', () => {
+    const paired = mapWith([MEAL, BOLUS], []);
+    expect(paired.treatments).toHaveLength(1);
+    expect(paired.treatments[0].eventType).toBe('Meal Bolus');
+    expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('leaves stateless callers (no knownUnpairedIds) emitting immediately', () => {
+    expect(map([MEAL]).treatments).toHaveLength(1);
+  });
+
+  it('mergeKnownUnpairedIds dedupes, keeps the newest entries and respects the cap', () => {
+    expect(mergeKnownUnpairedIds(['a', 'b'], ['b', 'c'], 10)).toEqual(['a', 'b', 'c']);
+    expect(mergeKnownUnpairedIds(['old1', 'old2'], ['new'], 2)).toEqual(['old2', 'new']);
   });
 });
 

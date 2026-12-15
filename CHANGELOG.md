@@ -173,6 +173,16 @@ the two supported non-interactive paths instead.
 
 ### Fixed
 
+- **A meal/bolus row is no longer duplicated when its partner marker arrives a
+  poll later (#358).** A standalone MEAL or INSULIN marker whose partner is not
+  yet in the payload is now held for one poll (`knownUnpairedIds` in
+  `mapMarkers`/`transform`), then emitted under a remembered identifier. If the
+  partner finally arrives, the paired `Meal Bolus` reuses that identifier so
+  Nightscout updates the existing row rather than inserting a second Carb
+  Correction / Correction Bolus beside it. `main.ts` persists the bounded
+  identifier list in `state.json`, so a restart between the two markers keeps
+  the identity. Stateless callers that omit `knownUnpairedIds` keep the old
+  immediate-emit behaviour.
 - **Care-partner accounts work on `display/message` again** (#352). The route
   accepts only the lowercase token `carepartner` as its body `role`; the
   `/users/me` values `CARE_PARTNER_OUS` and `CARE_PARTNER` both answer HTTP 400,

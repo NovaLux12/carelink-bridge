@@ -36,6 +36,7 @@ import type { Server } from 'node:http';
 import { startObserveServer } from './observe-server.js';
 import { login, loginDataFile, LoginRequiresHumanError } from './login.js';
 import { loadPersistentState, savePersistentState, type PersistentState } from './persistent-state.js';
+import { mergeKnownUnpairedIds } from './transform/treatments.js';
 import type { NightscoutSGVEntry, NightscoutDeviceStatus } from './types/nightscout.js';
 
 const config = loadConfig();
@@ -116,6 +117,13 @@ const staleAlerter = createStaleAlerter();
 // onset for an episode already in progress.
 let suspended: boolean | null = persisted.suspended ?? null;
 
+// #358: unpaired treatment identifiers remembered across polls/restarts, so a
+// meal row published before its bolus marker can be updated in place instead of
+// duplicated. Seeded from state.json; bounded by mergeKnownUnpairedIds().
+let knownUnpairedIds: string[] = Array.isArray(persisted.knownUnpairedIds)
+  ? persisted.knownUnpairedIds
+  : [];
+
 // #320: the last devicestatus CONTENT signature actually delivered. The recency
 // filter keys on `created_at` alone, so a changed alarm at a frozen device clock
 // looks identical to the row already sent; this notices the difference.
@@ -135,6 +143,8 @@ function persistState(): void {
       // The LGS level as last observed, so a restart mid-episode does not
       // re-emit an onset note (#204).
       suspended,
+      // Identifiers of unpaired meal/bolus rows seen so far (#358).
+      knownUnpairedIds,
       // The watermark Nightscout last accepted (#311), so a restart during a
       // write outage keeps the data-age clock instead of reporting healthy.
       newestAcceptedReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs,
@@ -409,6 +419,9 @@ async function requestLoop(): Promise<void> {
       } else {
         const transformed = transform(data, config.sgvLimit, {
           suspendedPreviously: suspended,
+          // Passing the array (even empty) enables #358 one-poll deferral of
+          // standalone MEAL/INSULIN rows and late-pair identifier reuse.
+          knownUnpairedIds,
         });
 
         if (transformed.stale) {
@@ -476,6 +489,9 @@ async function requestLoop(): Promise<void> {
         // still be sent while it is in CareLink's rolling 24 h window, or a
         // restart would never re-assert a meal it had not yet seen.
         const newTreatments = transformed.treatments;
+        if (transformed.unpairedIds !== undefined) {
+          knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds);
+        }
 
         lastSuccessTimestamp = Date.now();
         // Do NOT clear the stale flag or gauge here: a successful FETCH is not

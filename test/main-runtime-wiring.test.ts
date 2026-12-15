@@ -35,4 +35,10 @@ describe('main.ts runtime wiring (static source assertions)', () => {
       /metrics\.setNewestReading\(nextAge\.newestAcceptedReadingMs\);\s*(?:\/\/[^\n]*\n\s*)*persistState\(\);/,
     );
   });
+
+  it('passes knownUnpairedIds to transform, merges it back and persists it (#358)', () => {
+    expect(main).toContain('knownUnpairedIds,');
+    expect(main).toContain('knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds)');
+    expect(main).toContain('let knownUnpairedIds: string[]');
+  });
 });

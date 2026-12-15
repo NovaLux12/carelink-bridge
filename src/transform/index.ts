@@ -1631,6 +1631,14 @@ export interface TransformOptions {
    * reading is up to a slot (or a whole sensor gap) behind real time.
    */
   nowMs?: number;
+  /**
+   * Unpaired treatment identifiers remembered from earlier polls.
+   *
+   * Supplying this array opts into one-poll deferral of standalone MEAL /
+   * INSULIN rows (#358) — see `MarkerContext.knownUnpairedIds`. Omitting it
+   * keeps stateless immediate-emit behaviour.
+   */
+  knownUnpairedIds?: readonly string[];
 }
 
 export interface TransformResultWithSuspend extends TransformResult {
@@ -1640,6 +1648,8 @@ export interface TransformResultWithSuspend extends TransformResult {
    * its previous value rather than reading null as "not suspended".
    */
   suspendLevel?: boolean | null;
+  /** Present only when `opts.knownUnpairedIds` was supplied (deferral on). */
+  unpairedIds?: string[];
 }
 
 export function transform(
@@ -1830,6 +1840,9 @@ export function transform(
     // Level, not edge: seeded from the previous payload so a still-suspended
     // pump does not write a note per poll (#204).
     suspendedPreviously: opts?.suspendedPreviously ?? null,
+    ...(opts?.knownUnpairedIds !== undefined
+      ? { knownUnpairedIds: opts.knownUnpairedIds }
+      : {}),
   });
   if (markers.undatable > 0) {
     // Loud, because the alternative reading is "this fetch had no meals" when
@@ -1855,5 +1868,6 @@ export function transform(
     // even when null, because the caller's rule is "null means I learned
     // nothing", not "null means not suspended".
     suspendLevel: markers.suspendLevel,
+    ...(markers.unpairedIds !== undefined ? { unpairedIds: markers.unpairedIds } : {}),
   };
 }

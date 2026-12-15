@@ -50,6 +50,9 @@ describe('persistent-state', () => {
       // Added for #311: the accepted-reading watermark, so a restart during a
       // Nightscout write outage cannot reset the data-age clock to "never seen".
       newestAcceptedReadingTimestamp: null,
+      // Added for #358: unpaired MEAL/INSULIN row identifiers remembered across
+      // polls so a later partner updates the row instead of duplicating it.
+      knownUnpairedIds: [],
     });
     expect(defaultState().version).toBe(STATE_VERSION);
     expect(STATE_VERSION).toBe(2);
@@ -199,7 +202,21 @@ describe('persistent-state', () => {
       nextScheduledRefresh: 1_700_000_300_000,
       suspended: null,
       newestAcceptedReadingTimestamp: null,
+      knownUnpairedIds: [],
     });
+  });
+
+  it('round-trips knownUnpairedIds and defaults a file that predates it to []', () => {
+    const base = defaultState();
+    savePersistentState(file, { ...base, knownUnpairedIds: ['id-1', 'id-2'] });
+    expect(loadPersistentState(file).knownUnpairedIds).toEqual(['id-1', 'id-2']);
+
+    // A pre-#358 file has no such key; it must migrate to [] rather than
+    // invalidating the whole state and resetting the circuit breaker.
+    fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: undefined }));
+    expect(loadPersistentState(file).knownUnpairedIds).toEqual([]);
+    fs.writeFileSync(file, JSON.stringify({ ...base, knownUnpairedIds: 'nope' }));
+    expect(loadPersistentState(file)).toEqual(base);
   });
 
   it('writes mode 0600 and tightens a loose file on read', () => {
