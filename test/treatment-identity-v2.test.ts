@@ -245,6 +245,39 @@ describe('#301 a meal keeps ONE identifier across the pairing outcome', () => {
 });
 
 // ---------------------------------------------------------------------------
+// pairing tolerance boundary
+// ---------------------------------------------------------------------------
+describe('pairing tolerance is 90 s, inclusive', () => {
+  const BASE = Date.parse('2026-12-02T09:00:00.000Z');
+  const at = (offsetSec: number) => new Date(BASE + offsetSec * 1000).toISOString();
+  const pair = (offsetSec: number) => map([
+    { dateTime: at(0), type: 'MEAL', amount: 45 },
+    { dateTime: at(offsetSec), type: 'INSULIN', deliveredFastAmount: 3 },
+  ]).treatments;
+
+  it('pairs a meal and bolus 60 s apart into one Meal Bolus', () => {
+    const out = pair(60);
+    expect(out).toHaveLength(1);
+    expect(out[0].eventType).toBe('Meal Bolus');
+    expect(out[0].carbs).toBe(45);
+    expect(out[0].insulin).toBe(3);
+  });
+
+  it('does NOT pair a meal and bolus 4 minutes apart', () => {
+    // Mutation of PAIRING_TOLERANCE_MS from 90_000 to 290_000 previously kept
+    // the suite green; 240 s is inside 290 s and outside 90 s.
+    const out = pair(240);
+    expect(out).toHaveLength(2);
+    const mealRow = out.find((t) => t.carbs !== undefined);
+    const bolusRow = out.find((t) => t.insulin !== undefined);
+    expect(mealRow?.carbs).toBe(45);
+    expect(mealRow?.insulin).toBeUndefined();
+    expect(bolusRow?.insulin).toBe(3);
+    expect(bolusRow?.carbs).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // #302 — the bolus the pairing CHOSE is the bolus it consumes
 // ---------------------------------------------------------------------------
 describe('#302 nearestBolus consumes the marker it selected', () => {
