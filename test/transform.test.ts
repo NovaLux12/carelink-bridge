@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { data, makeSG } from './fixtures.js';
 import { missingLastSgv } from './samples.js';
 import { transform } from '../src/transform/index.js';
+import type { CareLinkData } from '../src/types/carelink.js';
 
 describe('transform()', () => {
   it('should obey sgvLimit', () => {
@@ -1007,5 +1008,35 @@ describe('marker glucose above the ceiling is converted, not published raw (#253
     // 39.9 -> 719, 41 -> 739. The old code jumped from 719 to 41.
     expect(below?.glucose).toBe(719);
     expect(above?.glucose).toBeGreaterThan(below?.glucose as number);
+  });
+});
+
+describe('v13 marker future-date gate uses wall-clock now (audit 2026-12-15)', () => {
+  it('keeps a marker 3 min after the newest reading but before wall-clock now', () => {
+    // v13 has no device clock and its newest slot can sit up to 5 min (or a
+    // whole sensor gap) behind real time. A marker 3 min after that slot is
+    // genuine, not future-dated. The gate is wall-clock now, not the slot.
+    const base = {
+      clientTimeZoneName: 'GMT+00:00',
+      sgs: [{ timestamp: '2026-11-29T11:05:00', sg: 120 }],
+      markers: [
+        {
+          type: 'MEAL',
+          timestamp: '2026-11-29T11:08:21',
+          displayTime: '2026-11-29T11:08:21',
+          data: { dataValues: { amount: 30 }, resourceValues: {} },
+        },
+        {
+          type: 'INSULIN',
+          timestamp: '2026-11-29T11:08:21',
+          displayTime: '2026-11-29T11:08:21',
+          data: { dataValues: { amount: 4 }, resourceValues: {} },
+        },
+      ],
+    } as unknown as CareLinkData;
+    const res = transform(base, 288, { nowMs: Date.parse('2026-11-29T11:10:00Z') });
+    expect(res.treatments).toHaveLength(1);
+    expect(res.treatments[0]['eventType']).toBe('Meal Bolus');
+    expect(res.treatments[0]['created_at']).toBe('2026-11-29T11:08:21.000Z');
   });
 });
