@@ -136,47 +136,8 @@ export const MARKER_SLOT_MS = 300_000;
 export const PAIRING_TOLERANCE_MS = 90_000;
 export const MARKER_LAST_SLOT = 287;
 
-/**
- * How many standalone MEAL treatment identifiers main.ts remembers between
- * polls.
- *
- * A MEAL marker can arrive one poll before its INSULIN marker. Holding the
- * first sighting of an unpaired meal row for one poll (transform opt-in via
- * `knownUnpairedIds`) lets the paired Meal Bolus be emitted once with the
- * bolus-anchored identifier (#330/#358), so no Carb Correction row was ever
- * published. The list is capped: identifiers include the marker's epoch minute,
- * so an identifier older than the cap cannot collide with a future marker.
- */
-export const KNOWN_UNPAIRED_ID_LIMIT = 200;
-
-/**
- * Merge the identifiers just seen with the remembered list, newest last,
- * de-duplicated, bounded to `limit`. Pure so main.ts's state policy is testable.
- */
-export function mergeKnownUnpairedIds(
-  existing: readonly string[],
-  current: readonly string[],
-  limit: number = KNOWN_UNPAIRED_ID_LIMIT,
-): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (let i = current.length - 1; i >= 0; i--) {
-    const id = current[i];
-    if (!seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  for (let i = existing.length - 1; i >= 0; i--) {
-    const id = existing[i];
-    if (!seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  out.reverse();
-  return out.slice(-Math.max(0, limit));
-}
+export { KNOWN_UNPAIRED_ID_LIMIT, mergeKnownUnpairedIds } from './known-unpaired.js';
+import { KNOWN_UNPAIRED_ID_LIMIT } from './known-unpaired.js';
 
 /**
  * Snap a marker anchor onto the marker slot grid.

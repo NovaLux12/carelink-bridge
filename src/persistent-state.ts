@@ -16,7 +16,7 @@
 
 import fs from 'node:fs';
 import * as logger from './logger.js';
-import { KNOWN_UNPAIRED_ID_LIMIT } from './transform/treatments.js';
+import { KNOWN_UNPAIRED_ID_LIMIT } from './transform/known-unpaired.js';
 
 const SECRET_FILE_MODE = 0o600;
 
