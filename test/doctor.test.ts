@@ -44,6 +44,24 @@ describe('checkConfig()', () => {
     expect(r.detail).toContain('NS');
     expect(r.detail).not.toContain('CARELINK_USERNAME');
   });
+
+  it('accepts WEBSITE_HOSTNAME as the Nightscout base URL', () => {
+    const r = checkConfig({
+      CARELINK_USERNAME: 'u', CARELINK_PASSWORD: 'p', API_SECRET: 's',
+      WEBSITE_HOSTNAME: 'ns.example.test',
+    });
+    expect(r.status).toBe('ok');
+  });
+
+  it('accepts the same env spellings loadConfig does (lowercase and Azure CUSTOMCONNSTR_)', () => {
+    const r = checkConfig({
+      carelink_username: 'u',
+      CUSTOMCONNSTR_CARELINK_PASSWORD: 'p',
+      CUSTOMCONNSTR_api_secret: 's',
+      NS: 'https://ns.example.test',
+    });
+    expect(r.status).toBe('ok');
+  });
 });
 
 describe('checkLoginData()', () => {
@@ -317,9 +335,13 @@ describe('checkRegion()', () => {
     expect(r.detail).toContain('MMCONNECT_SERVER=EU');
   });
 
-  it('defaults the country to gb, matching the client', () => {
+  it('WARNS when the country is unset instead of defaulting to gb and failing a US deployment', () => {
+    // MMCONNECT_SERVER=US is the documented US switch and the country code is
+    // optional; asserting the gb default made a correct US setup fail and told
+    // the operator to switch back to EU.
     const r = checkRegion(discoveryDoc, { MMCONNECT_SERVER: 'US' });
-    expect(r.status).toBe('fail');
+    expect(r.status).toBe('warn');
+    expect(r.detail).toContain('MMCONNECT_COUNTRYCODE');
   });
 
   it('defers to MMCONNECT_SERVERNAME, which names a host directly', () => {
@@ -620,9 +642,17 @@ describe('checkAccountIdentity()', () => {
 
   it('FAILS a 401 from /users/me and points at the region, not the password', async () => {
     const http = httpWith(async () => ({ status: 401, data: {} }));
-    const { result } = await checkAccountIdentity(http, liveLogin(), {}, deepDoc);
+    const { result } = await checkAccountIdentity(http, liveLogin(), {}, deepDoc, NOW);
     expect(result.status).toBe('fail');
     expect(result.detail).toContain('region');
+  });
+
+  it('does not call an EXPIRED token a region mismatch on 401', async () => {
+    const http = httpWith(async () => ({ status: 401, data: {} }));
+    const { result } = await checkAccountIdentity(http, liveLogin(-60), {}, deepDoc, NOW);
+    expect(result.status).toBe('fail');
+    expect(result.detail).toContain('expired');
+    expect(result.detail).toContain('NOT a region mismatch');
   });
 
   it('FAILS a 200 that is not a user record', async () => {
@@ -750,9 +780,16 @@ describe('checkCumulusData()', () => {
   });
 
   it('surfaces a 401 as a token/region problem, not a data problem', async () => {
-    const { result } = await checkCumulusData(httpReturning(401, {}), deepDoc, 'eu', user, {}, liveLogin());
+    const { result } = await checkCumulusData(httpReturning(401, {}), deepDoc, 'eu', user, {}, liveLogin(), NOW);
     expect(result.status).toBe('fail');
     expect(result.detail).toContain('refused');
+  });
+
+  it('does not call an EXPIRED token a region/track mismatch on 401', async () => {
+    const { result } = await checkCumulusData(httpReturning(401, {}), deepDoc, 'eu', user, {}, liveLogin(-60), NOW);
+    expect(result.status).toBe('fail');
+    expect(result.detail).toContain('expired');
+    expect(result.detail).toContain('not a region/track mismatch');
   });
 
   it('maps a care-partner role to carepartner and resolves the linked patientId (#352)', async () => {

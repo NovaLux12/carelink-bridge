@@ -12,6 +12,31 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Runtime/doctor/config reliability fixes (2026-12-15 audit)
+
+- **A stale feed now alerts once, not every poll, and the data-age watermark
+  survives a restart.** `main.ts` wires the extracted `createStaleAlerter()`
+  state machine and no longer clears the stale flag/gauge on every successful
+  fetch (only on a genuine feed recovery). It also restores
+  `newestAcceptedReadingTimestamp` from `state.json` into the metrics clock at
+  startup and persists it when Nightscout accepts a reading, closing the
+  post-restart `/healthz ok` blind spot during a Nightscout write outage.
+- **`doctor --deep` no longer calls an expired access token a region mismatch.**
+  When the token row says an expired token has a refresh token available, a
+  401/403 from `/users/me` or `display/message` now says the token is expired
+  and that doctor does not refresh it, instead of claiming the region or track
+  is wrong.
+- **`checkRegion` warns instead of failing when `MMCONNECT_COUNTRYCODE` is
+  unset.** Defaulting the country to `gb` made a correct `MMCONNECT_SERVER=US`
+  deployment fail and told the operator to switch to the EU host.
+- **`checkConfig` agrees with `loadConfig` and `runDoctor`.** It reads the same
+  key spellings (`key`, lowercase, `CUSTOMCONNSTR_`) and accepts
+  `WEBSITE_HOSTNAME` as the Nightscout base URL, so doctor no longer reports a
+  configuration missing that the daemon accepts.
+- **Docker `HEALTHCHECK` handles the documented headless mode.** With
+  `CARELINK_METRICS_PORT=0` it exits healthy instead of treating the string
+  `"0"` as a truthy port and probing port 0 forever.
+
 ### Login: the last interactive step can now be removed, and a missing login fails loudly (#341)
 
 Measured on the live deployment (2026-12-04): with no credential the unit

@@ -1,0 +1,38 @@
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * src/main.ts is a top-level script (starts the fetch loop on import) and
+ * cannot be unit-tested directly, which is how two extracted state machines
+ * shipped without being wired into the daemon:
+ *   - #309: main.ts cleared staleNotified on every successful fetch, so a
+ *     reading-age stall re-fired the STALE warning and webhook every poll.
+ *   - #311: main.ts never persisted or restored newestAcceptedReadingTimestamp,
+ *     so a restart during a Nightscout write outage reported /healthz ok.
+ * These assertions pin the wiring points so the extracted modules cannot
+ * become decorative again.
+ */
+const main = fs.readFileSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/main.ts'),
+  'utf8',
+);
+
+describe('main.ts runtime wiring (static source assertions)', () => {
+  it('uses the extracted one-shot stale alerter and never clears it on fetch success', () => {
+    expect(main).toContain('createStaleAlerter');
+    expect(main).toContain('staleAlerter.poll(decision)');
+    expect(main).not.toMatch(/staleNotified\s*=\s*false/);
+  });
+
+  it('restores and persists the accepted-reading watermark (#311)', () => {
+    expect(main).toContain('metrics.setNewestReading(restoredWatermark)');
+    expect(main).toContain(
+      'newestAcceptedReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs',
+    );
+    expect(main).toMatch(
+      /metrics\.setNewestReading\(nextAge\.newestAcceptedReadingMs\);\s*(?:\/\/[^\n]*\n\s*)*persistState\(\);/,
+    );
+  });
+});

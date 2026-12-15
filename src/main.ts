@@ -23,9 +23,9 @@ import {
   stripTrendOnEmptyNewestSlot,
 } from './poll-cycle.js';
 import { classifyPayloadShape } from './payload-shape.js';
-import { decideStale } from './stale-watchdog.js';
+import { decideStale, createStaleAlerter } from './stale-watchdog.js';
 import { sleep } from './sleep.js';
-import { describeStale, shouldClearStaleFlag } from './stale-message.js';
+import { describeStale } from './stale-message.js';
 import { fireStaleWebhook } from './stale-webhook.js';
 import { advanceDataAge } from './data-age.js';
 import { createShutdown, DEFAULT_BACKSTOP_MS } from './shutdown.js';
@@ -68,6 +68,15 @@ const client = new CareLinkClient({
 client.restoreCircuitState(persisted);
 client.setRefreshTracking(persisted.lastRefreshTokenUse, persisted.nextScheduledRefresh);
 
+// Restore the accepted-reading watermark (#311). Without this a restart during
+// a Nightscout write outage puts the data-age clock back to "never seen" and
+// /healthz reports ok while no glucose has reached Nightscout for hours.
+const restoredWatermark = persisted.newestAcceptedReadingTimestamp;
+if (typeof restoredWatermark === 'number' && Number.isFinite(restoredWatermark)) {
+  metrics.setNewestReading(restoredWatermark);
+  logger.info(`Restored data-age watermark: ${new Date(restoredWatermark).toISOString()}`, { component: 'state' });
+}
+
 const baseUrl = config.nsBaseUrl || ('https://' + config.nsHost);
 const entriesUrl = baseUrl + '/api/v1/entries.json';
 const devicestatusUrl = baseUrl + '/api/v1/devicestatus.json';
@@ -96,7 +105,9 @@ const filterDeviceStatus = makeRecencyFilter<NightscoutDeviceStatus>(
 
 // --- Stale-data tracking (seeded from persistent state) ---
 let lastSuccessTimestamp: number | null = persisted.lastSuccessTimestamp;
-let staleNotified = false;
+// The one-shot stale flag lives in the extracted state machine (#309), so the
+// alert fires once per outage instead of once per successful fetch.
+const staleAlerter = createStaleAlerter();
 
 // Low-glucose-suspend level across polls. `LOW_GLUCOSE_SUSPENDED` markers
 // re-assert the pump's state on every fetch, so publishing the level as if it
@@ -124,6 +135,9 @@ function persistState(): void {
       // The LGS level as last observed, so a restart mid-episode does not
       // re-emit an onset note (#204).
       suspended,
+      // The watermark Nightscout last accepted (#311), so a restart during a
+      // write outage keeps the data-age clock instead of reporting healthy.
+      newestAcceptedReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs,
     });
   } catch (err) {
     // State is best-effort — a disk failure here must never break the loop.
@@ -155,35 +169,32 @@ function checkStale(): void {
   // situation it exists to flag.
   metrics.setStale(decision.stale);
 
-  if (decision.stale) {
-    if (!staleNotified) {
-      // The message branches on which age is actually binding (#243). Before,
-      // it always said "no successful fetch" — which on a reading-age stall is
-      // both false and misleading, because the fetches are succeeding.
-      const msg = describeStale(
-        decision,
-        config.staleThresholdMs,
-        lastSuccessTimestamp,
-        metrics.getSnapshot().newestReadingTimestampMs,
-      );
-      logger.warn(msg.text, { component: 'bridge', cause: msg.cause });
-      staleNotified = true;
-      // `since` is dated from the binding constraint, not always from the last
-      // successful fetch. Sending the fetch time on a reading-age stall told a
-      // webhook consumer the outage began seconds ago.
-      if (msg.sinceMs !== null) {
-        // #317: the promise must be HELD, not just started. `void` here meant an
-        // in-flight STALE POST at stop time was dropped by `exit(0)` — the one
-        // alert that matters most, lost at the one moment it is most likely.
-        // `track` registers it with the shutdown controller's drain.
-        shutdown.track(fireStaleWebhook(config.staleWebhookUrl, msg.sinceMs, config.staleThresholdMs));
-      }
+  const action = staleAlerter.poll(decision);
+  if (action === 'warn') {
+    // The message branches on which age is actually binding (#243). Before,
+    // it always said "no successful fetch" — which on a reading-age stall is
+    // both false and misleading, because the fetches are succeeding.
+    const msg = describeStale(
+      decision,
+      config.staleThresholdMs,
+      lastSuccessTimestamp,
+      metrics.getSnapshot().newestReadingTimestampMs,
+    );
+    logger.warn(msg.text, { component: 'bridge', cause: msg.cause });
+    // `since` is dated from the binding constraint, not always from the last
+    // successful fetch. Sending the fetch time on a reading-age stall told a
+    // webhook consumer the outage began seconds ago.
+    if (msg.sinceMs !== null) {
+      // #317: the promise must be HELD, not just started. `void` here meant an
+      // in-flight STALE POST at stop time was dropped by `exit(0)` — the one
+      // alert that matters most, lost at the one moment it is most likely.
+      // `track` registers it with the shutdown controller's drain.
+      shutdown.track(fireStaleWebhook(config.staleWebhookUrl, msg.sinceMs, config.staleThresholdMs));
     }
-  } else if (staleNotified && shouldClearStaleFlag(decision)) {
+  } else if (action === 'recover') {
     // Recovered — the FEED recovered, which on a reading-age stall means a new
     // reading arrived, not that a fetch succeeded.
     logger.info('Recovered — the feed is current again', { component: 'bridge' });
-    staleNotified = false;
   }
 }
 
@@ -403,7 +414,7 @@ async function requestLoop(): Promise<void> {
         if (transformed.stale) {
           // CareLink answered 200 with data that is older than the threshold.
           // Count it honestly and do NOT advance the success clock: resetting
-          // lastSuccessTimestamp / staleNotified here is what made the stale
+          // lastSuccessTimestamp / the stale flag here is what made the stale
           // watchdog unable to fire for the case it was built for.
           metrics.incFetch('failure');
           metrics.observeFetchDuration(Date.now() - t0);
@@ -467,8 +478,9 @@ async function requestLoop(): Promise<void> {
         const newTreatments = transformed.treatments;
 
         lastSuccessTimestamp = Date.now();
-        staleNotified = false;
-        metrics.setStale(false);
+        // Do NOT clear the stale flag or gauge here: a successful FETCH is not
+        // a recovered FEED. checkStale() owns both and clears only when a new
+        // reading actually arrives (#309).
         persistState();
 
         logger.info('Fetch succeeded', {
@@ -511,6 +523,9 @@ async function requestLoop(): Promise<void> {
           );
           if (nextAge.newestAcceptedReadingMs !== null) {
             metrics.setNewestReading(nextAge.newestAcceptedReadingMs);
+            // Persist the watermark now that an upload actually advanced it,
+            // not only on the next poll (#311).
+            persistState();
           }
         }
         const deviceStatusResult = await uploadIfNew(
