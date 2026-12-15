@@ -521,17 +521,21 @@ export class CareLinkClient {
     const isUS = this.serverName.endsWith('.com');
     const url = buildDiscoveryUrl(isUS);
     const resp = await this.axiosInstance.get<DiscoverResponse>(url);
-    this.cumulusBase = cumulusBaseUrlFrom(resp.data, isUS ? 'us' : 'eu');
-    if (this.cumulusBase) {
+    const base = cumulusBaseUrlFrom(resp.data, isUS ? 'us' : 'eu');
+    if (base) {
       // ⚠ The Bearer token is POSTed to whatever host this names (#259).
       // It came from a vendor RESPONSE, so it is not ours to trust.
+      // Validate BEFORE caching: a refused URL left in `cumulusBase` is
+      // returned by the cache short-circuit on every later fetch without the
+      // guard ever running again.
       assertVendorHost(
-        new URL(this.cumulusBase).hostname,
+        new URL(base).hostname,
         'discovery document cumulus URL (src/carelink/client.ts)',
       );
-      logger.log('Cumulus base URL:', this.cumulusBase);
+      logger.log('Cumulus base URL:', base);
     }
-    return this.cumulusBase;
+    this.cumulusBase = base;
+    return base;
   }
 
   private async fetchAsCarepartner(_role: string): Promise<CareLinkData> {
@@ -576,23 +580,7 @@ export class CareLinkClient {
       throw new Error('Unable to retrieve data retrieval URL for care partner account');
     }
 
-    // ⚠ `username` is POSTed to this host (#259). It came from a vendor
-    // response, so it is not ours to trust.
-    try {
-      assertVendorHost(
-        new URL(dataRetrievalUrl).hostname,
-        'country settings blePereodicDataEndpoint (src/carelink/client.ts)',
-      );
-    } catch (e) {
-      // A malformed URL is also a refusal — but `new URL` throwing would hide
-      // that behind a TypeError, so say plainly what happened.
-      if (e instanceof TypeError) {
-        throw new Error(
-          `Refusing to POST credentials to an unparseable data endpoint "${String(dataRetrievalUrl)}" (country settings).`,
-        );
-      }
-      throw e;
-    }
+    assertEndpointHost(dataRetrievalUrl);
 
     logger.log('Data retrieval URL:', dataRetrievalUrl);
 
@@ -604,6 +592,7 @@ export class CareLinkClient {
       patientId,
     };
 
+    let lastError: unknown;
     for (const endpoint of endpoints) {
       try {
         logger.log('Trying carepartner endpoint:', endpoint);
@@ -638,7 +627,8 @@ export class CareLinkClient {
           // did, so this change can only improve on it, never regress.
           staleFallback = fresherPayload(staleFallback, resp.data);
         }
-      } catch {
+      } catch (e) {
+        lastError = e;
         logger.log('Endpoint failed:', endpoint);
       }
     }
@@ -648,32 +638,21 @@ export class CareLinkClient {
       // them preserves the old behaviour while the warning above records that
       // the data is not current — the transform layer's own staleness gate will
       // refuse it, which is the correct outcome.
+      //
+      // Accounting happens in fetch() (the single caller): it checks
+      // payloadAge() on every accepted payload and records a failure when the
+      // payload is frozen, so #338 cannot be undone by fetch()'s unconditional
+      // recordSuccess() on the way out. Recording here as well would
+      // double-count one fetch.
       logger.warn(
         'All carepartner endpoints returned stale payloads — returning the freshest and letting the ' +
           'staleness gate refuse it',
         { component: 'fetch' },
       );
-      // ⚠ ACCOUNT THIS AS A FAILURE, exactly like the unusable-payload branch
-      // above (#338). Return the payload — there is nothing better to return, and
-      // callers that treat a 200 as usable must not start seeing a throw — but do
-      // NOT let it reset the breaker.
-      //
-      // Every endpoint answered 200 with data that has stopped moving. Without
-      // this, fetch() called `recordSuccess()` on the way out, resetting
-      // `consecutiveFailures` to 0 and closing the breaker, so a vendor backend
-      // frozen at pairing day produced `consecutiveFailures: 0`,
-      // `circuitOpen: false` and `/healthz {status:"ok"}` throughout a total data
-      // outage, polling at full rate with no backoff. The breaker's own contract
-      // is to stop retrying "a host that has nothing to give"; a host serving
-      // six-hour-old data has nothing to give.
-      const opened = this.circuitBreaker.recordFailure();
-      if (opened) {
-        logger.warn('Circuit breaker opened — CareLink is answering 200 with stale payloads');
-      }
       return staleFallback;
     }
 
-    throw new Error('All carepartner data endpoints failed');
+    throw lastError ?? new Error('All carepartner data endpoints failed');
   }
 
   private isBleDevice(deviceFamily: string | undefined, deviceModel?: string): boolean {
@@ -689,6 +668,11 @@ export class CareLinkClient {
     if (!bleEndpoint) {
       throw new Error('No BLE endpoint found in country settings');
     }
+
+    // Same vendor-supplied field as fetchAsCarepartner() guards above, and the
+    // BLE branch is the primary route for a 780G/Instinct patient account —
+    // it must not skip the #259 host check.
+    assertEndpointHost(bleEndpoint);
 
     if (!patientId) {
       const userResp = await this.axiosInstance.get<CareLinkUserInfo>(this.urls.me);
@@ -864,15 +848,12 @@ export class CareLinkClient {
     for (let i = 1; i <= maxRetry; i++) {
       try {
         this.requestCount = 0;
-        const didRefresh = await this.authenticate(forceRefresh);
-        // Only clear forceRefresh when this iteration did NOT perform a
-        // refresh. If authenticate returned true, the loop just ran a
-        // refresh and clearing the flag would let the next 401 fire
-        // without another refresh (the pre-fix bug — re-sends dead token
-        // until the by-the-clock isTokenExpired check fires again).
-        if (!didRefresh) {
-          forceRefresh = false;
-        }
+        await this.authenticate(forceRefresh);
+        // The refresh flag is consumed by this attempt. Clear it after
+        // authenticating: a 401 from THIS attempt sets it again in the catch
+        // below, but an unrelated 5xx must not trigger a second refresh-token
+        // rotation on the next attempt.
+        forceRefresh = false;
         const data = await this.getConnectData();
         // ⚠ AN UNUSABLE PAYLOAD MUST NOT BE RECORDED AS A SUCCESS (#255).
         //
@@ -911,6 +892,22 @@ export class CareLinkClient {
               component: 'fetch',
             });
           }
+          return data;
+        }
+        // A frozen-but-reachable payload is a failed fetch (#338). Every route
+        // (carepartner search, BLE patient route, legacy) can receive a 200
+        // whose own clock says it stopped moving; accounting here is the one
+        // place that sees every route and runs before recordSuccess().
+        const age = payloadAge(data);
+        if (!age.fresh) {
+          const opened = this.circuitBreaker.recordFailure();
+          if (opened) {
+            logger.warn('Circuit breaker opened — CareLink is answering 200 with stale payloads');
+          }
+          logger.warn(
+            `CareLink answered 200 with a ${Math.round(age.ageMinutes ?? 0)}-min-old payload — counted as a failed fetch`,
+            { component: 'fetch', ageMinutes: age.ageMinutes },
+          );
           return data;
         }
         const closedCircuit = this.circuitBreaker.recordSuccess();
@@ -958,6 +955,30 @@ export class CareLinkClient {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Refuse a credential-bearing endpoint host taken from a vendor response.
+ *
+ * Shared by the care-partner and BLE routes so one cannot be guarded without
+ * the other (#259).
+ */
+function assertEndpointHost(endpoint: string): void {
+  try {
+    assertVendorHost(
+      new URL(endpoint).hostname,
+      'country settings blePereodicDataEndpoint (src/carelink/client.ts)',
+    );
+  } catch (e) {
+    // A malformed URL is also a refusal — but `new URL` throwing would hide
+    // that behind a TypeError, so say plainly what happened.
+    if (e instanceof TypeError) {
+      throw new Error(
+        `Refusing to POST credentials to an unparseable data endpoint "${String(endpoint)}" (country settings).`,
+      );
+    }
+    throw e;
+  }
 }
 
 /**

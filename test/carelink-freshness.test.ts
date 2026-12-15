@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { payloadAge, fresherPayload, STALE_PAYLOAD_THRESHOLD_MINUTES } from '../src/carelink/freshness.js';
+import { STALE_DATA_THRESHOLD_MINUTES } from '../src/transform/index.js';
+
+describe('the two staleness thresholds agree', () => {
+  it('matches the transform layer threshold', () => {
+    // The fetch layer must not accept a payload the transform then refuses.
+    expect(STALE_PAYLOAD_THRESHOLD_MINUTES).toBe(STALE_DATA_THRESHOLD_MINUTES);
+  });
+});
 
 /**
  * A 200 does not mean the endpoint serves *this* device.
