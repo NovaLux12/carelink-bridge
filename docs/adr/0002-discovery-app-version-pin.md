@@ -389,7 +389,7 @@ matrix across all three discovery hosts:
 |---|---|---|---|---|
 | `v11` | `3.6` | **99 countries, 2 `CP[]` entries** (18,105 B) | **109, 3 entries** (20,345 B) | **109, 3 entries** (20,345 B) |
 | `v13` | `3.6` | 109, 3 entries (20,256 B) | 109, 3 entries | 109, 3 entries |
-| `v11`/`v13` | `3.4` | — | 109 (19,283 B, shared) | 109 (19,283 B, shared) |
+| `v11`/`v13` | `3.4` | 109 (19,283 B, shared) | 109 (19,283 B, shared) | 109 (19,283 B, shared) |
 | `v11`/`v13` | `3.5` | 109 (20,256 B, shared) | 109 (shared) | 109 (shared) |
 
 Three consequences for this ADR's Context:

@@ -81,7 +81,7 @@ record, not reconstructed.
 - **OPERATIONS maintenance note** for the announced vendor window (2026-12-18
   17:00–17:45 GMT), including the correction that `206 "Upgrade application"` is
   a retired-route signal, not a version floor, and the BLE_X observation that
-  `GET /patient/connect/data` answers 204 empty (areas BK/DZ, DV).
+  `GET /patient/connect/data` answers 204 empty (area DV).
 
 ## [0.5.9] — 2026-12-05
 

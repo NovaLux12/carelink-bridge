@@ -126,10 +126,13 @@ function connectDataUrl(serverName: string, timestamp: number): string {
  * 64-key `patientData`, 288 slots), so it needs no transform change — only the
  * URL.
  *
- * ⚠ Do not use a bare HTTP 200 as liveness for a v12 URL: measured 2026-12-15
- * (areas BK/DZ), `GET clcloud.<region>/connect/carepartner/v12/discover/android/3.6`
- * answers **200 with a 282-byte S3 NoSuchKey error body** — the origin handed
- * the request to a bucket with no such key. A caller wiring this fallback must
+ * ⚠ Do not use a bare HTTP 200 as liveness for a v12 URL: measured 2026-11-28
+ * on `clcloud.minimed.eu` with a bearer token, `GET
+ * …/connect/carepartner/v12/discover/android/3.6` answers **200 with a 282-byte
+ * S3 NoSuchKey error body** — the origin handed the request to a bucket with no
+ * such key. Scope that to the v12 base path: area BK could not generalise (0
+ * requests, no token) and area DZ's five anonymous absent-tail reads on v13
+ * returned real JSON with 0 S3 bodies. A caller wiring this fallback must
  * validate a JSON payload, not the status line.
  *
  * Deliberately a PURE string transform with no I/O and no policy: it says what

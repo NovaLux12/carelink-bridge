@@ -1385,10 +1385,12 @@ export function isBleDevice(deviceFamily?: string, deviceModel?: string): boolea
  *    [source: findings-log/2026-10-12-area-b-v12-routing/FINDINGS.md §Finding
  *    1–2; pinned in regression/hurl/04-deep-surface.hurl]. Added because the
  *    live GET set is `{11, 12, 13}` and this list used to omit 12
- *    [source: docs/03 §6]. ⚠ What is NOT established: that v12 *serves data*
- *    for any account. It is a candidate — one request on a path already
- *    reached only when v13 failed — not a verified backend, which is exactly
- *    the same standing v11 has here.
+ *    [source: docs/03 §6]. ⚠ Corrected: a live probe on 2026-12-04 measured
+ *    `v12/display/message` returning HTTP 200 with the identical 138,849 B,
+ *    64-key `patientData` envelope (288 slots, 282 populated) — so v12 is a
+ *    verified live fallback, not just a candidate
+ *    [source: findings-log/2026-12-04-release-readiness-live-probe/FINDINGS.md
+ *    §3]. The caller that would switch to it is still not wired.
  *  - **11** — live, token-gated, and the version the trials-tenant discovery
  *    document advertises; kept as a candidate for the same reason.
  *  - **6** — **POST-only**, not dead: `GET v6/display/message` is 403 but
