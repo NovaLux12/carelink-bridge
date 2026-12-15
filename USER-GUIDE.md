@@ -16,7 +16,10 @@ If you want to **read or modify** the bridge's code, see
    account (the same one you use with the CareLink phone app).
 2. Downloads your latest pump and CGM (sensor) data, plus your
    treatments — meals, boluses and fingersticks — and your pump's
-   SmartGuard auto-mode state.
+   SmartGuard auto-mode state. **Not everything the pump does is published:**
+   basal/auto-basal delivery is deliberately not written to Nightscout, and
+   correction bolus rows run ~0.2 U above the pump's own delivered record — see
+   [What Nightscout does not contain](#what-nightscout-does-not-contain).
 3. Uploads it to your
    [Nightscout](http://www.nightscout.info/) site, as three
    collections: `entries` (glucose), `devicestatus` (reservoir,
@@ -431,6 +434,30 @@ The bridge wakes up, checks if it's time to fetch, and:
    record instead of duplicating it.
 6. **Sleeps until the next interval.** Default is 300
    seconds (5 minutes).
+
+## What Nightscout does not contain
+
+Two things a reader of the treatment record should know, measured on a
+SmartGuard 780G in December 2026:
+
+- **No basal or auto-basal series.** `AUTO_BASAL_DELIVERY` markers are counted
+  and logged but deliberately not turned into Nightscout treatments, because
+  what their `bolusAmount` means as delivered insulin is not established yet.
+  On a SmartGuard pump a measured **~28.5 U/day (~35% of daily insulin)** is
+  auto-basal, so it does not appear in Nightscout at all. The same applies to
+  programmed basal — there is no basal event stream in Nightscout from this
+  bridge.
+- **Correction bolus rows read a little high.** Every auto-correction the pump
+  sent on the treatment stream was **~0.2 U above** the pump's own delivered
+  bolus record (0.211 U on 13 Dec, 0.205 U on 14 Dec) — a co-delivered basal
+  quantum the pump books in its basal column. Meals match the pump exactly,
+  while the day's bolus total from Nightscout reads **~16 % high** (`+0.2 U`
+  on each correction row). **Use
+  the CareLink report for the pump's own basal/bolus split**; do not adjust
+  doses from the Nightscout treatment total alone.
+
+Also, a gap in the auto-basal marker stream does **not** back-fill later
+(research area CC): do not read an absence as zero delivery or fill it by hand.
 
 ## Settings
 

@@ -16,6 +16,19 @@ const normaliseForTest = (v: string): string => v.toUpperCase().replace(/[^A-Z0-
  * `"CC880": "MiniMed™ Flex"`, which is what identifies CC880 as the family
  * behind issue #91.
  *
+ * **2026-12-10 — the trials host's document is distinct, and this table is
+ * unchanged by that.** The pinned public config drifted on
+ * `carelink-trials.minimed.com`: it now carries 75 top-level keys against 69 on
+ * `carelink.minimed.eu`/`.com`, and its family map hashes `fd3a41ffb7b8`
+ * (sorted-JSON sha256 prefix) against `8ce419a22fd3` on the other two hosts.
+ * The three entries that differ are `SIMPLERA`, `SIMPLERACC` and
+ * `SIMPLERACCOLID`. What did NOT change: all sixteen family names are still
+ * present on all three hosts, and `CC880` is still one of them. So the
+ * vocabulary below — the names and the expected match for each — is unchanged,
+ * and no row was added or removed for the trials host. It was drift in one
+ * *mapping*, not in the family set. See research
+ * `findings-log/2026-12-10-trials-config-drift/` and bridge issue #347.
+ *
  * This table is deliberately COMPLETE rather than a selection of the families
  * that happen to work today. The point is that a family Medtronic adds is a
  * decision someone has to make, with a stated reason, instead of a silent

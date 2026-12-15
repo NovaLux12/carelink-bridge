@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { data, makeSG } from './fixtures.js';
 import { transform } from '../src/transform/index.js';
-import { deviceIdentitySnapshot } from '../src/carelink/client.js';
+import { deviceIdentitySnapshot, deviceIdentity, isBleDevice } from '../src/carelink/client.js';
 
 /**
  * A BLE-endpoint payload carries the family under `deviceFamily` and may omit
@@ -69,6 +69,28 @@ describe('deviceIdentitySnapshot (#111)', () => {
       deviceFamily: 'INSTINCT',
       deviceModel: 'MMT-5420',
       sensorModel: 'MMT-5420',
+    });
+  });
+
+  /**
+   * 2026-12-15 — the live patient payload carries NONE of the classic model
+   * keys and three others instead. Without these in DEVICE_IDENTITY_KEYS the
+   * `Device identity` log line would show a family and nothing else on exactly
+   * the account shape the research measured, which is the silent shape this log
+   * exists to surface.
+   */
+  it('captures the model keys the live patient payload actually carries', () => {
+    const snapshot = deviceIdentitySnapshot({
+      medicalDeviceFamily: 'NGP',
+      sensorProductModel: 'SKU-',
+      modelNumber: 'MMT-1885',
+      pumpModelNumber: 'MMT-1885',
+    } as never);
+    expect(snapshot).toEqual({
+      medicalDeviceFamily: 'NGP',
+      modelNumber: 'MMT-1885',
+      sensorProductModel: 'SKU-',
+      pumpModelNumber: 'MMT-1885',
     });
   });
 
@@ -204,5 +226,75 @@ describe('no device clock in payload (#114)', () => {
     const result = transform(data());
     expect(/2015/.test(result.entries[0].dateString)).toBe(true);
     expect(Number.isNaN(result.entries[0].date)).toBe(false);
+  });
+});
+
+/**
+ * 2026-12-15 — model resolution against the LIVE patient payload shape.
+ *
+ * Regression: before this, `deviceIdentity()` resolved the model from
+ * `deviceModel`/`sensorModel` only, and a live 780G payload carries NEITHER —
+ * it carries `modelNumber: "MMT-1885"`, `sensorProductModel: "SKU-"` and
+ * `medicalDeviceFamily: "NGP"` (areas CQ, CZ, DO). Old code therefore returned
+ * `model: undefined` for the one account shape the research measured, and BLE
+ * detection hung on the family string alone.
+ *
+ * The first case below FAILS against the old two-field chain with
+ * `model === undefined` and `isBleDevice(...) === false` — the specific wrong
+ * value, not a throw.
+ */
+describe('deviceIdentity() model resolution — live payload shape (2026-12-15)', () => {
+  it('resolves the model from modelNumber when deviceModel/sensorModel are absent', () => {
+    const identity = deviceIdentity({
+      medicalDeviceFamily: 'NGP',
+      sensorProductModel: 'SKU-',
+      modelNumber: 'MMT-1885',
+    } as never);
+    expect(identity.family).toBe('NGP');
+    expect(identity.model).toBe('MMT-1885');
+    // MMT-1885 hits the existing MMT1885 prefix — no table row was added.
+    expect(isBleDevice(identity.family, identity.model)).toBe(true);
+  });
+
+  it('keeps deviceModel and sensorModel ahead of the newer fallbacks', () => {
+    const identity = deviceIdentity({
+      deviceModel: 'MMT-5420',
+      sensorModel: 'MMT-5120',
+      modelNumber: 'MMT-1885',
+    } as never);
+    expect(identity.model).toBe('MMT-5420');
+
+    const sensorOnly = deviceIdentity({
+      sensorModel: 'MMT-5120',
+      modelNumber: 'MMT-1885',
+    } as never);
+    expect(sensorOnly.model).toBe('MMT-5120');
+  });
+
+  it('falls back to sensorProductModel, then pumpModelNumber', () => {
+    expect(deviceIdentity({ sensorProductModel: 'MMT-5420' } as never).model).toBe('MMT-5420');
+    expect(deviceIdentity({ pumpModelNumber: 'MMT-6500' } as never).model).toBe('MMT-6500');
+  });
+
+  it('does not let the live sensorProductModel placeholder claim BLE on its own', () => {
+    // `SKU-` is what the measured payload carries. It is not a model prefix,
+    // so it must resolve as the model and still NOT match.
+    const identity = deviceIdentity({ sensorProductModel: 'SKU-' } as never);
+    expect(identity.model).toBe('SKU-');
+    expect(isBleDevice(identity.family, identity.model)).toBe(false);
+  });
+
+  it('still prefers deviceFamily over medicalDeviceFamily', () => {
+    const identity = deviceIdentity({
+      deviceFamily: 'BLE_X',
+      medicalDeviceFamily: 'NGP',
+    } as never);
+    expect(identity.family).toBe('BLE_X');
+  });
+
+  it('ignores non-string, null and blank values in the new keys', () => {
+    expect(deviceIdentity({ modelNumber: null, sensorProductModel: '  ' } as never).model).toBeUndefined();
+    expect(deviceIdentity({ modelNumber: 1885 } as never).model).toBeUndefined();
+    expect(deviceIdentity(undefined).model).toBeUndefined();
   });
 });

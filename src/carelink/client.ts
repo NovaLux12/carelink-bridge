@@ -755,9 +755,14 @@ export class CareLinkClient {
    * else is logged and stepped over. Two deliberate differences:
    *
    * - An empty body does NOT count as success. A host that no longer serves
-   *   the endpoint answers 200 with nothing in it, which is indistinguishable
-   *   from a working fetch unless you look — the very failure mode this is
-   *   meant to catch.
+   *   the endpoint answers 200 (or 204) with nothing in it, which is
+   *   indistinguishable from a working fetch unless you look — the very
+   *   failure mode this is meant to catch. Measured 2026-12-15 on a BLE_X
+   *   account: `GET /patient/connect/data` answered **204,
+   *   application/json, 0 bytes**, while `monitor/data` answered the 24-byte
+   *   identity probe `{"deviceFamily":"BLE_X"}` (research area DV). On that
+   *   account the GET fallback is provably empty, so a data outage is on the
+   *   POST `display/message` side, not the legacy chain.
    * - A candidate that errors does not abort the loop. The error from the
    *   configured host is re-thrown if every candidate fails, so fetch()'s
    *   retry policy sees the same failure it always did.
@@ -960,13 +965,43 @@ function sleep(ms: number): Promise<void> {
  * the model number arrives as `deviceModel` or `sensorModel` (the portal
  * resolver prefers `deviceModel`, then falls back to `sensorModel`).
  *
+ * ⚠ **2026-12-15: the live patient payload carries neither of those model
+ * fields.** A recursive key scan of an authenticated `display/message` payload
+ * on a 780G + Instinct account (64 top-level keys) found `deviceModel` absent
+ * and `sensorModel` absent. What it does carry is:
+ *
+ *     sensorProductModel: "SKU-"      (bare, no comma; stable over 30.5 s)
+ *     modelNumber:        "MMT-1885"
+ *     medicalDeviceFamily:"NGP"
+ *     sensorType:         "OEM"
+ *
+ * So the two-field chain above describes the *portal's* resolver, not this
+ * payload. Three further keys are therefore tried, in order, after
+ * `deviceModel` and `sensorModel`: `modelNumber`, `sensorProductModel`,
+ * `pumpModelNumber`. `modelNumber` is the one that matters here — `MMT-1885`
+ * hits `BLE_DEVICE_MODELS`' existing `MMT1885` prefix, so the live shape
+ * classifies BLE correctly without a new table row. `sensorProductModel` is
+ * `SKU-` today (a truncated-looking product code, not a model prefix) and
+ * `pumpModelNumber` is read by the vendor's own portal under that qualified
+ * name rather than bare `modelNumber`; both are carried so an unseen value can
+ * be logged rather than silently ignored.
+ * [source: findings-log/2026-12-15-area-cq-sensormodel-payload,
+ *  findings-log/2026-12-15-area-cz-devicemodel-live,
+ *  findings-log/2026-12-15-area-dn-sensorproductmodel-reader,
+ *  findings-log/2026-12-15-area-do-pumpmodelnumber-reader]
+ *
+ * Exported for tests. The model-resolution fallbacks are only observable
+ * through a real payload, and the vendor's live shape has already changed once
+ * (the 2026-12-15 finding above), so `test/ble-payload-shape.test.ts` pins the
+ * chain directly rather than through a mocked fetch.
+ *
  * `CareLinkData` declares only the two family fields — the model fields fall
  * through to its index signature as `unknown`, and a partial payload can
  * carry `null` or a number where a string belongs. Narrowing in one place
  * keeps the call sites cast-free and sends isBleDevice() either a non-empty
  * string or `undefined`, both of which it already handles.
  */
-function deviceIdentity(
+export function deviceIdentity(
   data: CareLinkData | undefined,
 ): { family: string | undefined; model: string | undefined } {
   const raw = (data ?? {}) as Record<string, unknown>;
@@ -976,7 +1011,15 @@ function deviceIdentity(
   };
   return {
     family: pick('deviceFamily') ?? pick('medicalDeviceFamily'),
-    model: pick('deviceModel') ?? pick('sensorModel'),
+    model:
+      pick('deviceModel') ??
+      pick('sensorModel') ??
+      // Live patient payload, 2026-12-15: the model is here, not in
+      // deviceModel/sensorModel. `MMT-1885` classifies BLE via the existing
+      // MMT1885 prefix.
+      pick('modelNumber') ??
+      pick('sensorProductModel') ??
+      pick('pumpModelNumber'),
   };
 }
 
@@ -998,6 +1041,23 @@ function deviceIdentity(
  *
  * `deviceModel` was ABSENT in the same response, so only the family branch is
  * exercised there.
+ *
+ * **2026-12-15, a live patient payload: neither model field is there either.**
+ * `monitor/data` gave `deviceFamily`; the `display/message` payload (64
+ * top-level keys) carried **no** `deviceModel` and **no** `sensorModel`, but
+ * did carry `modelNumber: "MMT-1885"`, `sensorProductModel: "SKU-"` and
+ * `medicalDeviceFamily: "NGP"`. `sensorProductModel` held `SKU-` on two
+ * samples 30.5 s apart, so that value is stable rather than a per-request
+ * flake — but it was not tested across a sensor change, and the vendor's own
+ * portal never reads that key at all (it reads `deviceDetails.sensorModel`,
+ * guarded against `"NO_SENSOR"`, and falls back to `deviceDetails.deviceModel`).
+ * `pumpModelNumber` is the qualified name the portal's lazy chunk reads where
+ * a bare `modelNumber` appears nowhere, so both spellings are listed. The three
+ * keys are added so the log shows the fields the live shape actually uses;
+ * `modelNumber` is also now a model-resolution input (see `deviceIdentity()`).
+ * [source: findings-log/2026-12-15-area-cq-sensormodel-payload,
+ *  findings-log/2026-12-15-area-dn-sensorproductmodel-reader,
+ *  findings-log/2026-12-15-area-do-pumpmodelnumber-reader]
  *
  * Still genuinely unknown: whether the vocabulary (`GUARDIAN` / `NGP` / `CGM` /
  * `CC`) and `isBleDevice()`'s spellings (`BLE…`, `SIMPLERA…`) overlap for OTHER
@@ -1025,6 +1085,14 @@ const DEVICE_IDENTITY_KEYS = [
   'lastDeviceFamily',
   'deviceModel',
   'sensorModel',
+  // The model fields a LIVE patient payload actually carries (2026-12-15):
+  // `deviceModel`/`sensorModel` were both absent, `modelNumber` held
+  // "MMT-1885" and `sensorProductModel` held "SKU-". `pumpModelNumber` is the
+  // qualified spelling the vendor's portal reads. Logged so an unseen value
+  // shows up in journald instead of vanishing.
+  'modelNumber',
+  'sensorProductModel',
+  'pumpModelNumber',
   'medicalDeviceModel',
   'deviceModelMapping',
   'deviceToFamilyMapping',
@@ -1126,6 +1194,17 @@ function hasPayload(data: unknown): boolean {
  *    alongside the family strings, and the bridge previously ignored both.
  *    They are accepted as an optional second argument.
  *
+ * 3. **A family or model value may be a COMMA-SEPARATED LIST.** Medtronic's own
+ *    clinic portal passes `sensorModel.split(",")` into its name resolver and
+ *    resolves the items one at a time (area BQ, 2026-12-06), so the vendor
+ *    treats these fields as lists. It applies **no** per-item `.trim()`, which
+ *    means a space after the comma drops the second code in *their* client — a
+ *    hazard in the vendor's code path, not an observed wire value: no committed
+ *    capture carries a comma-bearing `sensorModel` (area BZ, 2026-12-15,
+ *    negative). This bridge splits and trims, and matches if **any** item
+ *    matches, which is the vendor's intent without the vendor's bug. A value
+ *    with no comma is handled exactly as before.
+ *
  * The model prefixes below are an *offline heuristic*, transcribed from
  * Medtronic's published device table. Medtronic also serves a live
  * `deviceModelMapping` / `deviceToFamilyMapping` config to their own client,
@@ -1204,11 +1283,29 @@ function normalise(value: string | undefined): string {
   return (value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-export function isBleDevice(deviceFamily?: string, deviceModel?: string): boolean {
-  const family = normalise(deviceFamily);
-  const model = normalise(deviceModel);
+/**
+ * Normalise a value that may be a comma-separated list into its items.
+ *
+ * The vendor's clinic portal treats `sensorModel` (and the family fields) as
+ * lists — it passes `.split(",")` into its resolver (area BQ). This bridge does
+ * the same, except it trims each item first: the vendor applies no per-item
+ * trim, so `"A, B"` drops `" B"` in their client. Trimming costs nothing and
+ * removes a failure mode; `normalise()` would strip the whitespace anyway, but
+ * the explicit trim documents the intent and keeps the two steps separable.
+ *
+ * Items that normalise to the empty string are dropped, so `""`, `"   "`,
+ * `"a,,b"` and a missing value all behave like the single-value form did.
+ */
+function normaliseItems(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map((item) => normalise(item.trim()))
+    .filter((item) => item !== '');
+}
 
-  if (family && family !== NO_SENSOR) {
+export function isBleDevice(deviceFamily?: string, deviceModel?: string): boolean {
+  for (const family of normaliseItems(deviceFamily)) {
+    if (family === NO_SENSOR) continue;
     // Prefix match, not a substring. Deliberate: after normalising, a plain
     // includes('BLE') would also match 'ENABLE', 'DOUBLE' and 'TABLE'.
     // Every family value Medtronic has been observed to send — 'BLE_MINIMED',
@@ -1255,7 +1352,8 @@ export function isBleDevice(deviceFamily?: string, deviceModel?: string): boolea
     if (family.includes('FLEX')) return true;
   }
 
-  if (model && model !== NO_SENSOR) {
+  for (const model of normaliseItems(deviceModel)) {
+    if (model === NO_SENSOR) continue;
     if (BLE_DEVICE_MODELS.some((prefix) => model.startsWith(prefix))) return true;
   }
 
@@ -1287,10 +1385,15 @@ export function isBleDevice(deviceFamily?: string, deviceModel?: string): boolea
  *    [source: findings-log/2026-10-12-area-b-v12-routing/FINDINGS.md §Finding
  *    1–2; pinned in regression/hurl/04-deep-surface.hurl]. Added because the
  *    live GET set is `{11, 12, 13}` and this list used to omit 12
- *    [source: docs/03 §6]. ⚠ What is NOT established: that v12 *serves data*
- *    for any account. It is a candidate — one request on a path already
- *    reached only when v13 failed — not a verified backend, which is exactly
- *    the same standing v11 has here.
+ *    [source: docs/03 §6]. ⚠ Corrected: a live probe on 2026-12-04 measured
+ *    `v12/display/message` returning HTTP 200 with the identical 138,849 B,
+ *    64-key `patientData` envelope (288 slots, 282 populated) — so v12 is a
+ *    verified live fallback, not just a candidate
+ *    [source: findings-log/2026-12-04-release-readiness-live-probe/FINDINGS.md
+ *    §3]. v12 is already a live candidate in this list (the POST loop uses
+ *    `buildEndpointCandidates`); only the separate cumulus route-retired
+ *    advice path that would substitute a v12 URL is unwired (see
+ *    `CumulusRouteRetiredError` in `cumulus.ts`).
  *  - **11** — live, token-gated, and the version the trials-tenant discovery
  *    document advertises; kept as a candidate for the same reason.
  *  - **6** — **POST-only**, not dead: `GET v6/display/message` is 403 but
