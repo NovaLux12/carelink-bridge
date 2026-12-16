@@ -100,6 +100,48 @@ describe('CARELINK_QUIET truthiness (#89)', () => {
   });
 });
 
+describe('numeric env parsing is strict and bounded', () => {
+  it.each([
+    ['CARELINK_INTERVAL', '5m'],
+    ['CARELINK_INTERVAL', '300s'],
+    ['CARELINK_INTERVAL', '300.5'],
+    ['CARELINK_INTERVAL', 'not-a-number'],
+    ['CARELINK_INTERVAL', '-5'],
+    ['CARELINK_INTERVAL', '0'],
+    ['CARELINK_STALE_THRESHOLD_MINUTES', '0'],
+    ['CARELINK_STALE_THRESHOLD_MINUTES', '-15'],
+    ['CARELINK_SGV_LIMIT', '0'],
+    ['CARELINK_CIRCUIT_THRESHOLD', '0'],
+    ['CARELINK_CIRCUIT_COOLDOWN_S', '0'],
+    ['CARELINK_METRICS_PORT', '-1'],
+    ['CARELINK_METRICS_PORT', '70000'],
+  ] as Array<[string, string]>)('rejects %s=%j instead of defaulting or truncating', (key: string, val: string) => {
+    process.env[key] = val;
+    expect(() => loadConfig()).toThrow(new RegExp(`Invalid ${key}`));
+  });
+
+  it('accepts valid whole-number values at and above their bounds', () => {
+    process.env['CARELINK_INTERVAL'] = '60';
+    process.env['CARELINK_SGV_LIMIT'] = '288';
+    process.env['CARELINK_STALE_THRESHOLD_MINUTES'] = '1';
+    process.env['CARELINK_CIRCUIT_THRESHOLD'] = '1';
+    process.env['CARELINK_CIRCUIT_COOLDOWN_S'] = '1';
+    process.env['CARELINK_METRICS_PORT'] = '8081';
+    const c = loadConfig();
+    expect(c.interval).toBe(60_000);
+    expect(c.sgvLimit).toBe(288);
+    expect(c.staleThresholdMs).toBe(60_000);
+    expect(c.circuitThreshold).toBe(1);
+    expect(c.circuitCooldownMs).toBe(1000);
+    expect(c.metricsPort).toBe(8081);
+  });
+
+  it('preserves a positive short interval such as the live 20 s tuning', () => {
+    process.env['CARELINK_INTERVAL'] = '20';
+    expect(loadConfig().interval).toBe(20_000);
+  });
+});
+
 describe('CUSTOMCONNSTR_ fallback', () => {
   it('reads Azure-style connection-string vars', () => {
     delete process.env['CARELINK_USERNAME'];

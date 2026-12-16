@@ -12,6 +12,39 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Runtime/observability fixes (2026-12-15 audit 3)
+
+- **The #308 future-skew signal is now wired from `advanceDataAge()` into
+  metrics, `/healthz` and the watchdog.** `main.ts` passed only the clamped
+  watermark to `metrics.setNewestReading()`, dropping `futureSkewUntilMs`, so
+  `carelink_reading_future_skew_seconds` stayed 0, `/healthz` stayed `ok` and
+  `decideStale()` never saw `futureDated` for a pump up to 26 h fast. The skew
+  instant is now carried into `advanceDataAge()`, stored with
+  `setReadingFutureSkewUntil()`, and passed as the watchdog's
+  `futureSkewMsOverride`.
+- **A cold start with zero accepted uploads no longer reports `/healthz` ok.**
+  `evaluateHealth()` now distinguishes an omitted readings field (old callers)
+  from an explicit `null` (`main.ts` always passes it; null means no reading
+  has ever reached Nightscout). A fresh fetch clock with an explicitly null
+  reading verdicts `degraded`, so Docker HEALTHCHECK and monitors go red while
+  no glucose is stored.
+- **The Docker deploy path carries a stop grace above the 60 s shutdown
+  backstop.** `Dockerfile` declares `STOPSIGNAL SIGTERM` and documents
+  `--stop-timeout 90`; compose's bridge service sets `stop_grace_period: 90s`;
+  README run commands include `--stop-timeout 90`. Docker's default 10 s would
+  SIGKILL a 30 s Nightscout POST mid-upload, reintroducing #317 truncation.
+- **Numeric env vars are parsed strictly with bounds.** `CARELINK_INTERVAL=5m`
+  (or `300s`, decimals, negatives, zero) now fails startup instead of silently
+  becoming 5 s / 300 s / spinning the loop; any positive whole number is still
+  accepted (the live deployment's deliberate 20 s interval is preserved).
+  `CARELINK_STALE_THRESHOLD_MINUTES`, `CARELINK_SGV_LIMIT`,
+  `CARELINK_CIRCUIT_THRESHOLD`, `CARELINK_CIRCUIT_COOLDOWN_S` and
+  `CARELINK_METRICS_PORT` are validated too.
+- **`doctor --write-test` only reports cleanup verified gone when the
+  confirmation GET returns an array.** An object, HTML page, string or null
+  body now fails the check and names the throwaway row id, matching the
+  read-back step's discriminator.
+
 ### Time/unit correctness fixes (2026-12-15 audit)
 
 - **Ambiguous fall-back times resolve to the earlier instant.** For a repeated

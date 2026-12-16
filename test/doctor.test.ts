@@ -863,9 +863,10 @@ describe('checkNightscoutWrite()', () => {
    * Replays the MEASURED lifecycle: POST stores, GET find[_id] echoes, DELETE
    * with find[_id] removes, second GET is empty.
    */
-  function nightscout(options: { storeOnPost?: boolean; deleteStatus?: number } = {}) {
+  function nightscout(options: { storeOnPost?: boolean; deleteStatus?: number; confirmBody?: unknown } = {}) {
     const store = new Map<string, unknown>();
     const calls: Array<{ method: string; url: string; headers?: Record<string, string> }> = [];
+    let gets = 0;
     const http = vi.fn(async (req: { method: string; url: string; body?: unknown; headers?: Record<string, string> }) => {
       calls.push({ method: req.method, url: req.url, headers: req.headers });
       const idMatch = /find%5B_id%5D=([0-9a-f]+)/.exec(req.url);
@@ -876,6 +877,10 @@ describe('checkNightscoutWrite()', () => {
         return { status: 200, data: docs };
       }
       if (req.method === 'GET') {
+        gets++;
+        if (gets > 1 && 'confirmBody' in options) {
+          return { status: 200, data: options.confirmBody };
+        }
         return { status: 200, data: idMatch && store.has(idMatch[1]) ? [store.get(idMatch[1])] : [] };
       }
       if (req.method === 'DELETE') {
@@ -933,6 +938,20 @@ describe('checkNightscoutWrite()', () => {
     expect(r.status).toBe('fail');
     expect(r.detail).toContain('still in');
     expect(r.detail).toMatch(/[0-9a-f]{24}/);
+  });
+
+  it.each([
+    ['an object', {}],
+    ['an HTML body', '<html>proxy page</html>'],
+    ['null', null],
+  ] as Array<[string, unknown]>)('FAILS rather than reporting verified gone when cleanup confirmation is %s', async (_label: string, confirmBody: unknown) => {
+    const { http } = nightscout({ confirmBody });
+    const r = await checkNightscoutWrite(http, 'https://ns.example.com', 'sekret', NOW);
+    expect(r.status).toBe('fail');
+    expect(r.detail).toContain('Could not confirm the delete');
+    expect(r.detail).toMatch(/instead of an array/);
+    expect(r.detail).toMatch(/[0-9a-f]{24}/);
+    expect(r.detail).not.toContain('verified gone');
   });
 
   it('fails closed without a secret instead of skipping quietly', async () => {

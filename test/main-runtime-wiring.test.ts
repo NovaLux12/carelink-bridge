@@ -51,4 +51,12 @@ describe('main.ts runtime wiring (static source assertions)', () => {
   it('feeds devicestatus content changes into the recency filter (#320)', () => {
     expect(main).toMatch(/contentKey:\s*item\s*=>\s*`\$\{item\._id \?\? ''\}\|\$\{deviceStatusContentSignature\(item\)\}`/);
   });
+
+  it('wires the future-skew clock into metrics, /healthz and the watchdog (#308)', () => {
+    expect(main).toMatch(/futureSkewUntilMs:\s*metrics\.getSnapshot\(\)\.readingFutureSkewUntilMs \?\? undefined/);
+    expect(main).toContain('metrics.setReadingFutureSkewUntil(nextAge.futureSkewUntilMs ?? null)');
+    expect(main).toMatch(
+      /decideStale\(\s*lastSuccessTimestamp,\s*Date\.now\(\),\s*config\.staleThresholdMs,\s*metrics\.getSnapshot\(\)\.newestReadingTimestampMs,\s*metrics\.readingFutureSkewMs\(\),\s*\)/,
+    );
+  });
 });

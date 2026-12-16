@@ -437,15 +437,29 @@ describe('evaluateHealth() — the reading-age branch (#250)', () => {
     expect(r.lastSuccessAgeSeconds).toBe(2400);
   });
 
-  it('falls back to the fetch age when no reading has been seen (pre-#236 behaviour)', () => {
-    // `newestReadingTimestamp` absent must behave exactly as before, so a caller
-    // that has not been updated does not silently become permissive OR strict.
+  it('falls back to the fetch age only when the caller omits the reading field', () => {
+    // `newestReadingTimestamp` absent keeps the pre-#236 contract for callers
+    // that have not been updated. An explicit null is different: main.ts always
+    // passes the field, so null means "no reading has ever been accepted" and
+    // must not let a fresh fetch clock report a healthy feed.
     const withoutField = evaluateHealth(base(), NOW);
-    const explicitlyNull = evaluateHealth(base({ newestReadingTimestamp: null }), NOW);
     expect(withoutField.status).toBe('ok');
-    expect(explicitlyNull.status).toBe('ok');
     expect(withoutField.dataAgeSeconds).toBeNull();
-    expect(explicitlyNull.dataAgeSeconds).toBeNull();
+  });
+
+  it('degrades a fresh fetch with an explicitly null reading (cold-start write outage)', () => {
+    // Fresh install, every Nightscout write rejected: lastSuccess is seconds
+    // old, no reading has ever been accepted. Pre-fix this was /healthz 200 ok
+    // with no alert anywhere; Docker then reported the container healthy while
+    // no glucose was delivered.
+    const r = evaluateHealth(base({ newestReadingTimestamp: null }), NOW);
+    expect(r.status).toBe('degraded');
+    expect(r.dataAgeSeconds).toBeNull();
+    expect(r.lastSuccessAgeSeconds).toBe(18);
+    expect(r.staleForSeconds).toBeNull();
+    // ...and a bridge that has never fetched is degraded too, not worse.
+    expect(evaluateHealth(base({ lastSuccessTimestamp: null, newestReadingTimestamp: null }), NOW).status)
+      .toBe('degraded');
   });
 
   it('degrades rather than reporting ok when there has never been a fetch', () => {
