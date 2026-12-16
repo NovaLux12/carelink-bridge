@@ -123,6 +123,9 @@ let suspended: boolean | null = persisted.suspended ?? null;
 let knownUnpairedIds: string[] = Array.isArray(persisted.knownUnpairedIds)
   ? persisted.knownUnpairedIds
   : [];
+let knownEmittedUnpairedIds: string[] = Array.isArray(persisted.emittedUnpairedIds)
+  ? persisted.emittedUnpairedIds
+  : [];
 
 // #320: the last devicestatus CONTENT signature actually delivered. The recency
 // filter keys on `created_at` alone, so a changed alarm at a frozen device clock
@@ -145,6 +148,8 @@ function persistState(): void {
       suspended,
       // Identifiers of unpaired meal rows seen so far (#358).
       knownUnpairedIds,
+      // Standalone carb rows already emitted under the deferral flow.
+      emittedUnpairedIds: knownEmittedUnpairedIds,
       // The watermark Nightscout last accepted (#311), so a restart during a
       // write outage keeps the data-age clock instead of reporting healthy.
       newestAcceptedReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs,
@@ -426,8 +431,11 @@ async function requestLoop(): Promise<void> {
         const transformed = transform(data, config.sgvLimit, {
           suspendedPreviously: suspended,
           // Passing the array (even empty) enables #358 one-poll deferral of
-          // standalone MEAL rows; bolus rows still emit immediately.
+          // standalone MEAL rows; bolus rows still emit immediately;
+          // emittedUnpairedIds lets a later paired bolus avoid republishing
+          // carbs already written under the meal id.
           knownUnpairedIds,
+          emittedUnpairedIds: knownEmittedUnpairedIds,
         });
 
         if (transformed.stale) {
@@ -501,7 +509,6 @@ async function requestLoop(): Promise<void> {
         if (transformed.unpairedIds !== undefined) {
           knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds);
         }
-
         lastSuccessTimestamp = Date.now();
         // Do NOT clear the stale flag or gauge here: a successful FETCH is not
         // a recovered FEED. checkStale() owns both and clears only when a new
@@ -581,6 +588,27 @@ async function requestLoop(): Promise<void> {
           treatmentsUrl,
           (row: unknown) => String((row as { _id?: string })._id ?? ''),
         );
+        if (treatmentsResult.ok) {
+          // Only remember standalone carb rows the server actually echoed;
+          // committing before the POST loses the carbs forever when the write
+          // fails, because the next poll's paired row then sees the id as
+          // already published and emits insulin-only.
+          const acceptedTreatmentIds = new Set(
+            treatmentsResult.accepted.map((row: unknown) =>
+              String((row as { _id?: string })._id ?? ''),
+            ),
+          );
+          const acceptedEmittedIds = (transformed.emittedUnpairedIds ?? []).filter((id) =>
+            acceptedTreatmentIds.has(id),
+          );
+          if (acceptedEmittedIds.length > 0) {
+            knownEmittedUnpairedIds = mergeKnownUnpairedIds(
+              knownEmittedUnpairedIds,
+              acceptedEmittedIds,
+            );
+            persistState();
+          }
+        }
         if (transformed.suspendLevel !== null && transformed.suspendLevel !== undefined) {
           suspended = suspendLevelAfterDelivery(
             suspended,
