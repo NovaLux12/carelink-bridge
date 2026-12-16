@@ -86,8 +86,9 @@ export function payloadAge(data: CareLinkData | undefined | null): PayloadAge {
   if (typeof updated === 'number' && Number.isFinite(updated)) {
     // A negative age means the device clock is ahead of the server. That is a
     // future-skew clock problem, not staleness; the transform's own recency gate
-    // is one-sided (refuse only data OLDER than the threshold) and /healthz
-    // reports future skew as degraded, so do not count the fetch as failed here.
+    // is one-sided (refuse only data OLDER than the threshold), so do not count
+    // the fetch as failed here. /healthz surfaces reading-timestamp skew, not
+    // this legacy clock-pair field.
     const ageMinutes = (now - updated) / 60_000;
     return { ageMinutes, fresh: ageMinutes <= STALE_PAYLOAD_THRESHOLD_MINUTES };
   }

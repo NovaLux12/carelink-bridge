@@ -8,7 +8,8 @@ Accepted (since v0.2.0, 2026-07-22).
 
 The CareLink fetch loop encounters four distinct failure modes:
 
-1. **Permanent 4xx (other than 401/403).** A 404 from the data endpoint
+1. **Permanent 4xx (other than 401, handled by the auth path below; and
+   route-not-served 403, which also fails fast).** A 404 from the data endpoint
    means the URL is wrong. Retrying just hammers a host that has
    nothing to give us.
 2. **429 Too Many Requests.** The server is rate-limiting us. The
