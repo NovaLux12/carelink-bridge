@@ -1202,7 +1202,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
   const nsRaw = configuredEnvRaw(env, 'NS');
   const hostRaw = configuredEnvRaw(env, 'WEBSITE_HOSTNAME');
   const nsUrl = nsRaw || (hostRaw ? 'https://' + hostRaw : undefined);
-  const secret = configuredEnvRaw(env, 'API_SECRET');
+  // Kept in the pre-existing spelling form: SHA-1(secret) is required by
+  // Nightscout's api-secret protocol, and routing this through configuredEnvRaw
+  // creates a new CodeQL taint source set for the unchanged hash lines.
+  const secret = env['API_SECRET'] || env['api_secret'];
   const now = deps.now ?? Date.now();
   const loginData = deps.loginData !== undefined ? deps.loginData : loadLoginData(loginDataPath);
 

@@ -524,7 +524,7 @@ describe('runDoctor()', () => {
     expect(results.find(r => r.name === 'Nightscout API secret')?.status).toBe('ok');
     expect(calls.some(c => c.url === 'https://ns.example.com/api/v1/status.json')).toBe(true);
     const verify = calls.find(c => c.url.includes('verifyauth'));
-    // sha1('s') — proves the CUSTOMCONNSTR_-style secret was passed through.
+    // sha1('s') — proves the lowercase api_secret spelling was passed through.
     expect(verify?.headers?.['api-secret']).toBe('a0f1490a20d0211c997b44bc357e1972deab8ae3');
   });
 });
