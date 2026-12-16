@@ -845,16 +845,18 @@ export class CareLinkClient {
     this.requestCount = 0;
 
     // Up to 3 attempts total. The retry decision per attempt is
-    // status-aware (see src/retry-policy.ts): 401/403 triggers an
-    // authenticated re-attempt; 429 honours Retry-After; permanent 4xx
-    // fails fast; 5xx and transport errors retry with capped exponential
-    // + jitter.
+    // status-aware (see src/retry-policy.ts): 401 triggers an
+    // authenticated re-attempt; 403 (route not served) fails fast without
+    // rotating the token; 429 honours Retry-After; permanent 4xx fails
+    // fast; 5xx and transport errors retry with capped exponential + jitter.
     const maxRetry = 3;
     logger.info('Starting fetch', { component: 'fetch', maxAttempts: maxRetry });
 
     // CareLink can invalidate a token before its exp claim — most commonly
-    // when the CareLink phone app logs into the same account. On 401/403,
+    // when the CareLink phone app logs into the same account. On 401,
     // force a refresh on the next attempt instead of retrying a dead token.
+    // A 403 is route-not-served (urls.ts probe table) and must not rotate
+    // the refresh token.
     let forceRefresh = false;
 
     for (let i = 1; i <= maxRetry; i++) {
@@ -934,13 +936,15 @@ export class CareLinkClient {
         const errorCode = err.code || err.cause?.code || '';
         logger.info(`Attempt ${i} failed: ${httpStatus ? 'HTTP ' + httpStatus : errorCode || (err as Error).message}`, { component: 'fetch', attempt: i });
 
-        // 401/403 is the auth path: the token may simply need a refresh,
+        // 401 is the auth path: the token may simply need a refresh,
         // not a permanent backoff. Short-circuit decideRetry here because
-        // the retry policy treats 401/403 as fail-fast (the auth path's
-        // own job, not the retry policy's). Skipping decideRetry lets the
-        // next iteration run authenticate(forceRefresh = true) before
-        // another data call. On the last attempt, give up — the
-        // refresh-and-retry cycle has already exhausted itself.
+        // the retry policy treats 401 as fail-fast (the auth path's own
+        // job, not the retry policy's). Skipping decideRetry lets the next
+        // iteration run authenticate(forceRefresh = true) before another
+        // data call. A 403 is route-not-served and goes to decideRetry to
+        // fail fast with its status preserved and no token rotation. On
+        // the last attempt, give up — the refresh-and-retry cycle has
+        // already exhausted itself.
         if (httpStatus === 401) {
           // 401 means the token itself was refused; refresh and retry. A 403
           // is what a Medtronic host answers for a route it does not serve
