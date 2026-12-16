@@ -52,6 +52,18 @@ describe('main.ts runtime wiring (static source assertions)', () => {
     expect(main).toMatch(/contentKey:\s*item\s*=>\s*`\$\{item\._id \?\? ''\}\|\$\{deviceStatusContentSignature\(item\)\}`/);
   });
 
+  it('persists breakers recorded on a 200-with-unusable or stale payload (#315)', () => {
+    // client.fetch() records the failure and returns rather than throwing; the
+    // caller must persist the counters before sleeping, or a restart before
+    // the next open-circuit poll restores 0 and never keeps the breaker shut.
+    expect(main).toMatch(
+      /if \(shape !== 'ok'\) \{[\s\S]*?persistState\(\);[\s\S]*?\} else \{/,
+    );
+    expect(main).toMatch(
+      /if \(transformed\.stale\) \{[\s\S]*?metrics\.setStale\(true\);[\s\S]*?persistState\(\);[\s\S]*?continue;/,
+    );
+  });
+
   it('wires the future-skew clock into metrics, /healthz and the watchdog (#308)', () => {
     expect(main).toMatch(/futureSkewUntilMs:\s*metrics\.getSnapshot\(\)\.readingFutureSkewUntilMs \?\? undefined/);
     expect(main).toContain('metrics.setReadingFutureSkewUntil(nextAge.futureSkewUntilMs ?? null)');

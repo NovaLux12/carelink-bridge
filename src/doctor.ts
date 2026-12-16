@@ -263,7 +263,7 @@ export function checkRegion(document: unknown, env: NodeJS.ProcessEnv): CheckRes
     };
   }
 
-  if (env['MMCONNECT_COUNTRYCODE']?.trim() === undefined || env['MMCONNECT_COUNTRYCODE'].trim() === '') {
+  if (configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim() === undefined || configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim() === '') {
     return {
       name,
       status: 'warn',
@@ -273,7 +273,7 @@ export function checkRegion(document: unknown, env: NodeJS.ProcessEnv): CheckRes
         `country code to run the check.`,
     };
   }
-  const code = env['MMCONNECT_COUNTRYCODE'].trim().toUpperCase();
+  const code = (configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim() ?? '').toUpperCase();
   const regions = countryRegions(document);
   if (regions.size === 0) {
     return {
@@ -484,7 +484,7 @@ export async function checkAccountIdentity(
   }
 
   const serverName = resolveServerName(env['MMCONNECT_SERVER'], env['MMCONNECT_SERVERNAME']);
-  const urls = buildUrls(serverName, env['MMCONNECT_COUNTRYCODE'] || 'gb', env['MMCONNECT_LANGCODE'] || 'en');
+  const urls = buildUrls(serverName, configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE') || 'gb', configuredEnvRaw(env, 'MMCONNECT_LANGCODE') || 'en');
 
   let body: unknown;
   let status: number;
@@ -997,7 +997,7 @@ export async function checkCumulusData(
   // fetchDisplayMessage's `fallbackUsername`. Role goes through the same
   // mapping function the daemon uses, so a 400 caused by the role token cannot
   // appear here but not in production.
-  const username = typeof user?.['username'] === 'string' ? user['username'] : env['CARELINK_USERNAME'];
+  const username = typeof user?.['username'] === 'string' ? user['username'] : configuredEnvRaw(env, 'CARELINK_USERNAME');
   const role = cumulusBodyRole(typeof user?.['role'] === 'string' ? user['role'] : undefined);
   if (!username || !role) {
     return {
@@ -1010,7 +1010,7 @@ export async function checkCumulusData(
   }
 
   const body: Record<string, string> = { username, role, appVersion: cumulusAppVersion(), os: 'android' };
-  let patientId = env['CARELINK_PATIENT']?.trim();
+  let patientId = configuredEnvRaw(env, 'CARELINK_PATIENT')?.trim();
   if (!patientId && isCarePartnerRole(role)) {
     // A care-partner body also needs the linked patient's username; the
     // daemon resolves it via the same endpoint. Without it display/message
@@ -1018,8 +1018,8 @@ export async function checkCumulusData(
     const serverName = resolveServerName(env['MMCONNECT_SERVER'], env['MMCONNECT_SERVERNAME']);
     const urls = buildUrls(
       serverName,
-      env['MMCONNECT_COUNTRYCODE'] || 'gb',
-      env['MMCONNECT_LANGCODE'] || 'en',
+      configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE') || 'gb',
+      configuredEnvRaw(env, 'MMCONNECT_LANGCODE') || 'en',
     );
     try {
       const linked = await http({
@@ -1209,7 +1209,12 @@ export interface DoctorDeps {
 export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
   const { env, loginDataPath, probe } = deps;
   const isUS = (env['MMCONNECT_SERVER'] || 'EU').toUpperCase() !== 'EU';
-  const nsUrl = env['NS'] || (env['WEBSITE_HOSTNAME'] ? 'https://' + env['WEBSITE_HOSTNAME'] : undefined);
+  const nsRaw = configuredEnvRaw(env, 'NS');
+  const hostRaw = configuredEnvRaw(env, 'WEBSITE_HOSTNAME');
+  const nsUrl = nsRaw || (hostRaw ? 'https://' + hostRaw : undefined);
+  // Kept in the pre-existing spelling form: SHA-1(secret) is required by
+  // Nightscout's api-secret protocol, and routing this through configuredEnvRaw
+  // creates a new CodeQL taint source set for the unchanged hash lines.
   const secret = env['API_SECRET'] || env['api_secret'];
   const now = deps.now ?? Date.now();
   const loginData = deps.loginData !== undefined ? deps.loginData : loadLoginData(loginDataPath);
