@@ -148,7 +148,7 @@ chmod 600 .env
 docker run -it --rm --env-file .env \
   -v "$PWD":/data \
   -e CARELINK_LOGINDATA_FILE=/data/logindata.json \
-  ghcr.io/novalux12/carelink-bridge:0.5.9 \
+  ghcr.io/novalux12/carelink-bridge:0.5.10 \
   node dist/login.js
 ```
 
@@ -162,7 +162,7 @@ docker run -d --name carelink-bridge --restart unless-stopped \
   -v "$PWD":/data \
   -e CARELINK_LOGINDATA_FILE=/data/logindata.json \
   -p 127.0.0.1:8081:8081 \
-  ghcr.io/novalux12/carelink-bridge:0.5.9
+  ghcr.io/novalux12/carelink-bridge:0.5.10
 
 curl -s localhost:8081/healthz | jq
 ```
@@ -185,7 +185,7 @@ no callback URL, `dist/main.js` logs what is missing and exits 78 instead of
 waiting at a prompt forever. Both are covered in
 [deploy/README.md](./deploy/README.md#login-npm-run-login).
 
-Pin the tag (`:0.5.9`) rather than using `:latest` — this talks to a
+Pin the tag (`:0.5.10`) rather than using `:latest` — this talks to a
 reverse-engineered vendor API and you want to choose when it changes.
 
 [deploy/README.md](./deploy/README.md) covers the full container options,

@@ -333,11 +333,11 @@ npm run login           # host only; writes ~/carelink-bridge/logindata.json
 #     on a Raspberry Pi). Pin a version rather than `latest` if the deployment
 #     matters to you: `latest` is only ever minted by a release tag, so it does
 #     not move on a manual rebuild, but it does move when the next release is cut.
-docker pull ghcr.io/novalux12/carelink-bridge:0.5.9
+docker pull ghcr.io/novalux12/carelink-bridge:0.5.10
 docker run -d --name carelink-bridge --env-file .env \
   --stop-timeout 90 \
   -e CARELINK_LOGINDATA_FILE=/data/logindata.json -v carelink-data:/data \
-  ghcr.io/novalux12/carelink-bridge:0.5.9
+  ghcr.io/novalux12/carelink-bridge:0.5.10
 #     …or build it locally if you want to run a commit that has no release.
 # docker build -t carelink-bridge .
 # docker run -d --name carelink-bridge --env-file .env \
@@ -385,7 +385,7 @@ docker run -it --rm --env-file .env \
   -e CARELINK_LOGINDATA_FILE=/data/logindata.json \
   -e CARELINK_LOGIN_CALLBACK_URL='com.medtronic.carepartner:/sso?code=…&state=…' \
   -v carelink-data:/data \
-  ghcr.io/novalux12/carelink-bridge:0.5.9 \
+  ghcr.io/novalux12/carelink-bridge:0.5.10 \
   node dist/login.js
 ```
 

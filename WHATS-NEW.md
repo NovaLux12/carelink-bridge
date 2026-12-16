@@ -14,7 +14,86 @@ worked at all, so their entries are short on purpose.
 
 ---
 
-## v0.5.9 — unreleased
+## v0.5.10 — 16 December 2026
+
+A hardening release from three audits of the live 780G bridge. Most of it is
+about the bridge telling you the truth about its own health, and not publishing
+a dose or carb entry twice.
+
+**Do you need to do anything?** No re-login, no config change, no schema
+change. Two things to know: a numeric setting with a typo in it now fails at
+startup instead of being silently reinterpreted, and if you run the Docker
+image with a restart, pass `--stop-timeout 90` so a Nightscout upload in flight
+is not cut off (the compose file already sets it).
+
+### Duplicate rows and treatment identifiers
+
+- **A meal whose bolus arrives on the next poll no longer leaves two carb
+  rows.** The bridge holds a lone meal for one poll; if its bolus turns up, the
+  paired meal bolus is published once. If the meal is older than an hour (a
+  first sighting after a restart), it is published immediately as before so it
+  cannot drain out of CareLink's 24-hour window while waiting.
+- **One bolus has one identifier whichever route delivered it.** The v13 and
+  legacy routes state a plain bolus differently; the identifier now ignores
+  that difference, and floors to the minute so a ±1 s wobble at :30 cannot mint
+  a second id. New events after this upgrade get the new scheme; rows already
+  stored are untouched. Ids before and after will not match.
+
+### The bridge reporting healthy when it was not
+
+- **A frozen payload is now seen as stale.** The v13 route has no device-update
+  timestamp, so the bridge used to call any 200 fresh. It now ages a payload
+  from its newest reading and refuses one that is too old.
+- **A pump clock running fast shows up.** The future-skew signal is now wired
+  into `/healthz`, the metric and the stale watchdog instead of being computed
+  and discarded.
+- **A cold start with no data reports degraded.** With no reading ever stored,
+  `/healthz` no longer says `ok`.
+- **A stale feed warns once, not every poll**, and the data-age watermark now
+  survives a restart so Nightscout being down after a restart is visible.
+- **An expired token is not called a region mismatch** by `doctor --deep`.
+- **A 403 no longer burns refresh-token rotations** — only a 401 rotates; a
+  403 fails fast.
+- **The doctor's cleanup check only passes when the throwaway row is really
+  gone.**
+
+### Alarms, units and times
+
+- **Alarm glucose in the last-alarm field is converted from mmol/L**, on the
+  fresh and refused-payload paths alike.
+- **Ambiguous fall-back times resolve to the earlier instant**, so the repeated
+  hour is not dated an hour into the future.
+- **A payload whose alert threshold is above 40 is decisively mg/dL**, even if
+  most readings are very low.
+- **A v13 marker dated a few minutes after the newest reading is no longer
+  dropped** as future-dated.
+
+### Login and deployment
+
+- **No token, no terminal, no callback URL: the bridge exits 78** with a clear
+  message instead of sitting at a prompt forever. `CARELINK_LOGIN_CALLBACK_URL`
+  makes the login work in two runs with no terminal paste;
+  `CARELINK_LOGINDATA_FILE` lets a container keep the token in a volume.
+- **The Docker path supports a 90-second stop grace** and declares `SIGTERM`,
+  so a mid-upload shutdown does not truncate a treatment write.
+- **Docker is the primary install and `puppeteer-core` is optional** — only
+  the browser login fallback loads it.
+
+### Config and device identity
+
+- **Numeric env vars are strict**: `5m`, `300s`, decimals, negatives or zero
+  fail startup. The deliberate 20 s interval is still accepted.
+- **The device model is read from `modelNumber`/`sensorProductModel` too**, and
+  comma-separated device family lists are understood.
+- **A care-partner account with several linked patients is refused** with a
+  message asking for `CARELINK_PATIENT`, rather than silently fetching the
+  first.
+- **Vendor-supplied URLs must be `https://`**, and `doctor` reads the same env
+  spellings as the daemon.
+
+---
+
+## v0.5.9 — 5 December 2026
 
 Most of this release is one story: **the same thing could be stored twice.** A
 meal and its bolus arriving in different polls, or two boluses in the same
