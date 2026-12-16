@@ -263,11 +263,7 @@ export function checkRegion(document: unknown, env: NodeJS.ProcessEnv): CheckRes
     };
   }
 
-  // Country/language are typed Config fields, loaded through readEnv(), which
-  // accepts the key, its lowercase and CUSTOMCONNSTR_ spellings. Read the same
-  // sources here so doctor does not call a working deployment unset.
-  const rawCountry = configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim();
-  if (rawCountry === undefined || rawCountry === '') {
+  if (configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim() === undefined || configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim() === '') {
     return {
       name,
       status: 'warn',
@@ -277,7 +273,7 @@ export function checkRegion(document: unknown, env: NodeJS.ProcessEnv): CheckRes
         `country code to run the check.`,
     };
   }
-  const code = rawCountry.toUpperCase();
+  const code = (configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE')?.trim() ?? '').toUpperCase();
   const regions = countryRegions(document);
   if (regions.size === 0) {
     return {
@@ -336,9 +332,6 @@ export async function checkNightscout(probe: Probe, baseUrl: string | undefined,
     return [{ name: reachName, status: 'fail', detail: 'No NS URL configured.' }];
   }
   const base = baseUrl.replace(/\/+$/, '');
-  // Nightscout's api-secret protocol is SHA-1(secret) by specification, not a
-  // password hash. CodeQL flags the algorithm; the protocol leaves no choice.
-  // codeql[js/weak-cryptographic-algorithm]
   const hashed = secret ? crypto.createHash('sha1').update(secret).digest('hex') : undefined;
 
   // ⚠ `/api/v1/status.json` is NOT public on a default-install Nightscout.
@@ -491,11 +484,7 @@ export async function checkAccountIdentity(
   }
 
   const serverName = resolveServerName(env['MMCONNECT_SERVER'], env['MMCONNECT_SERVERNAME']);
-  const urls = buildUrls(
-    serverName,
-    configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE') || 'gb',
-    configuredEnvRaw(env, 'MMCONNECT_LANGCODE') || 'en',
-  );
+  const urls = buildUrls(serverName, configuredEnvRaw(env, 'MMCONNECT_COUNTRYCODE') || 'gb', configuredEnvRaw(env, 'MMCONNECT_LANGCODE') || 'en');
 
   let body: unknown;
   let status: number;
@@ -743,9 +732,6 @@ export async function checkNightscoutWrite(
   if (!secret) return { name, status: 'fail', detail: 'No API_SECRET configured, so no write can be attempted.' };
 
   const base = baseUrl.replace(/\/+$/, '');
-  // Nightscout's api-secret protocol is SHA-1(secret) by specification, not a
-  // password hash. CodeQL flags the algorithm; the protocol leaves no choice.
-  // codeql[js/weak-cryptographic-algorithm]
   const headers = { 'api-secret': crypto.createHash('sha1').update(secret).digest('hex') };
   const id = disposableId(now);
   const doc = {
