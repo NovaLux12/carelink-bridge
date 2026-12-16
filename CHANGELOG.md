@@ -12,6 +12,17 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Doc/comment consistency follow-up (2026-12-16)
+
+- **Finish the 401-only refresh comment sweep.** `src/retry-policy.ts`'s header
+  and `docs/adr/0001-status-aware-retry-policy.md` now say 403 is
+  route-not-served and fails fast without rotating, with only the auth path's
+  401 handling separate. The `assertVendorUrl`/`assertVendorHost` doc blocks in
+  `src/vendor-hosts.ts` and the `fetchDisplayMessage` doc block in
+  `src/carelink/cumulus.ts` sit on the functions they document, and the
+  `freshness.ts` clock-pair comment no longer claims `/healthz` covers legacy
+  clock-field skew (it surfaces reading-timestamp skew).
+
 ### Deferral residual fixes (2026-12-15 transform audit)
 
 - **A delayed partner bolus no longer republishes carbs under a second id.**

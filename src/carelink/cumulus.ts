@@ -507,14 +507,15 @@ export function isCarePartnerRole(role: string | undefined): boolean {
   return upper.includes('CARE_PARTNER') || upper.includes('CAREPARTNER');
 }
 
+/** Last linked patient id reported, so the selection warning logs once. */
+let lastReportedLinkedPatientId: string | null = null;
+
 /**
  * Fetch one `display/message` payload.
  *
  * Role is taken from `/users/me`, because the body field must match what
  * CareLink assigned to the account, not a guess from config.
  */
-let lastReportedLinkedPatientId: string | null = null;
-
 export async function fetchDisplayMessage(
   deps: CumulusTransportDeps,
 ): Promise<CareLinkData> {

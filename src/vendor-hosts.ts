@@ -53,15 +53,15 @@ export function isVendorHost(hostname: string): boolean {
 }
 
 /**
- * Throw unless `hostname` is a vendor host.
+ * Throw unless `urlString` is a parseable `https://` URL on a vendor host.
  *
- * @param hostname  the host a credential is about to be sent to
+ * @param urlString the URL a credential is about to be sent to
  * @param where     the call site, so the message names the defect rather than
  *                  the symptom. A credential is about to leave; say which path.
  *
  * Deliberately fatal rather than a warning: silently continuing would send the
- * password/token to the host that was just judged untrustworthy, which is the
- * exact outcome this check exists to prevent.
+ * password/token over cleartext or to the host that was just judged
+ * untrustworthy, which is the exact outcome this check exists to prevent.
  */
 export function assertVendorUrl(urlString: string, where: string): void {
   let url: URL;
@@ -82,6 +82,17 @@ export function assertVendorUrl(urlString: string, where: string): void {
   assertVendorHost(url.hostname, where);
 }
 
+/**
+ * Throw unless `hostname` is a vendor host.
+ *
+ * @param hostname  the host a credential is about to be sent to
+ * @param where     the call site, so the message names the defect rather than
+ *                  the symptom. A credential is about to leave; say which path.
+ *
+ * Deliberately fatal rather than a warning: silently continuing would send the
+ * password/token to the host that was just judged untrustworthy, which is the
+ * exact outcome this check exists to prevent.
+ */
 export function assertVendorHost(hostname: string, where: string): void {
   if (isVendorHost(hostname)) return;
   throw new Error(
