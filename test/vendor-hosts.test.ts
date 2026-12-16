@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isVendorHost, assertVendorHost } from '../src/vendor-hosts.js';
+import { isVendorHost, assertVendorHost, assertVendorUrl } from '../src/vendor-hosts.js';
 
 /**
  * The bridge takes request targets from vendor RESPONSES in three places, and
@@ -69,6 +69,21 @@ describe('isVendorHost() — the hostname allowlist (#259)', () => {
     // would widen the pattern for no measured reason; if one ever does, this is
     // the single place to change, with a test.
     expect(isVendorHost('carelink.minimed.eu.')).toBe(false);
+  });
+});
+
+describe('assertVendorUrl() refuses cleartext and malformed URLs', () => {
+  it('accepts an https URL on a vendor host', () => {
+    expect(() => assertVendorUrl('https://clcloud.minimed.eu/connect/carepartner/v13', 'test')).not.toThrow();
+  });
+
+  it('rejects an http URL even when the hostname is a vendor host', () => {
+    expect(() => assertVendorUrl('http://clcloud.minimed.eu/connect/carepartner/v13', 'test')).toThrow(/https/);
+    expect(() => assertVendorUrl('http://carelink.minimed.eu/patient/users/me', 'test')).toThrow(/https/);
+  });
+
+  it('rejects an unparseable URL', () => {
+    expect(() => assertVendorUrl('not a url', 'test')).toThrow(/unparseable/);
   });
 });
 

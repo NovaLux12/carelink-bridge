@@ -73,6 +73,22 @@ describe('payloadAge() judges a payload by its own clock', () => {
     expect(a.ageMinutes).toBe(-60);
     expect(a.fresh).toBe(false);
   });
+
+  it('ages a v13 display/message payload from its newest reading (no device clock)', () => {
+    const v13 = (readingIso: string) => ({
+      currentServerTime: NOW,
+      sgs: [{ sg: 120, datetime: readingIso }],
+    }) as never;
+    expect(payloadAge(v13('2026-12-02T11:55:00.000Z')).ageMinutes).toBeCloseTo(5, 5);
+    expect(payloadAge(v13('2026-12-02T11:55:00.000Z')).fresh).toBe(true);
+    expect(payloadAge(v13('2026-12-02T09:00:00.000Z')).ageMinutes).toBeCloseTo(180, 5);
+    expect(payloadAge(v13('2026-12-02T09:00:00.000Z')).fresh).toBe(false);
+    // A v13 payload with readings but no currentServerTime is still unageable.
+    expect(payloadAge({ sgs: [{ sg: 120, datetime: '2026-12-02T09:00:00.000Z' }] } as never)).toEqual({
+      ageMinutes: null,
+      fresh: true,
+    });
+  });
 });
 
 describe('fresherPayload() keeps the newest stale payload as a floor', () => {

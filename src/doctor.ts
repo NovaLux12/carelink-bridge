@@ -1018,9 +1018,22 @@ export async function checkCumulusData(
         headers: { Authorization: 'Bearer ' + loginData.access_token, Accept: 'application/json' },
       });
       if (linked.status === 200 && Array.isArray(linked.data)) {
-        const first = linked.data[0] as { username?: unknown } | undefined;
-        if (typeof first?.username === 'string' && first.username.trim() !== '') {
-          patientId = first.username.trim();
+        const usernames = linked.data
+          .map((p) => (p as { username?: unknown } | undefined)?.username)
+          .filter((u): u is string => typeof u === 'string' && u.trim() !== '');
+        if (usernames.length > 1) {
+          return {
+            result: {
+              name,
+              status: 'fail',
+              detail:
+                `This is a care-partner account (role ${role}) with ${usernames.length} linked patients; ` +
+                `the daemon refuses to guess which one to fetch. Set CARELINK_PATIENT to one of: ${usernames.join(', ')}`,
+            },
+          };
+        }
+        if (usernames.length === 1) {
+          patientId = usernames[0].trim();
         }
       }
     } catch {

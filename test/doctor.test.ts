@@ -808,6 +808,20 @@ describe('checkCumulusData()', () => {
     const post = requests.find((r) => r.method === 'POST');
     expect(post?.body).toMatchObject({ role: 'carepartner', patientId: 'linked-patient' });
   });
+
+  it('fails rather than guessing when a care-partner account has multiple linked patients', async () => {
+    const http = vi.fn(async (req: { method: string; url: string }) => {
+      if (req.method === 'GET' && req.url.includes('/m2m/links/patients')) {
+        return { status: 200, data: [{ username: 'child-a' }, { username: 'child-b' }] };
+      }
+      return { status: 200, data: { patientData: payload() } };
+    }) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(
+      http, deepDoc, 'eu', { username: 'carer', role: 'CARE_PARTNER_OUS' }, {}, liveLogin(),
+    );
+    expect(result.status).toBe('fail');
+    expect(result.detail).toMatch(/multiple linked patients|linked patients/i);
+  });
 });
 
 describe('checkNewestSgvAge()', () => {

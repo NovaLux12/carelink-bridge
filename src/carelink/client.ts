@@ -17,7 +17,7 @@ import { incTokenRefresh } from '../metrics.js';
 import { logPayloadCensus } from '../payload-census.js';
 import { assertUserInfoShape } from '../login-errors.js';
 import { payloadAge, fresherPayload } from './freshness.js';
-import { assertVendorHost } from '../vendor-hosts.js';
+import { assertVendorUrl } from '../vendor-hosts.js';
 import { resolveLoginDataFile } from '../data-paths.js';
 import type { CareLinkData, CareLinkUserInfo, CareLinkPatientLink, CareLinkCountrySettings, DiscoverResponse } from '../types/carelink.js';
 
@@ -75,6 +75,7 @@ export class CareLinkClient {
    */
   private pendingRefreshChecked = false;
   private nextScheduledRefresh: number | null = null;
+  private lastReportedLinkedPatient: string | null = null;
 
   constructor(options: CareLinkClientOptions) {
     this.options = options;
@@ -528,8 +529,8 @@ export class CareLinkClient {
       // Validate BEFORE caching: a refused URL left in `cumulusBase` is
       // returned by the cache short-circuit on every later fetch without the
       // guard ever running again.
-      assertVendorHost(
-        new URL(base).hostname,
+      assertVendorUrl(
+        base,
         'discovery document cumulus URL (src/carelink/client.ts)',
       );
       logger.log('Cumulus base URL:', base);
@@ -543,11 +544,22 @@ export class CareLinkClient {
 
     if (!patientId) {
       const patientsResp = await this.axiosInstance.get<CareLinkPatientLink[]>(this.urls.linkedPatients);
-      if (patientsResp.data?.length > 0) {
-        patientId = patientsResp.data[0].username;
-        logger.log('Using linked patient:', patientId);
-      } else {
+      const usernames = (Array.isArray(patientsResp.data) ? patientsResp.data : [])
+        .map((p: CareLinkPatientLink) => p?.username)
+        .filter((u: unknown): u is string => typeof u === 'string' && u.trim() !== '');
+      if (usernames.length === 0) {
         throw new Error('No linked patients found for care partner account');
+      }
+      if (usernames.length > 1) {
+        throw new Error(
+          `Multiple linked patients found (${usernames.length}) for this care-partner account — ` +
+            `refusing to guess which patient to fetch. Set CARELINK_PATIENT to one of: ${usernames.join(', ')}`,
+        );
+      }
+      patientId = usernames[0]!;
+      if (this.lastReportedLinkedPatient !== patientId) {
+        this.lastReportedLinkedPatient = patientId;
+        logger.warn('Using linked patient: ' + patientId, { component: 'fetch' });
       }
     }
 
@@ -929,7 +941,12 @@ export class CareLinkClient {
         // next iteration run authenticate(forceRefresh = true) before
         // another data call. On the last attempt, give up — the
         // refresh-and-retry cycle has already exhausted itself.
-        if (httpStatus === 401 || httpStatus === 403) {
+        if (httpStatus === 401) {
+          // 401 means the token itself was refused; refresh and retry. A 403
+          // is what a Medtronic host answers for a route it does not serve
+          // (urls.ts probe table), so rotating the refresh token there burns
+          // two rotations per poll for an answer about the path, not the
+          // credential. Let decideRetry fail fast on it with the status intact.
           forceRefresh = true;
           if (i === maxRetry) this.throwAndRecord(e);
           continue;
@@ -964,21 +981,18 @@ function sleep(ms: number): Promise<void> {
  * the other (#259).
  */
 function assertEndpointHost(endpoint: string): void {
+  let parsed: URL;
   try {
-    assertVendorHost(
-      new URL(endpoint).hostname,
-      'country settings blePereodicDataEndpoint (src/carelink/client.ts)',
+    parsed = new URL(endpoint);
+  } catch {
+    throw new Error(
+      `Refusing to POST credentials to an unparseable data endpoint "${String(endpoint)}" (country settings).`,
     );
-  } catch (e) {
-    // A malformed URL is also a refusal — but `new URL` throwing would hide
-    // that behind a TypeError, so say plainly what happened.
-    if (e instanceof TypeError) {
-      throw new Error(
-        `Refusing to POST credentials to an unparseable data endpoint "${String(endpoint)}" (country settings).`,
-      );
-    }
-    throw e;
   }
+  assertVendorUrl(
+    parsed.toString(),
+    'country settings blePereodicDataEndpoint (src/carelink/client.ts)',
+  );
 }
 
 /**

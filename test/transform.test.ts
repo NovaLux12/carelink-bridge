@@ -71,6 +71,22 @@ describe('transform()', () => {
     ).toBeGreaterThan(0);
   });
 
+  it('refuses a frozen v13 payload aged from its newest reading (#338)', () => {
+    const now = Date.parse('2026-12-15T12:00:00Z');
+    const v13 = (readingIso: string) => ({
+      currentServerTime: now,
+      sgs: [{ sg: 120, datetime: readingIso, version: 1, timeChange: false, kind: 'SG' }],
+    }) as unknown as CareLinkData;
+
+    const stale = transform(v13('2026-12-15T09:00:00.000Z'));
+    expect(stale.stale).toBe(true);
+    expect(stale.entries).toHaveLength(0);
+
+    const fresh = transform(v13('2026-12-15T11:55:00.000Z'));
+    expect(fresh.stale).not.toBe(true);
+    expect(fresh.entries).toHaveLength(1);
+  });
+
   describe('active insulin', () => {
     it('should include active insulin', () => {
       const pumpStatus = transform(

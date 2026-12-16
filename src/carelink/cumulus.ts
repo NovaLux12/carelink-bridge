@@ -513,6 +513,8 @@ export function isCarePartnerRole(role: string | undefined): boolean {
  * Role is taken from `/users/me`, because the body field must match what
  * CareLink assigned to the account, not a guess from config.
  */
+let lastReportedLinkedPatientId: string | null = null;
+
 export async function fetchDisplayMessage(
   deps: CumulusTransportDeps,
 ): Promise<CareLinkData> {
@@ -539,7 +541,20 @@ export async function fetchDisplayMessage(
   let patientId = deps.patientId;
   if (isCarePartner && !patientId && deps.getLinkedPatients) {
     const patients = await deps.getLinkedPatients();
-    patientId = patients?.[0]?.username;
+    const usernames = (patients ?? [])
+      .map((p) => p?.username)
+      .filter((u: unknown): u is string => typeof u === 'string' && u.trim() !== '');
+    if (usernames.length > 1) {
+      throw new Error(
+        `display/message: multiple linked patients found (${usernames.length}) — refusing to guess ` +
+          `which patient to fetch. Set CARELINK_PATIENT to one of: ${usernames.join(', ')}`,
+      );
+    }
+    patientId = usernames[0];
+    if (patientId && lastReportedLinkedPatientId !== patientId) {
+      lastReportedLinkedPatientId = patientId;
+      logger.warn('display/message using linked patient: ' + patientId, { component: 'fetch' });
+    }
   }
 
   const body: Record<string, string> = {
