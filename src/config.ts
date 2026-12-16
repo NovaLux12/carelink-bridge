@@ -38,10 +38,21 @@ function readEnvBool(key: string, defaultVal: boolean): boolean {
   return Boolean(val);
 }
 
-function readEnvInt(key: string, defaultVal: number): number {
-  const val = readEnvString(key, String(defaultVal));
-  const parsed = parseInt(val!, 10);
-  return Number.isNaN(parsed) ? defaultVal : parsed;
+function readEnvInt(key: string, defaultVal: number, min: number, max?: number): number {
+  const val = readEnvString(key);
+  if (val === undefined) return defaultVal;
+  const trimmed = val.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid ${key}: expected a whole number (no suffix/decimals), got ${JSON.stringify(val)}`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || (max !== undefined && parsed > max)) {
+    const bound = max !== undefined ? `between ${min} and ${max}` : `at least ${min}`;
+    throw new Error(`Invalid ${key}: must be ${bound}, got ${JSON.stringify(val)}`);
+  }
+  return parsed;
 }
 
 export function loadConfig(): Config {
@@ -65,7 +76,7 @@ export function loadConfig(): Config {
     nsHost: readEnvString('WEBSITE_HOSTNAME'),
     nsBaseUrl: readEnvString('NS'),
     nsSecret,
-    interval: readEnvInt('CARELINK_INTERVAL', defaultIntervalSeconds) * 1000,
+    interval: readEnvInt('CARELINK_INTERVAL', defaultIntervalSeconds, 60) * 1000,
     // 288 = a full 24 h of 5-minute readings, i.e. CareLink's entire rolling
     // window. The limit is applied as a SLICE before the recency filter exists
     // (transform/index.ts), so anything it discards is unrecoverable — a low
@@ -74,17 +85,17 @@ export function loadConfig(): Config {
     // It defaulted to 24 (2 h) while the live deployment sets 288 explicitly.
     // That made a fresh deploy — or a restored backup that lost `.env` — quietly
     // drop 22 of every 24 hours the source had offered (#247).
-    sgvLimit: readEnvInt('CARELINK_SGV_LIMIT', 288),
+    sgvLimit: readEnvInt('CARELINK_SGV_LIMIT', 288, 1),
     verbose: !readEnvBool('CARELINK_QUIET', true),
     logFormat,
     patientId: readEnvString('CARELINK_PATIENT'),
     countryCode: readEnvString('MMCONNECT_COUNTRYCODE', 'gb')!,
     language: readEnvString('MMCONNECT_LANGCODE', 'en')!,
-    staleThresholdMs: readEnvInt('CARELINK_STALE_THRESHOLD_MINUTES', defaultStaleThresholdMinutes) * 60 * 1000,
+    staleThresholdMs: readEnvInt('CARELINK_STALE_THRESHOLD_MINUTES', defaultStaleThresholdMinutes, 1) * 60 * 1000,
     staleWebhookUrl: readEnvString('STALE_WEBHOOK_URL'),
     stateFile: readEnvString('CARELINK_STATE_FILE'),
-    circuitThreshold: readEnvInt('CARELINK_CIRCUIT_THRESHOLD', 5),
-    circuitCooldownMs: readEnvInt('CARELINK_CIRCUIT_COOLDOWN_S', 60) * 1000,
-    metricsPort: readEnvInt('CARELINK_METRICS_PORT', 0),
+    circuitThreshold: readEnvInt('CARELINK_CIRCUIT_THRESHOLD', 5, 1),
+    circuitCooldownMs: readEnvInt('CARELINK_CIRCUIT_COOLDOWN_S', 60, 1) * 1000,
+    metricsPort: readEnvInt('CARELINK_METRICS_PORT', 0, 0, 65535),
   };
 }

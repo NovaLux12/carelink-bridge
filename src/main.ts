@@ -169,6 +169,7 @@ function checkStale(): void {
     Date.now(),
     config.staleThresholdMs,
     metrics.getSnapshot().newestReadingTimestampMs,
+    metrics.readingFutureSkewMs(),
   );
   if (decision.stale === null) return;
 
@@ -533,10 +534,17 @@ async function requestLoop(): Promise<void> {
           // src/data-age.ts for why: setting it before the upload made a
           // Nightscout rejecting every write read as a perfectly fresh feed.
           const nextAge = advanceDataAge(
-            { newestAcceptedReadingMs: metrics.getSnapshot().newestReadingTimestampMs },
+            {
+              newestAcceptedReadingMs: metrics.getSnapshot().newestReadingTimestampMs,
+              futureSkewUntilMs: metrics.getSnapshot().readingFutureSkewUntilMs ?? undefined,
+            },
             acceptedSgvs,
             true,
           );
+          // #308: the extracted clock reports future skew separately; without
+          // this wiring the gauge stayed 0, /healthz stayed ok and the watchdog
+          // never saw futureDated even though advanceDataAge computed it.
+          metrics.setReadingFutureSkewUntil(nextAge.futureSkewUntilMs ?? null);
           if (nextAge.newestAcceptedReadingMs !== null) {
             metrics.setNewestReading(nextAge.newestAcceptedReadingMs);
             // Persist the watermark now that an upload actually advanced it,
