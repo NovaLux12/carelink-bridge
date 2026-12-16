@@ -108,7 +108,6 @@ describe('numeric env parsing is strict and bounded', () => {
     ['CARELINK_INTERVAL', 'not-a-number'],
     ['CARELINK_INTERVAL', '-5'],
     ['CARELINK_INTERVAL', '0'],
-    ['CARELINK_INTERVAL', '59'],
     ['CARELINK_STALE_THRESHOLD_MINUTES', '0'],
     ['CARELINK_STALE_THRESHOLD_MINUTES', '-15'],
     ['CARELINK_SGV_LIMIT', '0'],
@@ -135,6 +134,11 @@ describe('numeric env parsing is strict and bounded', () => {
     expect(c.circuitThreshold).toBe(1);
     expect(c.circuitCooldownMs).toBe(1000);
     expect(c.metricsPort).toBe(8081);
+  });
+
+  it('preserves a positive short interval such as the live 20 s tuning', () => {
+    process.env['CARELINK_INTERVAL'] = '20';
+    expect(loadConfig().interval).toBe(20_000);
   });
 });
 

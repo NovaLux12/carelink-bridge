@@ -35,9 +35,11 @@ record, not reconstructed.
   SIGKILL a 30 s Nightscout POST mid-upload, reintroducing #317 truncation.
 - **Numeric env vars are parsed strictly with bounds.** `CARELINK_INTERVAL=5m`
   (or `300s`, decimals, negatives, zero) now fails startup instead of silently
-  becoming 5 s / 300 s / spinning the loop; `CARELINK_STALE_THRESHOLD_MINUTES`,
-  `CARELINK_SGV_LIMIT`, `CARELINK_CIRCUIT_THRESHOLD`,
-  `CARELINK_CIRCUIT_COOLDOWN_S` and `CARELINK_METRICS_PORT` are validated too.
+  becoming 5 s / 300 s / spinning the loop; any positive whole number is still
+  accepted (the live deployment's deliberate 20 s interval is preserved).
+  `CARELINK_STALE_THRESHOLD_MINUTES`, `CARELINK_SGV_LIMIT`,
+  `CARELINK_CIRCUIT_THRESHOLD`, `CARELINK_CIRCUIT_COOLDOWN_S` and
+  `CARELINK_METRICS_PORT` are validated too.
 - **`doctor --write-test` only reports cleanup verified gone when the
   confirmation GET returns an array.** An object, HTML page, string or null
   body now fails the check and names the throwaway row id, matching the

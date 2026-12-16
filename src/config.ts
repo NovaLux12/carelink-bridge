@@ -76,7 +76,9 @@ export function loadConfig(): Config {
     nsHost: readEnvString('WEBSITE_HOSTNAME'),
     nsBaseUrl: readEnvString('NS'),
     nsSecret,
-    interval: readEnvInt('CARELINK_INTERVAL', defaultIntervalSeconds, 60) * 1000,
+    // Any positive whole number is allowed: the live deployment uses 20 s
+    // (a deliberate short interval), so only zero/negative/typo values fail.
+    interval: readEnvInt('CARELINK_INTERVAL', defaultIntervalSeconds, 1) * 1000,
     // 288 = a full 24 h of 5-minute readings, i.e. CareLink's entire rolling
     // window. The limit is applied as a SLICE before the recency filter exists
     // (transform/index.ts), so anything it discards is unrecoverable — a low
