@@ -147,6 +147,12 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
   const thresholdMs = status.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
   const fetchAgeMs =
     status.lastSuccessTimestamp === null ? null : Math.max(0, nowMs - status.lastSuccessTimestamp);
+  // Distinguish an old caller that omits `newestReadingTimestamp` altogether
+  // (pre-#236 fallback: judge the fetch clock alone) from main.ts explicitly
+  // passing null ("the bridge holds no accepted reading"). The latter must not
+  // report ok with a fresh fetch clock: on a cold start where every Nightscout
+  // write is rejected, polling succeeds forever while no glucose is stored.
+  const readingExplicitlyMissing = status.newestReadingTimestamp === null;
   const readingAgeMs =
     status.newestReadingTimestamp === null || status.newestReadingTimestamp === undefined
       ? null
@@ -155,7 +161,11 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
   // CareLink can answer 200 with a payload that has gained no new slot, and
   // polling success must not be mistaken for data arriving.
   const ageMs =
-    fetchAgeMs === null ? null : readingAgeMs === null ? fetchAgeMs : Math.max(fetchAgeMs, readingAgeMs);
+    fetchAgeMs === null || readingExplicitlyMissing
+      ? null
+      : readingAgeMs === null
+        ? fetchAgeMs
+        : Math.max(fetchAgeMs, readingAgeMs);
 
   /**
    * ⚠ A future-dated reading must not read as `ok` (#308, second half).

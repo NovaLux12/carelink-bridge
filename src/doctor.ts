@@ -806,14 +806,24 @@ export async function checkNightscoutWrite(
     );
   }
 
-  // 4. Confirm the delete actually removed THAT row.
+  // 4. Confirm the delete actually removed THAT row. An unreadable 200 (proxy
+  // object, HTML page, null body) is NOT evidence the row is gone: report it
+  // as unconfirmed and name the id, exactly as the read-back step does.
   try {
     const { data } = await http({
       method: 'GET',
       url: `${base}/api/v1/devicestatus.json?find%5B_id%5D=${id}`,
       headers,
     });
-    if (Array.isArray(data) && data.length > 0) {
+    if (!Array.isArray(data)) {
+      const shape = data === null ? 'null' : typeof data === 'object' ? 'an object' : typeof data;
+      return fail(
+        `Could not confirm the delete of ${id}: the confirmation GET returned ${shape} instead of an array. ` +
+          `A throwaway devicestatus row (${id}, device "carelink-bridge-doctor") may still be in Nightscout — ` +
+          `check and delete it by id.`,
+      );
+    }
+    if (data.length > 0) {
       return fail(
         `DELETE reported success but ${id} is still readable — the row was not removed. ` +
           `Delete it by id in Nightscout.`,
