@@ -253,6 +253,12 @@ describe('persistent-state', () => {
     expect(loadPersistentState(file)).toEqual(defaultState());
     fs.writeFileSync(file, JSON.stringify({ version: 1, consecutiveFailures: 'three' }));
     expect(loadPersistentState(file)).toEqual(defaultState());
+    // Complete, well-shaped files with an out-of-range version must still be
+    // rejected by the version bound (not merely by missing fields).
+    fs.writeFileSync(file, JSON.stringify({ ...defaultState(), version: 999 }));
+    expect(loadPersistentState(file)).toEqual(defaultState());
+    fs.writeFileSync(file, JSON.stringify({ ...defaultState(), version: 0 }));
+    expect(loadPersistentState(file)).toEqual(defaultState());
   });
 
   it('leaves no .tmp sidecar after save', () => {

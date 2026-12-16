@@ -413,6 +413,12 @@ describe('assertUserInfoShape — the /patient/users/me failure mode', () => {
     );
   });
 
+  it('throws for an error envelope whose role is whitespace-only', () => {
+    expect(() => assertUserInfoShape({ role: '   ', error: { type: 'InvalidToken' } }, ctx)).toThrow(
+      UnexpectedUserInfoError,
+    );
+  });
+
   it.each([
     ['an HTML body', '<html>gateway</html>', /a string/],
     ['an array', [{ username: 'u' }], /an array of 1 element/],

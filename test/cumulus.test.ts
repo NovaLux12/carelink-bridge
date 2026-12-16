@@ -450,6 +450,16 @@ describe('CumulusUpgradeRequiredError (non-206 upgrade wording)', () => {
       expect((e as Error).message).toMatch(/204/);
     }
   });
+
+  it('explains 204 by its STATUS even when axios supplies a non-null body', () => {
+    // Axios often gives '' or {patientData:null} for a 204. The status-only
+    // guard must still name the wrong-role/patientId diagnosis rather than
+    // leaking an empty payload downstream.
+    for (const body of ['', { patientData: null }]) {
+      expect(() => unwrapDisplayMessage(body, 204)).toThrow(CumulusHttpError);
+      expect(() => unwrapDisplayMessage(body, 204)).toThrow(/204.*wrong role/i);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

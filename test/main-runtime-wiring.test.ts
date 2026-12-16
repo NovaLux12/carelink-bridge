@@ -47,4 +47,8 @@ describe('main.ts runtime wiring (static source assertions)', () => {
     expect(main).toContain('Array.isArray(persisted.knownUnpairedIds)');
     expect(main).toContain('let knownUnpairedIds: string[]');
   });
+
+  it('feeds devicestatus content changes into the recency filter (#320)', () => {
+    expect(main).toMatch(/contentKey:\s*item\s*=>\s*`\$\{item\._id \?\? ''\}\|\$\{deviceStatusContentSignature\(item\)\}`/);
+  });
 });

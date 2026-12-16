@@ -35,6 +35,17 @@ record, not reconstructed.
   documented as normalised but left at its raw value (e.g. 3.4 instead of 61)
   on genuine mmol payloads.
 
+### Test coverage hardening (2026-12-15 audit)
+
+- **Pinned treatment-identity sha1 vectors** so a hash/scheme change cannot
+  silently re-mint stored treatment rows; added the legacy MEAL `value`
+  fallback test, a real two-object additive MEAL test, the
+  `carelink_last_success_timestamp_seconds` metric test, a configured
+  `/healthz` threshold test, a 204-with-body test, whitespace-role rejection,
+  complete-file version bounds for persistent state, SHA-1 api-secret header
+  assertions on the doctor write path, and a static guard that `main.ts` feeds
+  devicestatus content changes into the recency filter.
+
 ### Runtime/doctor/config reliability fixes (2026-12-15 audit)
 
 - **A stale feed now alerts once, not every poll, and the data-age watermark
