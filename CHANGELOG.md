@@ -12,6 +12,17 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.5.10] — 2026-12-16
+
+A hardening release from three independent audits of the live 780G bridge and
+the research findings through 2026-12-15. Twenty commits since v0.5.9.
+
+**No breaking changes to configuration.** No re-login, no schema change. One
+behaviour a care-partner account will notice: `display/message` now uses the
+lowercase `carepartner` role token the route actually accepts.
+
 ### Doc/comment consistency follow-up (2026-12-16)
 
 - **Finish the 401-only refresh comment sweep.** `src/retry-policy.ts`'s header
@@ -2409,7 +2420,8 @@ Carried in this repository's git history from
 - **2026-02-13** — Initial upstream implementation: CareLink mobile-app OAuth
   (three-strategy login), pump/CGM fetch, Nightscout transform and upload.
 
-[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.9...HEAD
+[Unreleased]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.10...HEAD
+[0.5.10]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.9...v0.5.10
 [0.5.9]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/NovaLux12/carelink-bridge/compare/v0.5.6...v0.5.7

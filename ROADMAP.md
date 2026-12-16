@@ -20,7 +20,7 @@ Each phase below has the same shape:
    "blocked" should name the specific thing that's missing.
 6. **Tracking** — the GitHub issue and any workboard card.
 
-## Phase status (2026-12-04)
+## Phase status (2026-12-16)
 
 **"Shipped" in this table means a tag and a release exist.** That distinction
 had to be drawn on 2026-11-12 because it had stopped being true: v0.3.0 was
@@ -29,8 +29,8 @@ marked shipped with a date while no such tag existed anywhere, so
 now closed** — `v0.3.0` was tagged and released on 2026-11-12, `v0.3.1`
 followed the same day, `v0.4.0`/`v0.4.1` on 2026-11-14, `v0.4.2` on
 2026-11-15, and `v0.5.0` on 2026-11-29. `v0.5.1`–`v0.5.8` followed between
-2026-11-29 and 2026-12-03. **`v0.5.9` is on `main` but NOT yet tagged** — the
-code is merged, the release is not cut. `package.json` reads `0.5.9`.
+2026-11-29 and 2026-12-03, `v0.5.9` on 2026-12-05, and `v0.5.10` on
+2026-12-16. `package.json` reads `0.5.10`.
 
 | Phase | Code on `main` | Tag / release | Notes |
 |-------|---------------|---------------|-------|
@@ -63,7 +63,8 @@ on `devicestatus.carelink.bgTargets` (#148), `relativeOffset` consumed (#147), a
 | v0.5.6 | ✅ | **v0.5.6** (2026-11-30) | CI only: the macOS leg moves to tag pushes, because GitHub's macOS arm64 runners could not be acquired at all (three attempts, zero steps, ~54 min). No code change — this release verifies the new gate. |
 | v0.5.8 | ✅ | **v0.5.8** (2026-12-03) | A full audit of the data, duplication, reliability, observability, security and test surfaces: 25 fixes, 1,079-test suite. The three that changed what the bridge does with your data are the mmol/mg-dL unit decision (#238), marker timestamps that were an hour early (#251), and a frozen HTTP 200 that ended the carepartner endpoint search (#295). Also adds `docs/OPERATIONS.md`, a duplicate detector, and release tooling that refuses to run until the changelog section exists. |
 | v0.5.7 | ✅ | **v0.5.7** (2026-11-30) | A constant payload offset (`GMT+00:00`) could override a configured IANA zone, dating readings an hour wrong through BST without any error. Now a constant loses to `CARELINK_ASSUME_TIMEZONE`; a payload *IANA* zone still wins. 957-test suite. |
-| v0.5.9 | 🟡 | **v0.5.9** (not yet tagged) | One defect with many faces: a treatment's identifier was derived from how it happened to be assembled on a given poll, so a meal and its bolus arriving in different polls, or two boluses in the same minute, could each be stored twice under two ids. The identifier is now intrinsic to the marker (`minute \| marker.type \| content \| ordinal`), which also closes the window-drain renumbering. Forward-only: bolus ids are not recomputable from stored rows, so existing rows are left alone rather than deleted or duplicated (91% of a live window was that class). Plus nine poll-loop defects including a data-age gauge that a future-dated reading could pin at zero, alarms swallowed with the stale readings they arrived with, and the release-please manifest sitting a release behind. All 20 workflow actions SHA-pinned, `release.yml` split so no write token reaches a job that runs `npm ci`, and a weekly drift workflow so the docs cannot rot unseen. 1,272-test suite. |
+| v0.5.9 | ✅ | **v0.5.9** (2026-12-05) | One defect with many faces: a treatment's identifier was derived from how it happened to be assembled on a given poll, so a meal and its bolus arriving in different polls, or two boluses in the same minute, could each be stored twice under two ids. The identifier is now intrinsic to the marker (`minute \| marker.type \| content \| ordinal`), which also closes the window-drain renumbering. Forward-only: bolus ids are not recomputable from stored rows, so existing rows are left alone rather than deleted or duplicated (91% of a live window was that class). Plus nine poll-loop defects including a data-age gauge that a future-dated reading could pin at zero, alarms swallowed with the stale readings they arrived with, and the release-please manifest sitting a release behind. All 20 workflow actions SHA-pinned, `release.yml` split so no write token reaches a job that runs `npm ci`, and a weekly drift workflow so the docs cannot rot unseen. 1,272-test suite. |
+| v0.5.10 | ✅ | **v0.5.10** (2026-12-16) | Hardening from three independent audits and the 2026-12-05..15 research findings; 20 commits. Treatment identity is now route-blind and jitter-proof (#346, ADR 0015); an unpaired meal whose bolus arrives next poll is held and reconciled instead of publishing a second carb row (#358/#364). Data-path: frozen v13 payloads aged from their newest reading, 403 no longer burns refresh rotations, care-partner `display/message` uses the lowercase `carepartner` role token, multiple linked patients refused, vendor URLs must be https. Runtime: future-skew wired to `/healthz` and the watchdog, stale alerter fires once and its watermark survives restarts, cold start reports degraded, numeric env vars strict, Docker stop grace 90 s. Login: non-TTY failure exits 78; `CARELINK_LOGINDATA_FILE` and `CARELINK_LOGIN_CALLBACK_URL` support. Time/unit: ambiguous fall-back resolves to the earlier instant, alert threshold above 40 proves mg/dL, `last_alarm.sg` converted on both paths. 1,447-test suite. |
 | v0.6.0 | ⬜ | — | **Distribution** (was the original v0.5.0 scope). systemd unit (v0.1.3),
 `Dockerfile` (#61), published multi-arch image (#142/#155), working single-file bundle
 (#162/#167), and the SEA question answered (#176: works, but needs Node ≥ 25.5). Remaining:

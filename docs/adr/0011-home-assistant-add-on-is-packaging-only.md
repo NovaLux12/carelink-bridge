@@ -109,7 +109,7 @@ rather than kept "just in case".
 ## Amendment — 2026-12-04
 
 The `FROM` tag quoted at :33 and :49 was the release current when this decision
-was written. The pin has since moved with each release and reads `0.5.9` in
+was written. The pin has since moved with each release and reads `0.5.10` in
 `carelink_bridge/Dockerfile`. The decision is unchanged and does not depend on
 the tag: this add-on is packaging only, and all bridge code lives in the base
 image it inherits.
