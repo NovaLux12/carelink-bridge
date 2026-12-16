@@ -61,9 +61,10 @@ describe('payloadAge() judges a payload by its own clock', () => {
     expect(payloadAge(undefined).fresh).toBe(true);
   });
 
-  it('does not read a device clock running FAST as maximally fresh', () => {
-    // A negative age is a clock problem. Clamping to 0 would make a skewed
-    // payload look perfectly fresh; the magnitude is what matters.
+  it('keeps the raw negative age for a clock running FAST, without treating it as staleness', () => {
+    // A negative age is a future-skew clock, not staleness: the transform's
+    // recency gate is one-sided and /healthz reports future skew as degraded.
+    // Clamping to 0 would hide the skew; the magnitude is still reported raw.
     const ahead = {
       currentServerTime: NOW,
       lastMedicalDeviceDataUpdateServerTime: NOW + 60 * 60_000,
@@ -71,7 +72,41 @@ describe('payloadAge() judges a payload by its own clock', () => {
     } as never;
     const a = payloadAge(ahead);
     expect(a.ageMinutes).toBe(-60);
-    expect(a.fresh).toBe(false);
+    expect(a.fresh).toBe(true);
+  });
+
+  it('ages a v13 display/message payload from its newest reading (no device clock)', () => {
+    const v13 = (readingIso: string) => ({
+      currentServerTime: NOW,
+      sgs: [{ sg: 120, datetime: readingIso }],
+    }) as never;
+    expect(payloadAge(v13('2026-12-02T11:55:00.000Z')).ageMinutes).toBeCloseTo(5, 5);
+    expect(payloadAge(v13('2026-12-02T11:55:00.000Z')).fresh).toBe(true);
+    expect(payloadAge(v13('2026-12-02T09:00:00.000Z')).ageMinutes).toBeCloseTo(180, 5);
+    expect(payloadAge(v13('2026-12-02T09:00:00.000Z')).fresh).toBe(false);
+    // A future-dated v13 reading matches the transform's one-sided rule: fresh
+    // at the fetch layer (raw negative age), degraded via the future-skew gauge.
+    const future = payloadAge(v13('2026-12-02T12:30:00.000Z'));
+    expect(future.ageMinutes).toBe(-30);
+    expect(future.fresh).toBe(true);
+    // A v13 payload with readings but no currentServerTime is still unageable.
+    expect(payloadAge({ sgs: [{ sg: 120, datetime: '2026-12-02T09:00:00.000Z' }] } as never)).toEqual({
+      ageMinutes: null,
+      fresh: true,
+    });
+  });
+
+  it('does not apply the v13 reading fallback to a legacy half-clock payload', () => {
+    // sMedicalDeviceTime present, no lastMedicalDeviceDataUpdateServerTime:
+    // reading times on this shape need the pump offset, so measuring them
+    // against currentServerTime would fabricate a 10-hour stale verdict and
+    // feed the circuit breaker on a healthy legacy poll.
+    const halfClock = {
+      currentServerTime: NOW,
+      sMedicalDeviceTime: 'Dec 2, 2026 02:00:00',
+      sgs: [{ sg: 120, datetime: '2026-12-02T02:00:00.000Z' }],
+    } as never;
+    expect(payloadAge(halfClock)).toEqual({ ageMinutes: null, fresh: true });
   });
 });
 

@@ -89,6 +89,42 @@ record, not reconstructed.
   documented as normalised but left at its raw value (e.g. 3.4 instead of 61)
   on genuine mmol payloads.
 
+### Data-path and transport safety (2026-12-15 audit 2)
+
+- **Frozen v13 `display/message` payloads are now aged from their newest
+  reading.** v13 omits `lastMedicalDeviceDataUpdateServerTime`, so `payloadAge()`
+  and `transform()` used to call every sgs-only 200 fresh — a three-hour-old
+  payload logged `Success!` and never pressured the breaker. Both now age the
+  newest reading against `currentServerTime` when the legacy clock pair is
+  absent; a frozen payload is refused and counted as a failed fetch. The
+  fallback is skipped when `sMedicalDeviceTime` is present because that legacy
+  reading time needs the pump offset.
+- **Fetch-layer freshness now uses the transform's one-sided rule for future
+  skew.** A negative age (device clock or reading timestamp ahead of
+  `currentServerTime`) is reported raw but is not treated as staleness, so a
+  fast pump clock cannot count failed fetches toward the breaker while the
+  transform publishes the same payload; `/healthz` remains the future-skew
+  signal. Tests pin the one-sided rule and the legacy half-clock shape
+  (`sMedicalDeviceTime` present, no device-update clock) on both layers.
+- **`last_alarm.sg` is converted to mg/dL on the refused-payload path too.**
+  The mmol→mg/dL conversion moved into `evaluateLastAlarm()` via a caller
+  normaliser, so `alarmOnRefusedPayload()` / `alarmOnlyDeviceStatus()` publish
+  the same 61 mg/dL as the fresh `deviceStatusEntry()` instead of raw 3.4.
+- **A 403 no longer burns refresh-token rotations.** CareLink answers 403 for a
+  route a host does not serve (`urls.ts` probe table); only 401 now forces a
+  token refresh, while 403 fails fast with its status preserved instead of
+  rotating twice per poll.
+- **A care-partner account with several linked patients is refused instead of
+  fetching patient[0].** Both the legacy and `display/message` paths (and doctor
+  deep) now fail with a message naming the usernames and asking for
+  `CARELINK_PATIENT`; a single selected patient is reported once via a visible
+  warning rather than only the quiet-gated verbose log.
+- **Vendor-supplied URLs must be `https://` as well as on a vendor hostname.**
+  `assertVendorUrl()` rejects cleartext `http://` discovery/Cumulus and BLE
+  endpoints before any Bearer token or username is sent.
+- **Tightened tests** for the v13 stale payload client accounting, mmol alarm on
+  both paths, 403 no-refresh, https guards, and multi-patient refusal.
+
 ### Runtime wiring and doctor env agreement (2026-12-15 audit)
 
 - **Breaker failures from 200-with-unusable/stale payloads are persisted

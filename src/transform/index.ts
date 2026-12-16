@@ -46,7 +46,7 @@ type DeviceStatusWithDrift = NightscoutDeviceStatus & {
  */
 export const STALE_DATA_THRESHOLD_MINUTES = 20;
 
-const MMOL_L_TO_MGDL = 18.0182;
+export const MMOL_L_TO_MGDL = 18.0182;
 
 /**
  * Highest value accepted as a blood glucose, in mg/dL.
@@ -81,7 +81,7 @@ const MAX_SG_MGDL = 1000;
  * whose own low limit exceeds any survivable mmol/L value is mg/dL wearing
  * the wrong label.
  */
-function isMmolL(data: CareLinkData): boolean {
+export function isMmolL(data: CareLinkData): boolean {
   const u = (data.bgunits ?? data.bgUnits ?? '').toUpperCase();
   const declaredMmol = u === 'MMOL_L' || u === 'MMOL/L' || u === 'MMOL';
   if (!declaredMmol) return false;
@@ -953,14 +953,12 @@ function deviceStatusEntry(
   // Compute lastAlarm annotation + side-effect log once per transform call.
   // Both branches (GUARDIAN, pump) attach the same annotation. NEVER
   // publishes to /api/v1/treatments.json — see src/last-alarm.ts.
-  const lastAlarmEval = evaluateLastAlarm(data.lastAlarm, data);
+  const lastAlarmEval = evaluateLastAlarm(
+    data.lastAlarm,
+    data,
+    isMmolL(data) ? (sg) => Math.round(sg * MMOL_L_TO_MGDL) : undefined,
+  );
   if (lastAlarmEval) {
-    // The alarm glucose is in the payload's own unit, as the type documents
-    // "normalised to mg/dL". Convert it with the same guarded unit decision
-    // the readings and marker glucose use.
-    if (isMmolL(data) && lastAlarmEval.annotation.sg !== undefined) {
-      lastAlarmEval.annotation.sg = Math.round(lastAlarmEval.annotation.sg * MMOL_L_TO_MGDL);
-    }
     logLastAlarm(lastAlarmEval); // priority-1 codes always warn
   }
   const lastAlarm: NightscoutLastAlarmAnnotation | undefined =
@@ -1706,13 +1704,26 @@ export function transform(
     typeof data.currentServerTime === 'number' && Number.isFinite(data.currentServerTime)
       ? data.currentServerTime
       : undefined;
-  if (
-    typeof serverNow === 'number' &&
-    typeof data.lastMedicalDeviceDataUpdateServerTime === 'number'
-  ) {
-    const recency =
-      (serverNow - data.lastMedicalDeviceDataUpdateServerTime) / (60 * 1000);
-
+  let recency: number | undefined;
+  if (typeof serverNow === 'number') {
+    if (
+      typeof data.lastMedicalDeviceDataUpdateServerTime === 'number' &&
+      Number.isFinite(data.lastMedicalDeviceDataUpdateServerTime)
+    ) {
+      recency = (serverNow - data.lastMedicalDeviceDataUpdateServerTime) / (60 * 1000);
+    } else if (!data.sMedicalDeviceTime) {
+      // v13 display/message omits the device clock pair but carries reading
+      // times. Age the payload from the newest reading so a frozen v13 payload
+      // is refused like a frozen legacy one (#338). A payload carrying
+      // `sMedicalDeviceTime` needs the pump offset to date its readings; leave
+      // that legacy half-present shape to the existing skip.
+      const newestReading = newestReadingTime(data);
+      if (Number.isFinite(newestReading)) {
+        recency = (serverNow - newestReading) / (60 * 1000);
+      }
+    }
+  }
+  if (recency !== undefined) {
     if (recency > STALE_DATA_THRESHOLD_MINUTES) {
       // WARN, not log. At the default CARELINK_QUIET=true, logger.log emits
       // nothing, so this — the one condition the stale watchdog exists to catch
@@ -1720,7 +1731,7 @@ export function transform(
       // can refuse to count it as a healthy fetch.
       logger.warn(
         'Stale CareLink data: ' + recency.toFixed(2) + ' minutes old (> ' +
-          STALE_DATA_THRESHOLD_MINUTES + ' min) — payload refused',
+        STALE_DATA_THRESHOLD_MINUTES + ' min) — payload refused',
         { component: 'transform', staleMinutes: Number(recency.toFixed(2)) },
       );
       return {

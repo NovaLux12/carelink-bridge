@@ -222,4 +222,126 @@ describe('transport hardening', () => {
     await expect(p).rejects.toThrow(/500/);
     expect(refreshToken).toHaveBeenCalledTimes(1);
   });
+
+  it('does not rotate the refresh token on a 403 (route-not-served, not auth)', async () => {
+    axiosInstance.get.mockImplementation(async (url: string) => {
+      if (url.includes('/users/me')) return { status: 200, data: { role: 'CARE_PARTNER_OUS' } };
+      if (url.includes('/monitor/data')) return { status: 200, data: { medicalDeviceFamily: 'PARADIGM', sgs: [] } };
+      if (url.includes('/countries/settings')) {
+        return { status: 200, data: { blePereodicDataEndpoint: 'https://clcloud.minimed.eu/connect/carepartner/v6/data' } };
+      }
+      return { status: 200, data: {} };
+    });
+    axiosInstance.post.mockRejectedValue(httpError(403));
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', patientId: '1', countryCode: 'gb', lang: 'en', dataPath: 'legacy',
+    } as never);
+
+    await expect(client.fetch()).rejects.toMatchObject({ response: { status: 403 } });
+    expect(refreshToken).not.toHaveBeenCalled();
+  });
+
+  it('refuses an http:// discovery cumulus URL carrying a vendor hostname', async () => {
+    axiosInstance.get.mockImplementation(async (url: string) => {
+      if (url.includes('/discover/')) {
+        return {
+          status: 200,
+          data: {
+            CP: [{
+              region: 'EU',
+              UseSSOConfiguration: 'Auth0SSOConfiguration',
+              Auth0SSOConfiguration: 'https://carelink.minimed.eu/sso.json',
+              baseUrlCumulus: 'http://clcloud.minimed.eu/connect/carepartner/v13',
+            }],
+          },
+        };
+      }
+      if (url.includes('/users/me')) return { status: 200, data: { role: 'PATIENT' } };
+      return { status: 200, data: {} };
+    });
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', countryCode: 'gb', lang: 'en', dataPath: 'cumulus',
+    } as never);
+
+    await expect(client.fetch()).rejects.toThrow(/https/);
+    expect(axiosInstance.post).not.toHaveBeenCalled();
+  });
+
+  it('refuses an http:// BLE endpoint carrying a vendor hostname', async () => {
+    axiosInstance.get.mockImplementation(async (url: string) => {
+      if (url.includes('/users/me')) return { status: 200, data: { role: 'PATIENT' } };
+      if (url.includes('/monitor/data')) return { status: 200, data: { deviceFamily: 'BLE_X' } };
+      if (url.includes('/countries/settings')) {
+        return { status: 200, data: { blePereodicDataEndpoint: 'http://clcloud.minimed.eu/connect/carepartner/v13/display/message' } };
+      }
+      return { status: 200, data: {} };
+    });
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', countryCode: 'gb', lang: 'en', dataPath: 'legacy',
+    } as never);
+
+    await expect(client.fetch()).rejects.toThrow(/https/);
+    expect(axiosInstance.post).not.toHaveBeenCalled();
+  });
+
+  it('refuses to guess when a care-partner account has multiple linked patients', async () => {
+    axiosInstance.get.mockImplementation(async (url: string) => {
+      if (url.includes('/users/me')) return { status: 200, data: { role: 'CARE_PARTNER_US' } };
+      if (url.includes('/m2m/links/patients')) {
+        return { status: 200, data: [{ username: 'child-a' }, { username: 'child-b' }] };
+      }
+      return { status: 200, data: {} };
+    });
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', countryCode: 'gb', lang: 'en', dataPath: 'legacy',
+    } as never);
+
+    await expect(client.fetch()).rejects.toThrow(/multiple linked patients/i);
+    expect(axiosInstance.post).not.toHaveBeenCalled();
+  });
+
+  it('counts a frozen v13 sgs-only payload as a failure, not a success', async () => {
+    const NOW = Date.parse('2026-12-15T12:00:00Z');
+    const staleV13 = {
+      currentServerTime: NOW,
+      deviceFamily: 'INSTINCT',
+      sgs: [{ sg: 120, datetime: '2026-12-15T09:00:00.000Z', version: 1, timeChange: false, kind: 'SG' }],
+    };
+    axiosInstance.get.mockImplementation(async (url: string) => {
+      if (url.includes('/discover/')) {
+        return {
+          status: 200,
+          data: {
+            CP: [{
+              region: 'EU',
+              UseSSOConfiguration: 'Auth0SSOConfiguration',
+              Auth0SSOConfiguration: 'https://carelink.minimed.eu/sso.json',
+              baseUrlCumulus: 'https://clcloud.minimed.eu/connect/carepartner/v13',
+            }],
+          },
+        };
+      }
+      if (url.includes('/users/me')) return { status: 200, data: { role: 'PATIENT' } };
+      return { status: 200, data: {} };
+    });
+    axiosInstance.post.mockResolvedValue({ status: 200, data: staleV13 });
+
+    const client = new CareLinkClient({
+      username: 'u', password: 'p', countryCode: 'gb', lang: 'en', dataPath: 'cumulus',
+    } as never);
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await client.fetch();
+      expect(client.getConsecutiveFailures()).toBeGreaterThan(0);
+      const lines = logSpy.mock.calls.map((c) => String(c[c.length - 1]));
+      expect(lines.some((l) => /Success!/.test(l))).toBe(false);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
 });

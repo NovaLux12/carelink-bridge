@@ -26,7 +26,7 @@
 import type { CareLinkData, CareLinkSG } from './types/carelink.js';
 import type { NightscoutDeviceStatus, NightscoutLastAlarmAnnotation } from './types/nightscout.js';
 import { evaluateLastAlarm, logLastAlarm, type LastAlarmEvaluation } from './last-alarm.js';
-import { deviceStatusId } from './transform/index.js';
+import { deviceStatusId, isMmolL, MMOL_L_TO_MGDL } from './transform/index.js';
 
 /* ────────────────────────────  #321  ──────────────────────────────────── */
 
@@ -45,7 +45,11 @@ import { deviceStatusId } from './transform/index.js';
  * the alarm is evaluated alongside it — not instead of it.
  */
 export function alarmOnRefusedPayload(data: CareLinkData): LastAlarmEvaluation | null {
-  return evaluateLastAlarm(data.lastAlarm, data);
+  return evaluateLastAlarm(
+    data.lastAlarm,
+    data,
+    isMmolL(data) ? (sg) => Math.round(sg * MMOL_L_TO_MGDL) : undefined,
+  );
 }
 
 /**
@@ -93,7 +97,11 @@ export function alarmOnlyDeviceStatus(
   data: CareLinkData,
   evaluation?: LastAlarmEvaluation | null,
 ): AlarmOnlyDeviceStatus | null {
-  const evaluated = evaluation ?? evaluateLastAlarm(data.lastAlarm, data);
+  const evaluated = evaluation ?? evaluateLastAlarm(
+    data.lastAlarm,
+    data,
+    isMmolL(data) ? (sg) => Math.round(sg * MMOL_L_TO_MGDL) : undefined,
+  );
   if (!evaluated) return null;
 
   const at = Date.parse(evaluated.annotation.datetime);

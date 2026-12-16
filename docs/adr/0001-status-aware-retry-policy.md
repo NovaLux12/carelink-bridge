@@ -33,10 +33,12 @@ sequence regardless of failure mode. It had three problems:
   simultaneously would have all 10 instances retry at the same wall-
   clock instant, thundering the recovery.
 
-401/403 responses are short-circuited before the retry policy runs —
-they go through the `forceRefresh` path in `src/carelink/client.ts`
-(see the comment block on `authenticate()`), so token refresh happens
-on the next iteration rather than retrying with a dead token.
+401 responses are short-circuited before the retry policy runs — they go
+through the `forceRefresh` path in `src/carelink/client.ts` (see the comment
+block on `authenticate()`), so token refresh happens on the next iteration
+rather than retrying with a dead token. 403 is route-not-served (the `urls.ts`
+probe table answers 403 for unserved versions) and fails fast without rotating
+the refresh token.
 
 ## Decision
 
@@ -99,7 +101,7 @@ inspects `error.response` first; only when it is absent do we look at
 - Source: `src/retry-policy.ts` (the file's own header comment records
   the four behaviours and the inspection-order trap).
 - v0.2.0 CHANGELOG entry documents the wiring change.
-- 401/403 path is intentionally outside this ADR. It is handled by
-  `authenticate()` and the `forceRefresh` flag in
-  `src/carelink/client.ts`; see the comment block on `authenticate()`
-  for the successive-401 regression that drove the current shape.
+- 401 is handled by `authenticate()` and the `forceRefresh` flag in
+  `src/carelink/client.ts`; 403 (route-not-served) fails fast without rotating
+  the refresh token. See the comment block on `authenticate()` for the
+  successive-401 regression that drove the current shape.
