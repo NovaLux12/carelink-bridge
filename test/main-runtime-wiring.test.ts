@@ -47,4 +47,12 @@ describe('main.ts runtime wiring (static source assertions)', () => {
     expect(main).toContain('Array.isArray(persisted.knownUnpairedIds)');
     expect(main).toContain('let knownUnpairedIds: string[]');
   });
+
+  it('wires the future-skew clock into metrics, /healthz and the watchdog (#308)', () => {
+    expect(main).toMatch(/futureSkewUntilMs:\s*metrics\.getSnapshot\(\)\.readingFutureSkewUntilMs \?\? undefined/);
+    expect(main).toContain('metrics.setReadingFutureSkewUntil(nextAge.futureSkewUntilMs ?? null)');
+    expect(main).toMatch(
+      /decideStale\(\s*lastSuccessTimestamp,\s*Date\.now\(\),\s*config\.staleThresholdMs,\s*metrics\.getSnapshot\(\)\.newestReadingTimestampMs,\s*metrics\.readingFutureSkewMs\(\),\s*\)/,
+    );
+  });
 });

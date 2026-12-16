@@ -79,6 +79,12 @@ COPY --from=build --chown=node:node /app/dist ./dist
 RUN chown node:node /app
 USER node
 EXPOSE 8081
+# Graceful stop: src/shutdown.ts allows DEFAULT_BACKSTOP_MS (60s) for an
+# in-flight poll / 30s Nightscout POST and a tracked STALE webhook. Docker's
+# default stop grace is only 10s and has no Dockerfile-level setting, so run
+# with `--stop-timeout 90` or `stop_grace_period: 90s` in compose; otherwise
+# SIGKILL truncates the very upload the drain exists to finish (#317).
+STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD node -e "const raw=process.env.CARELINK_METRICS_PORT;const p=(raw==null||raw==='')?'8081':raw;if(p==='0')process.exit(0);fetch('http://127.0.0.1:'+p+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "dist/main.js"]
