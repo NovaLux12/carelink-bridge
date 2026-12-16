@@ -95,6 +95,9 @@ services:
     build: ..
     container_name: carelink-bridge
     restart: unless-stopped
+    # Must exceed src/shutdown.ts DEFAULT_BACKSTOP_MS (60s): Docker's default
+    # stop grace is 10s and would SIGKILL a 30s Nightscout upload mid-flight.
+    stop_grace_period: 90s
     env_file:
       - ../.env
     environment:

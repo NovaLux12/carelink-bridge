@@ -164,6 +164,23 @@ describe('the backstop covers the real wait budget (#317)', () => {
     // Room to log the forced-exit line and for the exit itself.
     expect(unitMs - DEFAULT_BACKSTOP_MS).toBeGreaterThanOrEqual(10_000);
   });
+
+  it('the Docker deploy path carries a stop grace above the backstop too', () => {
+    // Docker's default stop grace is 10 s, against a 60 s backstop and a 30 s
+    // Nightscout POST: #317's truncation was live on the primary Docker path
+    // while the systemd unit was already raised. Pin the artefact values.
+    const root = path.resolve(__dirname, '..');
+    const dockerfile = readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+    expect(dockerfile).toMatch(/^STOPSIGNAL SIGTERM$/m);
+    const compose = readFileSync(path.join(root, 'deploy', 'nightscout-docker-compose.yml'), 'utf8');
+    const match = /^\s+stop_grace_period:\s*(\d+)s\s*$/m.exec(compose);
+    expect(match, 'the compose bridge service must declare stop_grace_period').not.toBeNull();
+    const graceMs = Number(match![1]) * 1000;
+    expect(graceMs).toBeGreaterThan(DEFAULT_BACKSTOP_MS);
+    expect(graceMs - DEFAULT_BACKSTOP_MS).toBeGreaterThanOrEqual(10_000);
+    const readme = readFileSync(path.join(root, 'deploy', 'README.md'), 'utf8');
+    expect(readme).toContain('--stop-timeout 90');
+  });
 });
 
 describe('an in-flight side effect is drained before exit (#317)', () => {
