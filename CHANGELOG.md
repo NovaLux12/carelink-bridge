@@ -104,6 +104,27 @@ record, not reconstructed.
 - **Tightened tests** for the v13 stale payload client accounting, mmol alarm on
   both paths, 403 no-refresh, https guards, and multi-patient refusal.
 
+### Runtime wiring and doctor env agreement (2026-12-15 audit)
+
+- **Breaker failures from 200-with-unusable/stale payloads are persisted
+  immediately (#315).** `client.fetch()` records the failure and returns the
+  payload rather than throwing, so `main.ts` now calls `persistState()` on both
+  the `shape !== 'ok'` and `transformed.stale` branches. Previously `state.json`
+  kept `consecutiveFailures: 0` for the whole outage, and a supervisor restart
+  restored zero and prevented the breaker from staying open.
+- **`doctor` reads the same env spellings as the daemon for its config
+  checks.** After `checkConfig`, `runDoctor`, `checkRegion`,
+  `checkAccountIdentity` and `checkCumulusData` now go through
+  `configuredEnvRaw()` for `NS`, `WEBSITE_HOSTNAME`, `CARELINK_USERNAME`,
+  `CARELINK_PATIENT` and `MMCONNECT_COUNTRYCODE`/`MMCONNECT_LANGCODE`, so
+  lowercase or Azure `CUSTOMCONNSTR_` spellings no longer pass `loadConfig`
+  while doctor reports the NS URL, region or username missing. `API_SECRET`
+  keeps its pre-existing `API_SECRET`/`api_secret` spellings in `runDoctor`
+  (both work); `CUSTOMCONNSTR_API_SECRET` is accepted by `loadConfig` and
+  `checkConfig` but is not read by `runDoctor`, which emits no API-secret row
+  in that configuration rather than reporting it missing — a known exception
+  kept for the CodeQL line-stability fix.
+
 ### Runtime/doctor/config reliability fixes (2026-12-15 audit)
 
 - **A stale feed now alerts once, not every poll, and the data-age watermark

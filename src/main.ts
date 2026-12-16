@@ -117,9 +117,9 @@ const staleAlerter = createStaleAlerter();
 // onset for an episode already in progress.
 let suspended: boolean | null = persisted.suspended ?? null;
 
-// #358: unpaired treatment identifiers remembered across polls/restarts, so a
-// meal row published before its bolus marker can be updated in place instead of
-// duplicated. Seeded from state.json; bounded by mergeKnownUnpairedIds().
+// #358: unpaired MEAL treatment identifiers remembered across polls/restarts,
+// so a standalone meal row is not re-held indefinitely after a restart. Seeded
+// from state.json; bounded by mergeKnownUnpairedIds().
 let knownUnpairedIds: string[] = Array.isArray(persisted.knownUnpairedIds)
   ? persisted.knownUnpairedIds
   : [];
@@ -143,7 +143,7 @@ function persistState(): void {
       // The LGS level as last observed, so a restart mid-episode does not
       // re-emit an onset note (#204).
       suspended,
-      // Identifiers of unpaired meal/bolus rows seen so far (#358).
+      // Identifiers of unpaired meal rows seen so far (#358).
       knownUnpairedIds,
       // The watermark Nightscout last accepted (#311), so a restart during a
       // write outage keeps the data-age clock instead of reporting healthy.
@@ -409,6 +409,7 @@ async function requestLoop(): Promise<void> {
       const shape = classifyPayloadShape(data);
       if (shape !== 'ok') {
         metrics.incFetch('failure');
+        metrics.observeFetchDuration(Date.now() - t0);
         if (shape === 'wrapped-envelope') {
           logger.warn(
             'Unrecognised payload envelope from CareLink — top-level {metadata, patientData} was not unwrapped on this route',
@@ -417,11 +418,15 @@ async function requestLoop(): Promise<void> {
         } else {
           logger.warn('Empty or invalid data from CareLink', { component: 'bridge', keys: Object.keys(data || {}).length });
         }
+        // client.fetch() recorded a breaker failure and returned rather than
+        // throwing (#315). Persist it now: the open-circuit catch on a later
+        // poll is not guaranteed if the supervisor restarts first.
+        persistState();
       } else {
         const transformed = transform(data, config.sgvLimit, {
           suspendedPreviously: suspended,
           // Passing the array (even empty) enables #358 one-poll deferral of
-          // standalone MEAL/INSULIN rows and late-pair identifier reuse.
+          // standalone MEAL rows; bolus rows still emit immediately.
           knownUnpairedIds,
         });
 
@@ -434,6 +439,9 @@ async function requestLoop(): Promise<void> {
           metrics.observeFetchDuration(Date.now() - t0);
           metrics.setCircuitOpen(client.isCircuitOpen());
           metrics.setStale(true);
+          // client.fetch() recorded the frozen-payload failure before
+          // returning it (#338); keep state.json in step with the breaker.
+          persistState();
           // #321: the stale verdict is about the READINGS, not the pump.
           // `transform()` returns before `deviceStatusEntry()`, which is the
           // only caller of `evaluateLastAlarm()`, so a fresh critical alarm on a

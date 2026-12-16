@@ -360,6 +360,11 @@ describe('checkRegion()', () => {
     expect(r.status).toBe('warn');
     expect(r.detail).toContain('ZZ');
   });
+
+  it('reads the country spellings loadConfig accepts (lowercase and CUSTOMCONNSTR_)', () => {
+    expect(checkRegion(discoveryDoc, { MMCONNECT_SERVER: 'EU', mmconnect_countrycode: 'gb' }).status).toBe('ok');
+    expect(checkRegion(discoveryDoc, { MMCONNECT_SERVER: 'EU', CUSTOMCONNSTR_MMCONNECT_COUNTRYCODE: 'gb' }).status).toBe('ok');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -492,6 +497,35 @@ describe('runDoctor()', () => {
     });
     expect(results.find(r => r.name === 'CareLink region')?.status).toBe('fail');
     expect(results.find(r => r.name === 'CareLink cumulus track')?.status).toBe('fail');
+  });
+
+  it('uses the env spellings loadConfig accepts for NS, API_SECRET and country', async () => {
+    const calls: Array<{ url: string; headers?: Record<string, string> }> = [];
+    const probe = vi.fn(async (url: string, headers?: Record<string, string>) => {
+      calls.push({ url, headers });
+      if (url.includes('discover')) return { status: 200, data: goodDoc };
+      if (url.includes('status.json')) return { status: 200, data: {} };
+      if (url.includes('verifyauth')) return { status: 200, data: { message: { message: 'OK' } } };
+      throw new Error('unexpected ' + url);
+    }) as unknown as Probe;
+    const results = await runDoctor({
+      env: {
+        carelink_username: 'u',
+        CUSTOMCONNSTR_CARELINK_PASSWORD: 'p',
+        api_secret: 's',
+        ns: 'https://ns.example.com',
+        mmconnect_countrycode: 'GB',
+      },
+      loginDataPath: '/nonexistent',
+      probe,
+    });
+    expect(results.find(r => r.name === 'CareLink region')?.status).toBe('ok');
+    expect(results.find(r => r.name === 'Nightscout reachable')?.status).toBe('ok');
+    expect(results.find(r => r.name === 'Nightscout API secret')?.status).toBe('ok');
+    expect(calls.some(c => c.url === 'https://ns.example.com/api/v1/status.json')).toBe(true);
+    const verify = calls.find(c => c.url.includes('verifyauth'));
+    // sha1('s') — proves the lowercase api_secret spelling was passed through.
+    expect(verify?.headers?.['api-secret']).toBe('a0f1490a20d0211c997b44bc357e1972deab8ae3');
   });
 });
 
@@ -822,6 +856,21 @@ describe('checkCumulusData()', () => {
     expect(result.status).toBe('fail');
     expect(result.detail).toContain('with 2 linked patients');
     expect(result.detail).toContain('child-a, child-b');
+  });
+
+  it('reads CARELINK_USERNAME and CARELINK_PATIENT spellings loadConfig accepts', async () => {
+    const requests: Array<{ method: string; url: string; body?: Record<string, string> }> = [];
+    const http = vi.fn(async (req: { method: string; url: string; body?: Record<string, string> }) => {
+      requests.push(req);
+      return { status: 200, data: { patientData: payload() } };
+    }) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(
+      http, deepDoc, 'eu', { role: 'PATIENT_OUS' },
+      { carelink_username: 'lower@example.com', carelink_patient: 'lower-patient' }, liveLogin(),
+    );
+    expect(result.status).toBe('ok');
+    const post = requests.find((r) => r.method === 'POST');
+    expect(post?.body).toMatchObject({ username: 'lower@example.com', patientId: 'lower-patient' });
   });
 });
 
