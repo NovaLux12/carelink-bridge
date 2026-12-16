@@ -49,6 +49,12 @@ export interface PersistentState {
    */
   knownUnpairedIds?: string[];
   /**
+   * Identifiers of standalone Carb Correction rows already emitted under the
+   * deferred meal flow. Capped like knownUnpairedIds; lets a later paired bolus
+   * suppress duplicate carbs.
+   */
+  emittedUnpairedIds?: string[];
+  /**
    * Whether the pump was in a low-glucose suspend on the last observed payload,
    * or null when no payload carrying an LGS marker has been seen.
    *
@@ -93,6 +99,7 @@ export function defaultState(): PersistentState {
     nextScheduledRefresh: null,
     suspended: null,
     knownUnpairedIds: [],
+    emittedUnpairedIds: [],
     newestAcceptedReadingTimestamp: null,
   };
 }
@@ -140,6 +147,13 @@ function isValidState(data: unknown): data is Record<string, unknown> {
   ) {
     return false;
   }
+  if (
+    d['emittedUnpairedIds'] !== undefined &&
+    (!Array.isArray(d['emittedUnpairedIds']) ||
+      !d['emittedUnpairedIds'].every((x: unknown) => typeof x === 'string'))
+  ) {
+    return false;
+  }
   if (!isOptionalNumberOrNull(d['newestAcceptedReadingTimestamp'])) return false;
   return true;
 }
@@ -163,6 +177,11 @@ function migrateState(d: Record<string, unknown>): PersistentState {
     suspended: typeof d['suspended'] === 'boolean' ? d['suspended'] : null,
     knownUnpairedIds: Array.isArray(d['knownUnpairedIds'])
       ? (d['knownUnpairedIds'] as unknown[])
+          .filter((x): x is string => typeof x === 'string')
+          .slice(-KNOWN_UNPAIRED_ID_LIMIT)
+      : [],
+    emittedUnpairedIds: Array.isArray(d['emittedUnpairedIds'])
+      ? (d['emittedUnpairedIds'] as unknown[])
           .filter((x): x is string => typeof x === 'string')
           .slice(-KNOWN_UNPAIRED_ID_LIMIT)
       : [],
@@ -305,6 +324,11 @@ export function savePersistentState(filePath: string, state: PersistentState): v
     version: STATE_VERSION,
     knownUnpairedIds: Array.isArray(state.knownUnpairedIds)
       ? state.knownUnpairedIds
+          .filter((x): x is string => typeof x === 'string')
+          .slice(-KNOWN_UNPAIRED_ID_LIMIT)
+      : [],
+    emittedUnpairedIds: Array.isArray(state.emittedUnpairedIds)
+      ? state.emittedUnpairedIds
           .filter((x): x is string => typeof x === 'string')
           .slice(-KNOWN_UNPAIRED_ID_LIMIT)
       : [],

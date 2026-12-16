@@ -1639,6 +1639,12 @@ export interface TransformOptions {
    * immediate-emit behaviour.
    */
   knownUnpairedIds?: readonly string[];
+  /**
+   * Standalone Carb Correction ids already emitted on earlier deferred polls.
+   * Passed through to mapMarkers so a later paired bolus emits insulin only and
+   * does not repeat the carbs under a second identifier (#358 follow-up).
+   */
+  emittedUnpairedIds?: readonly string[];
 }
 
 export interface TransformResultWithSuspend extends TransformResult {
@@ -1650,6 +1656,8 @@ export interface TransformResultWithSuspend extends TransformResult {
   suspendLevel?: boolean | null;
   /** Present only when `opts.knownUnpairedIds` was supplied (deferral on). */
   unpairedIds?: string[];
+  /** Standalone Carb Correction ids emitted this poll; present when non-empty. */
+  emittedUnpairedIds?: string[];
 }
 
 export function transform(
@@ -1843,6 +1851,9 @@ export function transform(
     ...(opts?.knownUnpairedIds !== undefined
       ? { knownUnpairedIds: opts.knownUnpairedIds }
       : {}),
+    ...(opts?.emittedUnpairedIds !== undefined
+      ? { emittedUnpairedIds: opts.emittedUnpairedIds }
+      : {}),
   });
   if (markers.undatable > 0) {
     // Loud, because the alternative reading is "this fetch had no meals" when
@@ -1869,5 +1880,8 @@ export function transform(
     // nothing", not "null means not suspended".
     suspendLevel: markers.suspendLevel,
     ...(markers.unpairedIds !== undefined ? { unpairedIds: markers.unpairedIds } : {}),
+    ...(markers.emittedUnpairedIds !== undefined
+      ? { emittedUnpairedIds: markers.emittedUnpairedIds }
+      : {}),
   };
 }

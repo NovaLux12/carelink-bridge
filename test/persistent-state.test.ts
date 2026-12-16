@@ -50,9 +50,11 @@ describe('persistent-state', () => {
       // Added for #311: the accepted-reading watermark, so a restart during a
       // Nightscout write outage cannot reset the data-age clock to "never seen".
       newestAcceptedReadingTimestamp: null,
-      // Added for #358: unpaired MEAL/INSULIN row identifiers remembered across
+      // Added for #358: unpaired MEAL row identifiers remembered across
       // polls so a later partner updates the row instead of duplicating it.
       knownUnpairedIds: [],
+      // Standalone carb rows emitted under the deferral flow.
+      emittedUnpairedIds: [],
     });
     expect(defaultState().version).toBe(STATE_VERSION);
     expect(STATE_VERSION).toBe(2);
@@ -203,6 +205,7 @@ describe('persistent-state', () => {
       suspended: null,
       newestAcceptedReadingTimestamp: null,
       knownUnpairedIds: [],
+      emittedUnpairedIds: [],
     });
   });
 
@@ -233,6 +236,24 @@ describe('persistent-state', () => {
     const loaded = loadPersistentState(file).knownUnpairedIds!;
     expect(loaded).toHaveLength(200);
     expect(loaded[0]).toBe('id-50');
+  });
+
+  it('round-trips emittedUnpairedIds, defaults old files to [] and caps lists', () => {
+    const base = defaultState();
+    savePersistentState(file, { ...base, emittedUnpairedIds: ['e-1', 'e-2'] });
+    expect(loadPersistentState(file).emittedUnpairedIds).toEqual(['e-1', 'e-2']);
+
+    fs.writeFileSync(file, JSON.stringify({ ...base, emittedUnpairedIds: undefined }));
+    expect(loadPersistentState(file).emittedUnpairedIds).toEqual([]);
+
+    fs.writeFileSync(file, JSON.stringify({ ...base, consecutiveFailures: 5, emittedUnpairedIds: 'nope' }));
+    expect(loadPersistentState(file)).toEqual(base);
+
+    const big = Array.from({ length: 250 }, (_, i) => `e-${i}`);
+    savePersistentState(file, { ...base, emittedUnpairedIds: big });
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8')) as { emittedUnpairedIds: string[] };
+    expect(onDisk.emittedUnpairedIds).toHaveLength(200);
+    expect(onDisk.emittedUnpairedIds[0]).toBe('e-50');
   });
 
   it('writes mode 0600 and tightens a loose file on read', () => {

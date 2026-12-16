@@ -123,6 +123,9 @@ let suspended: boolean | null = persisted.suspended ?? null;
 let knownUnpairedIds: string[] = Array.isArray(persisted.knownUnpairedIds)
   ? persisted.knownUnpairedIds
   : [];
+let knownEmittedUnpairedIds: string[] = Array.isArray(persisted.emittedUnpairedIds)
+  ? persisted.emittedUnpairedIds
+  : [];
 
 // #320: the last devicestatus CONTENT signature actually delivered. The recency
 // filter keys on `created_at` alone, so a changed alarm at a frozen device clock
@@ -145,6 +148,8 @@ function persistState(): void {
       suspended,
       // Identifiers of unpaired meal/bolus rows seen so far (#358).
       knownUnpairedIds,
+      // Standalone carb rows already emitted under the deferral flow.
+      emittedUnpairedIds: knownEmittedUnpairedIds,
       // The watermark Nightscout last accepted (#311), so a restart during a
       // write outage keeps the data-age clock instead of reporting healthy.
       newestAcceptedReadingTimestamp: metrics.getSnapshot().newestReadingTimestampMs,
@@ -420,8 +425,10 @@ async function requestLoop(): Promise<void> {
         const transformed = transform(data, config.sgvLimit, {
           suspendedPreviously: suspended,
           // Passing the array (even empty) enables #358 one-poll deferral of
-          // standalone MEAL/INSULIN rows and late-pair identifier reuse.
+          // standalone MEAL rows; emittedUnpairedIds lets a later paired bolus
+          // avoid republishing carbs already written under the meal id.
           knownUnpairedIds,
+          emittedUnpairedIds: knownEmittedUnpairedIds,
         });
 
         if (transformed.stale) {
@@ -491,6 +498,12 @@ async function requestLoop(): Promise<void> {
         const newTreatments = transformed.treatments;
         if (transformed.unpairedIds !== undefined) {
           knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds);
+        }
+        if (transformed.emittedUnpairedIds !== undefined) {
+          knownEmittedUnpairedIds = mergeKnownUnpairedIds(
+            knownEmittedUnpairedIds,
+            transformed.emittedUnpairedIds,
+          );
         }
 
         lastSuccessTimestamp = Date.now();
