@@ -48,6 +48,10 @@ describe('main.ts runtime wiring (static source assertions)', () => {
     expect(main).toContain('let knownUnpairedIds: string[]');
   });
 
+  it('feeds devicestatus content changes into the recency filter (#320)', () => {
+    expect(main).toMatch(/contentKey:\s*item\s*=>\s*`\$\{item\._id \?\? ''\}\|\$\{deviceStatusContentSignature\(item\)\}`/);
+  });
+
   it('persists breakers recorded on a 200-with-unusable or stale payload (#315)', () => {
     // client.fetch() records the failure and returns rather than throwing; the
     // caller must persist the counters before sleeping, or a restart before

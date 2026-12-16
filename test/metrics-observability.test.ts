@@ -14,6 +14,7 @@ import {
   setNewestReading,
   setReadingFutureSkewUntil,
   setStale,
+  setLastSuccess,
   renderPrometheus,
   reset,
   dataAgeSeconds,
@@ -126,6 +127,22 @@ describe('carelink_reading_future_skew_seconds', () => {
     expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(0);
     setReadingFutureSkewUntil(null);
     expect(valueOf('carelink_reading_future_skew_seconds ')).toBe(0);
+  });
+});
+
+describe('carelink_last_success_timestamp_seconds', () => {
+  it('reports the last successful fetch in Unix seconds, and 0 before any success', () => {
+    expect(lineFor('carelink_last_success_timestamp_seconds ')).toBe(
+      'carelink_last_success_timestamp_seconds 0',
+    );
+    setLastSuccess(1_700_000_000_000);
+    expect(lineFor('carelink_last_success_timestamp_seconds ')).toBe(
+      'carelink_last_success_timestamp_seconds 1700000000',
+    );
+    reset();
+    expect(lineFor('carelink_last_success_timestamp_seconds ')).toBe(
+      'carelink_last_success_timestamp_seconds 0',
+    );
   });
 });
 
