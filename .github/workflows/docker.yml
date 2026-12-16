@@ -289,20 +289,56 @@ jobs:
       # CI; a typo there makes every container report `unhealthy` forever. Run
       # the container with placeholder config and assert the observability
       # server answers on the port the healthcheck probes.
+      #
+      # Since #341 a container with NO token and no TTY fails at startup
+      # instead of sitting at a login prompt forever (exit 78 when the login
+      # flow runs; with `--network none` the login attempt dies on DNS first
+      # and exits 1) — either way it never reaches `/healthz`, so a token-less
+      # run fails this step for the wrong reason. Seed a syntactically valid,
+      # far-from-expiry token in a temp dir and point CARELINK_LOGINDATA_FILE
+      # into it. The temp dir itself must be world-traversable (mktemp -d is
+      # 0700, and CI runs as a different uid than the image's `node` user, so
+      # a 644 file inside a 0700 dir is still unreadable — EACCES, the bridge
+      # falls back to the login path, and the failure looks like DNS).
+      # `--network none` keeps the run offline; the fetch then fails DNS and
+      # `/healthz` correctly reports 503 degraded — the state the probe must
+      # answer on.
       - name: HEALTHCHECK endpoint answers inside the container
         env:
           IMAGE: ${{ needs.publish.outputs.image }}
           VERSION: ${{ needs.publish.outputs.version }}
         run: |
           NAME="cbsmoke-$RANDOM"
-          cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+          TOKDIR="$(mktemp -d)"
+          cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$TOKDIR"; }
           trap cleanup EXIT
-          docker run -d --name "$NAME" \
+          python3 - "$TOKDIR/logindata.json" <<'PY'
+          import base64, json, sys, time
+          def b64(o):
+              return base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
+          tok = b64({'alg': 'none'}) + '.' + b64({'exp': int(time.time()) + 86400 * 365}) + '.sig'
+          json.dump({'access_token': tok, 'refresh_token': 'smoke-refresh',
+                     'client_id': 'smoke', 'token_url': 'https://invalid.invalid/oauth/token'},
+                    open(sys.argv[1], 'w'))
+          PY
+          chmod 755 "$TOKDIR"
+          chmod 644 "$TOKDIR/logindata.json"
+          # Pre-flight: the container must be able to read the token. Without
+          # this, an unreadable mount sends the bridge down the login path and
+          # the failure only shows up as a DNS error, not a permission error.
+          docker run --rm --network none --entrypoint node \
+            -e CARELINK_LOGINDATA_FILE=/tok/logindata.json \
+            -v "$TOKDIR:/tok:ro" "$IMAGE:$VERSION" \
+            -e "require('node:fs').accessSync(process.env.CARELINK_LOGINDATA_FILE, require('node:fs').constants.R_OK); console.log('token readable by uid ' + process.getuid())" \
+            || { echo "::error::the container cannot read the seeded token at /tok/logindata.json (uid/mode mismatch)"; exit 1; }
+          docker run -d --name "$NAME" --network none \
             -e CARELINK_USERNAME=smoke \
             -e CARELINK_PASSWORD=smoke \
             -e API_SECRET=smoke \
             -e NS=https://nightscout.invalid \
             -e CARELINK_STATE_FILE=/tmp/state.json \
+            -e CARELINK_LOGINDATA_FILE=/tok/logindata.json \
+            -v "$TOKDIR:/tok:ro" \
             "$IMAGE:$VERSION" >/dev/null
 
           for _ in $(seq 1 30); do
