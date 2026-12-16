@@ -351,6 +351,14 @@ describe('mapMarkers', () => {
       .not.toBe(treatmentId('29000000', 'INSULIN', '', 0));
   });
 
+  it('pins the sha1 identity vectors so a hash/scheme change cannot silently re-mint rows', () => {
+    // Every stored treatment identifier is this hash. A change to the algorithm
+    // or content string would make Nightscout treat the rolling-window re-send
+    // as new rows; freeze vectors so any such change is a deliberate edit here.
+    expect(treatmentId('29000000', 'MEAL', '', 0)).toBe('carelink-marker-ad933507e40625ec83640966');
+    expect(treatmentId('29000000', 'INSULIN', 'FAST,3,,,', 0)).toBe('carelink-marker-6408a8c08a701661d9fe4798');
+  });
+
   it('stamps enteredBy and notes so the provenance is visible downstream', () => {
     const res = mapMarkers([{ index: 265, type: 'INSULIN', amount: 1 }], ANCHOR);
     expect(res.treatments[0]).toMatchObject({

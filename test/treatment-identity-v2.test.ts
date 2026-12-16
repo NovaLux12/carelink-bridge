@@ -382,10 +382,34 @@ describe('#358 one-poll deferral for a meal published before its bolus', () => {
     expect(first.emittedUnpairedIds).toEqual([first.treatments[0]._id]);
   });
 
-  it('returns each held meal identifier once even if the marker repeats', () => {
+  it('treats two structurally identical MEAL markers as two distinct events', () => {
+    // The wire sends distinct objects, not the same reference twice. MEAL is
+    // additive (not collapsed to one), so both hold distinct ordinal ids and
+    // emit two rows next poll.
+    const mealA = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
+    const mealB = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
+    const first = mapWith([mealA, mealB], []);
+    expect(first.treatments).toHaveLength(0);
+    expect(first.unpairedIds).toHaveLength(2);
+    expect(new Set(first.unpairedIds).size).toBe(2);
+    const second = mapWith([mealA, mealB], first.unpairedIds!);
+    expect(second.treatments).toHaveLength(2);
+  });
+
+  it('dedupes the same marker reference appearing twice (defensive for direct callers, not a wire shape)', () => {
+    // JSON.parse never produces one object referenced twice; pin the Set in
+    // mapMarkers so a direct caller that passes the same reference twice still
+    // gets one held id rather than a duplicate.
     const out = mapWith([MEAL, MEAL], []);
     expect(out.treatments).toHaveLength(0);
     expect(out.unpairedIds).toHaveLength(1);
+  });
+
+  it('reads carbs from `value` when a legacy MEAL marker has no `amount`', () => {
+    const res = mapMarkers([{ index: 280, type: 'MEAL', value: 45 }], ANCHOR);
+    expect(res.treatments).toHaveLength(1);
+    expect(res.treatments[0]).toMatchObject({ eventType: 'Carb Correction', carbs: 45 });
+    expect(res.unmapped).toEqual({});
   });
 
   it('leaves stateless callers (no knownUnpairedIds) emitting immediately', () => {

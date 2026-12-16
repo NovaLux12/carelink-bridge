@@ -369,6 +369,18 @@ describe('evaluateHealth (pure verdict logic)', () => {
     expect(report.status).toBe('ok');
     expect(report.lastSuccessAgeSeconds).toBe(0);
   });
+
+  it('honours the caller-supplied stale threshold instead of the 15-minute default', () => {
+    const halfHourAgo = NOW - 30 * 60 * 1000;
+    const base = {
+      lastSuccessTimestamp: halfHourAgo,
+      newestReadingTimestamp: halfHourAgo,
+      consecutiveFailures: 0,
+      circuitOpen: false,
+    };
+    expect(evaluateHealth({ ...base, staleThresholdMs: 60 * 60 * 1000 }, NOW).status).toBe('ok');
+    expect(evaluateHealth({ ...base, staleThresholdMs: 15 * 60 * 1000 }, NOW).status).toBe('stale');
+  });
 });
 
 /**

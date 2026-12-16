@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import crypto from 'node:crypto';
 import {
   checkConfig,
   checkLoginData,
@@ -928,10 +929,10 @@ describe('checkNightscoutWrite()', () => {
    */
   function nightscout(options: { storeOnPost?: boolean; deleteStatus?: number; confirmBody?: unknown } = {}) {
     const store = new Map<string, unknown>();
-    const calls: Array<{ method: string; url: string }> = [];
+    const calls: Array<{ method: string; url: string; headers?: Record<string, string> }> = [];
     let gets = 0;
-    const http = vi.fn(async (req: { method: string; url: string; body?: unknown }) => {
-      calls.push({ method: req.method, url: req.url });
+    const http = vi.fn(async (req: { method: string; url: string; body?: unknown; headers?: Record<string, string> }) => {
+      calls.push({ method: req.method, url: req.url, headers: req.headers });
       const idMatch = /find%5B_id%5D=([0-9a-f]+)/.exec(req.url);
       if (req.method === 'POST') {
         const docs = req.body as Array<{ _id: string }>;
@@ -964,6 +965,9 @@ describe('checkNightscoutWrite()', () => {
     expect(store.size).toBe(0);
     // The measured order: POST then GET then DELETE then GET.
     expect(calls.map(c => c.method)).toEqual(['POST', 'GET', 'DELETE', 'GET']);
+    // Every request on the write-test path uses the SHA-1 api-secret digest.
+    const sha1 = crypto.createHash('sha1').update('sekret').digest('hex');
+    for (const call of calls) expect(call.headers?.['api-secret']).toBe(sha1);
   });
 
   // Measured 2026-11-29: a human-readable id is refused by Nightscout with
