@@ -289,20 +289,41 @@ jobs:
       # CI; a typo there makes every container report `unhealthy` forever. Run
       # the container with placeholder config and assert the observability
       # server answers on the port the healthcheck probes.
+      #
+      # Since #341 a container with NO token and no TTY exits 78 at startup
+      # (it must not sit at a login prompt forever), so a token-less run never
+      # reaches `/healthz` and this step would fail for the wrong reason. Seed
+      # a syntactically valid, far-from-expiry token in a temp dir and point
+      # CARELINK_LOGINDATA_FILE into it. `--network none` keeps the run
+      # offline; the fetch then fails DNS and `/healthz` correctly reports 503
+      # degraded — which is exactly the state the probe must answer on.
       - name: HEALTHCHECK endpoint answers inside the container
         env:
           IMAGE: ${{ needs.publish.outputs.image }}
           VERSION: ${{ needs.publish.outputs.version }}
         run: |
           NAME="cbsmoke-$RANDOM"
-          cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+          TOKDIR="$(mktemp -d)"
+          cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$TOKDIR"; }
           trap cleanup EXIT
-          docker run -d --name "$NAME" \
+          python3 - "$TOKDIR/logindata.json" <<'PY'
+          import base64, json, sys, time
+          def b64(o):
+              return base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
+          tok = b64({'alg': 'none'}) + '.' + b64({'exp': int(time.time()) + 86400 * 365}) + '.sig'
+          json.dump({'access_token': tok, 'refresh_token': 'smoke-refresh',
+                     'client_id': 'smoke', 'token_url': 'https://invalid.invalid/oauth/token'},
+                    open(sys.argv[1], 'w'))
+          PY
+          chmod 644 "$TOKDIR/logindata.json"
+          docker run -d --name "$NAME" --network none \
             -e CARELINK_USERNAME=smoke \
             -e CARELINK_PASSWORD=smoke \
             -e API_SECRET=smoke \
             -e NS=https://nightscout.invalid \
             -e CARELINK_STATE_FILE=/tmp/state.json \
+            -e CARELINK_LOGINDATA_FILE=/tok/logindata.json \
+            -v "$TOKDIR:/tok:ro" \
             "$IMAGE:$VERSION" >/dev/null
 
           for _ in $(seq 1 30); do
