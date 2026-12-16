@@ -156,6 +156,17 @@ describe('fetchDisplayMessage', () => {
     expect(post.mock.calls[0][1]).toMatchObject({ patientId: 'jlee', role: 'carepartner' });
   });
 
+  it('refuses multiple linked patients rather than silently choosing the first', async () => {
+    const post = vi.fn();
+    await expect(fetchDisplayMessage({
+      http: mockHttp(post),
+      baseUrlCumulus: 'https://x/v13',
+      getUser: async () => ({ username: 'carer', role: 'CARE_PARTNER_OUS' }) as never,
+      getLinkedPatients: async () => [{ username: 'child-a' }, { username: 'child-b' }],
+    })).rejects.toThrow(/multiple linked patients/i);
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('sends no patientId for a plain patient account', async () => {
     const post = vi.fn().mockResolvedValue({ status: 200, data: flatPayload() });
     const getLinkedPatients = vi.fn();

@@ -71,6 +71,40 @@ describe('transform()', () => {
     ).toBeGreaterThan(0);
   });
 
+  it('refuses a frozen v13 payload aged from its newest reading (#338)', () => {
+    const now = Date.parse('2026-12-15T12:00:00Z');
+    const v13 = (readingIso: string) => ({
+      currentServerTime: now,
+      sgs: [{ sg: 120, datetime: readingIso, version: 1, timeChange: false, kind: 'SG' }],
+    }) as unknown as CareLinkData;
+
+    const stale = transform(v13('2026-12-15T09:00:00.000Z'));
+    expect(stale.stale).toBe(true);
+    expect(stale.entries).toHaveLength(0);
+
+    const fresh = transform(v13('2026-12-15T11:55:00.000Z'));
+    expect(fresh.stale).not.toBe(true);
+    expect(fresh.entries).toHaveLength(1);
+
+    // A future-dated v13 reading is not stale under the one-sided gate.
+    const future = transform(v13('2026-12-15T12:30:00.000Z'));
+    expect(future.stale).not.toBe(true);
+    expect(future.entries).toHaveLength(1);
+  });
+
+  it('does not age a legacy half-clock payload from its raw readings', () => {
+    const pumpTimeString = 'Oct 17, 2015 09:06:33';
+    const now = Date.parse('Oct 17, 2015 09:30:00');
+    const result = transform(data({
+      sMedicalDeviceTime: pumpTimeString,
+      currentServerTime: now,
+      lastMedicalDeviceDataUpdateServerTime: undefined as never,
+      sgs: [{ sg: 120, datetime: 'Oct 17, 2015 02:00:00', version: 1, timeChange: false, kind: 'SG' }] as never,
+    }));
+    expect(result.stale).not.toBe(true);
+    expect(result.entries).toHaveLength(1);
+  });
+
   describe('active insulin', () => {
     it('should include active insulin', () => {
       const pumpStatus = transform(

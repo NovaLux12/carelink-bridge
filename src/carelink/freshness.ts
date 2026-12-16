@@ -36,6 +36,7 @@
  */
 
 import type { CareLinkData } from '../types/carelink.js';
+import { newestReadingTimeMs } from '../transform/index.js';
 
 /**
  * Age beyond which a payload is treated as frozen rather than current.
@@ -58,7 +59,18 @@ export interface PayloadAge {
 }
 
 /**
- * Measure a payload's age from its own clock pair.
+ * Measure a payload's age from its own clocks.
+ *
+ * Legacy payloads carry `currentServerTime` and
+ * `lastMedicalDeviceDataUpdateServerTime`. The v13 `display/message` route
+ * omits the device-update field, so when only `currentServerTime` is present
+ * the newest reading's own timestamp is the data clock. That fallback closes
+ * the default-route blind spot (#338): a sgs-only payload used to score
+ * `fresh: true` forever even when every reading was hours old.
+ *
+ * A payload with no usable clock (`currentServerTime` absent, or no readings
+ * to age) is still treated as acceptable — unknown is not evidence of
+ * staleness.
  *
  * @param data a payload, possibly one with no clock fields at all
  */
@@ -66,20 +78,33 @@ export function payloadAge(data: CareLinkData | undefined | null): PayloadAge {
   if (!data || typeof data !== 'object') return { ageMinutes: null, fresh: true };
 
   const now = data.currentServerTime;
-  const updated = data.lastMedicalDeviceDataUpdateServerTime;
-
   if (typeof now !== 'number' || !Number.isFinite(now)) {
     return { ageMinutes: null, fresh: true };
   }
-  if (typeof updated !== 'number' || !Number.isFinite(updated)) {
-    return { ageMinutes: null, fresh: true };
+
+  const updated = data.lastMedicalDeviceDataUpdateServerTime;
+  if (typeof updated === 'number' && Number.isFinite(updated)) {
+    // A negative age means the device clock is ahead of the server. That is a
+    // future-skew clock problem, not staleness; the transform's own recency gate
+    // is one-sided (refuse only data OLDER than the threshold) and /healthz
+    // reports future skew as degraded, so do not count the fetch as failed here.
+    const ageMinutes = (now - updated) / 60_000;
+    return { ageMinutes, fresh: ageMinutes <= STALE_PAYLOAD_THRESHOLD_MINUTES };
   }
 
-  // A negative age means the device clock is ahead of the server. That is a
-  // clock problem, not staleness, and it must not be read as "maximally fresh"
-  // by clamping to 0 — report the magnitude and let the threshold decide.
-  const ageMinutes = (now - updated) / 60_000;
-  return { ageMinutes, fresh: Math.abs(ageMinutes) <= STALE_PAYLOAD_THRESHOLD_MINUTES };
+  // v13 display/message: no device clock pair, but readings carry their own
+  // time. Use the newest one relative to the payload's server clock. A payload
+  // that carries `sMedicalDeviceTime` is the legacy clock shape whose reading
+  // time needs the pump offset; do not mis-age it here.
+  if (!data.sMedicalDeviceTime) {
+    const newestReading = newestReadingTimeMs(data);
+    if (Number.isFinite(newestReading)) {
+      const ageMinutes = (now - newestReading) / 60_000;
+      return { ageMinutes, fresh: ageMinutes <= STALE_PAYLOAD_THRESHOLD_MINUTES };
+    }
+  }
+
+  return { ageMinutes: null, fresh: true };
 }
 
 /**

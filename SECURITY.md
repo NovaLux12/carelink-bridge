@@ -149,9 +149,10 @@ of these, the ADR is the place to start the conversation.
   ~30 days of continuous uptime is **untested** — `docs/validation-day-instinct.md`
   lists it as an open question, so treat any "~30 days" figure as an
   unverified expectation, not a guarantee.
-- **A 401 / 403 from CareLink forces a token refresh on
-  the next retry** rather than waiting for natural
-  expiry. This is the v0.1.4 fix.
+- **A 401 from CareLink forces a token refresh on the next retry**
+  rather than waiting for natural expiry. A 403 means the host does
+  not serve that route and fails fast without rotating the refresh
+  token. This is the v0.1.4 fix with the #338 routing distinction.
 - **A permanent Auth0 refresh failure deletes `logindata.json` and
   forces a re-login.** The rule is *positive evidence that the token
   itself is dead*, not "any 4xx": `HTTP 401` / `403`, or `400` / `422`

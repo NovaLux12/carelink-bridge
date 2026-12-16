@@ -844,6 +844,21 @@ describe('checkCumulusData()', () => {
     expect(post?.body).toMatchObject({ role: 'carepartner', patientId: 'linked-patient' });
   });
 
+  it('fails rather than guessing when a care-partner account has multiple linked patients', async () => {
+    const http = vi.fn(async (req: { method: string; url: string }) => {
+      if (req.method === 'GET' && req.url.includes('/m2m/links/patients')) {
+        return { status: 200, data: [{ username: 'child-a' }, { username: 'child-b' }] };
+      }
+      return { status: 200, data: { patientData: payload() } };
+    }) as unknown as HttpRequest;
+    const { result } = await checkCumulusData(
+      http, deepDoc, 'eu', { username: 'carer', role: 'CARE_PARTNER_OUS' }, {}, liveLogin(),
+    );
+    expect(result.status).toBe('fail');
+    expect(result.detail).toContain('with 2 linked patients');
+    expect(result.detail).toContain('child-a, child-b');
+  });
+
   it('reads CARELINK_USERNAME and CARELINK_PATIENT spellings loadConfig accepts', async () => {
     const requests: Array<{ method: string; url: string; body?: Record<string, string> }> = [];
     const http = vi.fn(async (req: { method: string; url: string; body?: Record<string, string> }) => {
