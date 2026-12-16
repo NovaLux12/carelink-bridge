@@ -336,6 +336,9 @@ export async function checkNightscout(probe: Probe, baseUrl: string | undefined,
     return [{ name: reachName, status: 'fail', detail: 'No NS URL configured.' }];
   }
   const base = baseUrl.replace(/\/+$/, '');
+  // Nightscout's api-secret protocol is SHA-1(secret) by specification, not a
+  // password hash. CodeQL flags the algorithm; the protocol leaves no choice.
+  // codeql[js/weak-cryptographic-algorithm]
   const hashed = secret ? crypto.createHash('sha1').update(secret).digest('hex') : undefined;
 
   // ⚠ `/api/v1/status.json` is NOT public on a default-install Nightscout.
@@ -740,6 +743,9 @@ export async function checkNightscoutWrite(
   if (!secret) return { name, status: 'fail', detail: 'No API_SECRET configured, so no write can be attempted.' };
 
   const base = baseUrl.replace(/\/+$/, '');
+  // Nightscout's api-secret protocol is SHA-1(secret) by specification, not a
+  // password hash. CodeQL flags the algorithm; the protocol leaves no choice.
+  // codeql[js/weak-cryptographic-algorithm]
   const headers = { 'api-secret': crypto.createHash('sha1').update(secret).digest('hex') };
   const id = disposableId(now);
   const doc = {
