@@ -52,7 +52,7 @@ describe('main.ts runtime wiring (static source assertions)', () => {
     // and persisted after that merge — never committed before the upload.
     expect(main).toContain('const acceptedEmittedIds = (transformed.emittedUnpairedIds ?? []).filter((id) =>');
     expect(main).toMatch(
-      /if \(treatmentsResult\.ok\) \{[\s\S]*?acceptedTreatmentIds[\s\S]*?knownEmittedUnpairedIds = mergeKnownUnpairedIds\([\s\S]*?acceptedEmittedIds,[\s\S]*?persistState\(\);/,
+      /if \(treatmentsResult\.ok\) \{[\s\S]*?const acceptedTreatmentIds = new Set\([\s\S]*?const acceptedEmittedIds = [\s\S]*?if \(acceptedEmittedIds\.length > 0\) \{\s*knownEmittedUnpairedIds = mergeKnownUnpairedIds\(\s*knownEmittedUnpairedIds,\s*acceptedEmittedIds,\s*\);\s*persistState\(\);\s*\}\s*\}/,
     );
     const beforeTreatments = main.split('const treatmentsResult =')[0];
     expect(beforeTreatments).not.toContain('knownEmittedUnpairedIds = mergeKnownUnpairedIds');
