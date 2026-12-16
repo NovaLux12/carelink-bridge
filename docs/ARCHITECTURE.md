@@ -146,9 +146,11 @@ sequenceDiagram
     Client->>Client: authenticate() — refresh if needed
     Client->>CL: GET /patient/connect/data or /patient/monitor/data
     CL-->>Client: CareLinkData JSON
-    alt 401/403
+    alt 401
       Client->>CL: refresh token
       Client->>CL: retry request
+    else 403 (route not served)
+      Client-->>Main: fail fast (status preserved; no refresh rotation)
     end
     Client-->>Main: CareLinkData
     Main->>Trans: transform(data, sgvLimit, opts)
@@ -927,7 +929,7 @@ the data is not uploaded — Nightscout would otherwise show a flat
 "last reading 45 minutes ago" trace that isn't useful for looping
 decisions.
 
-**Age is measured as `currentServerTime − lastMedicalDeviceDataUpdateServerTime`.**
+**Legacy age is measured as `currentServerTime − lastMedicalDeviceDataUpdateServerTime`.**
 That distinction is load-bearing and was wrong once: `currentServerTime` is the
 only field that answers "what time is it now", and it is honest to roughly
 100 ms (measured against three consecutive fetches on a live 780G, 2026-11-29).
@@ -935,6 +937,15 @@ only field that answers "what time is it now", and it is honest to roughly
 conduit last uploaded, i.e. the DATA's own timestamp, so on an offline pump the
 difference is ~0 and every payload looks maximally fresh. Measured before the
 fix: a payload two hours old was accepted against a 20-minute threshold.
+
+**The v13 `display/message` route omits the device-update clock**, so when
+`sMedicalDeviceTime` is absent too (the v13 shape) both `transform()` and the
+fetch-layer `payloadAge()` age the payload from its **newest reading** relative
+to `currentServerTime`. A legacy half-clock payload (`sMedicalDeviceTime`
+present, `lastMedicalDeviceDataUpdateServerTime` absent) is still skipped: its
+reading times need the pump offset and must not be measured raw. A future-dated
+reading is not stale under the one-sided rule; its skew is reported separately
+and `/healthz` degrades rather than treating it as fresh.
 
 **When `currentServerTime` is absent the check is SKIPPED**, and `stale` is left
 `undefined` rather than `false`. Both available substitutes are worse than
@@ -949,10 +960,12 @@ review.
 ### The stale watchdog is a SEPARATE mechanism — do not conflate them
 
 The gate above covers one condition: the payload CareLink served is itself old.
-It behaves correctly and is still not enough, because it only runs on shapes that
-carry `currentServerTime` — and the v13 `display/message` route, which is the one
-actually in use, carries no device clock at all, so on that route **the gate
-never runs**.
+It applies on the legacy clock pair and, since #338, on the v13
+`display/message` route: v13 carries `currentServerTime` but no device-update
+clock, so both the gate and fetch-layer `payloadAge()` age it from its newest
+reading. A shape with no usable clock (no `currentServerTime`, or a legacy
+half-clock carrying `sMedicalDeviceTime`) is skipped as unmeasurable rather than
+called fresh or stale.
 
 Two further conditions are the watchdog's job (`src/stale-watchdog.ts`):
 
@@ -976,13 +989,15 @@ There are four independent error-handling modules:
 
 | Module | Responsibility | Key export |
 |--------|----------------|------------|
-| `src/carelink/client.ts` `authenticate()` | Token refresh on 401/403; the `forceRefresh` flag survives successive 401s. | `(private) authenticate(forceRefresh): Promise<boolean>` |
+| `src/carelink/client.ts` `authenticate()` | Token refresh on 401; the `forceRefresh` flag survives successive 401s. A 403 means route-not-served and fails fast without rotating the refresh token. | `(private) authenticate(forceRefresh): Promise<boolean>` |
 | `src/retry-policy.ts` | Status-aware retry classification (fail-fast for permanent 4xx, `Retry-After` for 429, jittered backoff for 5xx and transport). | `decideRetry(error, options): RetryDecision` |
 | `src/refresh-failure.ts` | Distinguishes permanent Auth0 refresh failures (HTTP 400 + `invalid_grant` / `invalid_client`) from recoverable ones (5xx, 429, transport, local-disk). | `isPermanentRefreshFailure(error): boolean` |
 | `src/circuit-breaker.ts` | Closed/open/half-open breaker over consecutive fetch failures: opens after the threshold, short-circuits while open, allows one probe after the cooldown. | `CircuitBreaker` |
 
-The 401/403 path is short-circuited before `decideRetry` so the
-existing `forceRefresh` cycle still runs. The token file is
+The 401 path is short-circuited before `decideRetry` so the existing
+`forceRefresh` cycle still runs; a 403 is treated as route-not-served (the
+`urls.ts` probe table answers 403 for unserved versions) and fails fast with
+its status preserved rather than burning a token rotation. The token file is
 deleted only on a **permanent** refresh failure; recoverable
 failures retain the file so the next fetch cycle can re-attempt
 refresh. This avoids the failure mode where a transient CareLink

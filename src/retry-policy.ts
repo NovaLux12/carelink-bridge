@@ -92,9 +92,10 @@ export function decideRetry(
       return { kind: 'fail-fast', reason: 'unknown-error' };
     }
 
-    // 401/403 is handled by the auth path (forceRefresh on next
-    // attempt), not the retry policy. A bare 401 here means the auth
-    // path already failed to refresh and we should propagate.
+    // 401 is the auth path (forceRefresh on next attempt) and is
+    // short-circuited there; a 403 reaching here is route-not-served and
+    // fails fast without rotating the refresh token. A bare 401 here means
+    // the auth path already failed to refresh and we should propagate.
     if (status === 401 || status === 403) {
       return { kind: 'fail-fast', reason: 'permanent-status' };
     }

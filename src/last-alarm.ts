@@ -446,6 +446,13 @@ export function evaluateLastAlarm(
    * always passes it.
    */
   data?: Pick<CareLinkData, 'notificationHistory'>,
+  /**
+   * Optional unit normaliser for `alarm.sg`. The caller knows the payload's
+   * units (the same guarded decision it uses for readings); this module does
+   * not. Applying it here — at the single place every publisher evaluates the
+   * alarm — keeps the logged and published values in agreement.
+   */
+  normaliseSg?: (sg: number) => number,
 ): LastAlarmEvaluation | null {
   if (!alarm) return null;
   const code = normaliseAlarmCode(alarm.code);
@@ -463,13 +470,14 @@ export function evaluateLastAlarm(
   // as recorded in the retained log. Both were typed and read by nothing, so a
   // low-glucose alarm published "Urgent Low" with no indication of how low.
   //
-  // ⚠ Already in the payload's unit — NOT normalised here, because this module
-  // has no access to `bgUnits` and guessing would turn a 3.9 mmol reading into a
-  // 3.9 mg/dL one. The caller (`transform`) converts with the same unit decision
-  // it uses for readings, so a mmol account publishes mg/dL consistently.
-  const sg = typeof alarm.sg === 'number' && Number.isFinite(alarm.sg) && alarm.sg > 0
+  // ⚠ Raw value in the payload's unit. When a caller supplies `normaliseSg`
+  // (transform and the stale-payload alarm path do), it is converted with the
+  // same mmol/mg-dL unit decision used for readings; without the callback the
+  // value is left untouched. Never guess the unit inside this module.
+  const rawSg = typeof alarm.sg === 'number' && Number.isFinite(alarm.sg) && alarm.sg > 0
     ? alarm.sg
     : undefined;
+  const sg = rawSg !== undefined && normaliseSg ? normaliseSg(rawSg) : rawSg;
 
   return {
     annotation: {

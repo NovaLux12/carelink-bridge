@@ -63,6 +63,25 @@ export function isVendorHost(hostname: string): boolean {
  * password/token to the host that was just judged untrustworthy, which is the
  * exact outcome this check exists to prevent.
  */
+export function assertVendorUrl(urlString: string, where: string): void {
+  let url: URL;
+  try {
+    url = new URL(urlString);
+  } catch {
+    throw new Error(
+      `Refusing to send CareLink credentials to unparseable URL "${String(urlString)}" (from ${where}). ` +
+        `This response was not trusted.`,
+    );
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error(
+      `Refusing to send CareLink credentials over ${url.protocol} to "${url.hostname}" (from ${where}): ` +
+        `only https:// URLs are allowed. This response was not trusted.`,
+    );
+  }
+  assertVendorHost(url.hostname, where);
+}
+
 export function assertVendorHost(hostname: string, where: string): void {
   if (isVendorHost(hostname)) return;
   throw new Error(

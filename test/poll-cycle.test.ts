@@ -229,6 +229,32 @@ describe('#321: a critical alarm is logged and annotated even when the payload i
     expect(alarmOnlyDeviceStatus(plain)).toBeNull();
   });
 
+  it('normalises last_alarm.sg on BOTH the fresh and refused paths for a mmol payload', () => {
+    const mmolSgs = [sg(6.5, '2026-12-04T09:00:00.000Z'), sg(7.2, '2026-12-04T09:05:00.000Z')];
+    const alarm = {
+      type: 'ALARM', version: 1, flash: false,
+      datetime: new Date(NOW - 10_000).toISOString(),
+      kind: 'Alarm', code: 4, sg: 3.4,
+    } as never;
+    const base = {
+      bgunits: 'MMOL_L', bgUnits: 'MMOL_L', sgBelowLimit: 3.8, aboveHyperLimit: 10,
+      sgs: mmolSgs, lastAlarm: alarm,
+    };
+    const fresh = transform(payload(mmolSgs, base));
+    expect(fresh.devicestatus[0].last_alarm!.sg).toBe(61);
+    const refused = payload(mmolSgs, { ...base, lastMedicalDeviceDataUpdateServerTime: NOW - 30 * 60_000 });
+    expect(transform(refused).stale).toBe(true);
+    expect(alarmOnRefusedPayload(refused)!.annotation.sg).toBe(61);
+    expect(alarmOnlyDeviceStatus(refused)!.last_alarm.sg).toBe(61);
+  });
+
+  it('a stale payload with no alarm still has no annotation', () => {
+    const plain = payload([sg(120, '2026-12-04T09:05:00.000Z')], {
+      lastMedicalDeviceDataUpdateServerTime: NOW - 30 * 60_000,
+    });
+    expect(alarmOnRefusedPayload(plain)).toBeNull();
+  });
+
   it('main.ts calls the alarm path inside the stale branch, before checkStale', () => {
     // Wiring: the helper existing is not the fix — the loop must call it while
     // it still refuses the payload.
