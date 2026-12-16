@@ -7,9 +7,11 @@
  * exponential delay, use status-aware retry").
  *
  * Behaviors (load-bearing for safety):
- *   - Permanent 4xx (other than 401/403, which the auth path handles):
- *     fail fast. Retrying a 404 or 403 just hammers a host that has
- *     nothing to give us.
+ *   - Permanent 4xx, including route-not-served 403 and a bare 401 that
+ *     reaches here after the auth path failed to refresh: fail fast. Retrying
+ *     a 404 or 403 just hammers a host that has nothing to give us. A 401 is
+ *     normally handled by the auth path (forceRefresh on next attempt) before
+ *     this policy runs.
  *   - 429 Too Many Requests: honour the `Retry-After` header value
  *     (seconds or HTTP-date) up to a ceiling. The server is the
  *     authority on how long to wait.
