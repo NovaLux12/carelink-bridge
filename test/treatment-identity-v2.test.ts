@@ -287,9 +287,10 @@ describe('pairing tolerance is 90 s, inclusive', () => {
 describe('#358 one-poll deferral for a meal published before its bolus', () => {
   const MEAL = { dateTime: '2026-12-02T09:00:00.000Z', type: 'MEAL', amount: 45 };
   const BOLUS = { dateTime: '2026-12-02T09:00:20.000Z', type: 'INSULIN', deliveredFastAmount: 3 };
-  const mapWith = (markers: M[], knownUnpairedIds: string[]) =>
+  const mapWith = (markers: M[], knownUnpairedIds: string[], emittedUnpairedIds: string[] = []) =>
     mapMarkers(markers as Parameters<typeof mapMarkers>[0], ANCHOR, resolver(ANCHOR), {
       knownUnpairedIds,
+      emittedUnpairedIds,
     });
 
   it('holds a meal-first standalone row for one poll, then emits it under its held id', () => {
@@ -339,6 +340,46 @@ describe('#358 one-poll deferral for a meal published before its bolus', () => {
     expect(paired.treatments).toHaveLength(1);
     expect(paired.treatments[0].eventType).toBe('Meal Bolus');
     expect(paired.unpairedIds).toEqual([]);
+  });
+
+  it('emits insulin-only when the partner arrives after the carb row was already published', () => {
+    // Meal appears two polls before a bolus whose timestamp is still within the
+    // 90 s pairing tolerance. Poll 2 publishes the Carb Correction; poll 3 must
+    // not repeat the 45 g under the bolus anchor's Meal Bolus id.
+    const LATE_BOLUS = { dateTime: '2026-12-02T09:00:50.000Z', type: 'INSULIN', deliveredFastAmount: 3 };
+    const p1 = mapWith([MEAL], []);
+    const held = p1.unpairedIds!;
+    expect(p1.treatments).toHaveLength(0);
+
+    const p2 = mapWith([MEAL], held);
+    expect(p2.treatments).toHaveLength(1);
+    expect(p2.treatments[0].eventType).toBe('Carb Correction');
+    expect(p2.treatments[0].carbs).toBe(45);
+    expect(p2.emittedUnpairedIds).toEqual([p2.treatments[0]._id]);
+
+    const p3 = mapWith([MEAL, LATE_BOLUS], held, p2.emittedUnpairedIds);
+    expect(p3.treatments).toHaveLength(1);
+    expect(p3.treatments[0].eventType).toBe('Correction Bolus');
+    expect(p3.treatments[0].carbs).toBeUndefined();
+    expect(p3.treatments[0].insulin).toBe(3);
+    // Same bolus anchor id the stateless paired row would use, so a bolus
+    // marker seen alone on a later poll updates the same row.
+    const stateless = mapWith([MEAL, LATE_BOLUS], []);
+    expect(p3.treatments[0]._id).toBe(stateless.treatments[0]._id);
+    expect(p3.treatments[0]._id).not.toBe(p2.treatments[0]._id);
+  });
+
+  it('emits an old standalone meal immediately instead of holding a marker that may drain', () => {
+    // First sighting after a restart/outage can be a meal near the 24 h window
+    // edge; holding it for a second sighting loses it when the marker drains.
+    const oldAnchor = Date.parse('2026-12-02T12:00:00.000Z'); // meal 09:00 is 3 h old
+    const first = mapMarkers([MEAL] as Parameters<typeof mapMarkers>[0], oldAnchor, resolver(oldAnchor), {
+      knownUnpairedIds: [],
+      emittedUnpairedIds: [],
+    });
+    expect(first.treatments).toHaveLength(1);
+    expect(first.treatments[0].eventType).toBe('Carb Correction');
+    expect(first.emittedUnpairedIds).toEqual([first.treatments[0]._id]);
   });
 
   it('treats two structurally identical MEAL markers as two distinct events', () => {

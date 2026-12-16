@@ -12,6 +12,27 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Deferral residual fixes (2026-12-15 transform audit)
+
+- **A delayed partner bolus no longer republishes carbs under a second id.**
+  When a deferred standalone Carb Correction was already emitted on poll 2 and
+  its bolus becomes pair-eligible on poll 3 (still within the 90 s pairing
+  tolerance), the paired row is now an insulin-only `Correction Bolus` under the
+  bolus anchor; carbs appear once and the bolus anchor still prevents duplicate
+  insulin at the 24 h window edge. `emittedUnpairedIds` is returned, merged and
+  persisted only for standalone rows the treatments POST echoed (a failed or
+  short-echoed write records nothing, so the next poll re-offers the carbs),
+  and is capped at 200 like `knownUnpairedIds`.
+- **Old standalone meals are emitted immediately instead of being held.**
+  A marker more than 60 minutes older than the payload anchor (the first
+  sighting after a restart or long outage, near the rolling-window edge) used to
+  be held for a second sighting it might never get; it now emits on first
+  sighting, matching pre-#358 behaviour for the edge.
+- **`identityOf()` comment corrected**: the minute floor keeps the measured
+  :29–:31 family stable but a ±1 s restatement across :59↔:00 can still split
+  the id; the limitation and the re-keying cost of moving the boundary are now
+  stated instead of claiming the wobble cannot cross it.
+
 ### Runtime/observability fixes (2026-12-15 audit 3)
 
 - **The #308 future-skew signal is now wired from `advanceDataAge()` into

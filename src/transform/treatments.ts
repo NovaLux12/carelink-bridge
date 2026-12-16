@@ -134,6 +134,15 @@ export const MARKER_SLOT_MS = 300_000;
  * decides how far away a candidate may be when nothing closer exists.
  */
 export const PAIRING_TOLERANCE_MS = 90_000;
+/**
+ * Only hold a standalone MEAL row when it is recent relative to the payload
+ * anchor. A first sighting of a meal near the 24 h rolling-window edge (after a
+ * restart or long outage) can drain before the next poll; holding it would lose
+ * the carb entry permanently because its marker is gone on the next payload.
+ * Recent meals are held for one poll so a partner bolus can pair first; old
+ * ones emit immediately, preserving the pre-#358 behaviour for the edge.
+ */
+export const MAX_DEFER_AGE_MS = 60 * 60_000;
 export const MARKER_LAST_SLOT = 287;
 
 export { KNOWN_UNPAIRED_ID_LIMIT, mergeKnownUnpairedIds } from './known-unpaired.js';
@@ -277,9 +286,17 @@ export function markerTimeOrOffset(
  * live account, 126 of 558 insulin rows (22.6%) carry a second of :29–:31:
  * the jitter sits exactly ON the :30 boundary. Rounding there turns a ±1 s
  * wobble into a whole-minute change (17:54:29 → bucket N, 17:54:30 → N+1),
- * minting a second id for one dose. FLOOR, not round: every second within a
- * wall-clock minute lands in that minute's bucket, so the wobble cannot cross
- * it whichever route stated the second.
+ * minting a second id for one dose. FLOOR, not round: that keeps the measured
+ * :29–:31 family inside one minute bucket.
+ *
+ * LIMITATION (proven by probe, not observed live): a restated second within
+ * ~1 s of a minute boundary (:59 → :00) can still land in adjacent buckets and
+ * mint a second id. No fixed bucket offset removes every boundary; moving it
+ * would also re-key stored rows, so the offset is NOT changed silently. A
+ * change would need a one-off reconciliation after measuring the preimage
+ * recovery. Moving the boundary off the two reported second families (:00 and
+ * :30) would require a 30 s bucket anchored at :15, which is only safe if the
+ * restatement span stays under 15 s (measured span: 3 s).
  *
  * The cost is mirrored, not removed: two genuinely distinct doses a second or
  * two apart on opposite sides of :30 now share a bucket where rounding split
@@ -728,6 +745,14 @@ export interface MarkerMappingResult {
    * poll (or the paired Meal Bolus is emitted once if the partner arrives).
    */
   unpairedIds?: string[];
+  /**
+   * Standalone MEAL identifiers actually emitted as `Carb Correction` rows in
+   * this poll while deferral was active. Persisted by main.ts so that if the
+   * partner bolus turns up on a later poll, the paired row is emitted as an
+   * insulin-only Correction Bolus (under the bolus anchor) instead of repeating
+   * the carbs a second time under a different identifier.
+   */
+  emittedUnpairedIds?: string[];
 }
 
 /**
@@ -781,6 +806,13 @@ export interface MarkerContext {
    * add a poll of latency to correction insulin.
    */
   knownUnpairedIds?: readonly string[];
+  /**
+   * Identifiers of standalone Carb Correction rows already emitted in an
+   * earlier deferred poll. When a meal pairs later, the paired row suppresses
+   * its carbs (they are already published under the remembered id) and emits
+   * an insulin-only Correction Bolus under the bolus anchor.
+   */
+  emittedUnpairedIds?: readonly string[];
 }
 
 /**
@@ -894,6 +926,7 @@ export function mapMarkers(
   const deferUnpaired = ctx?.knownUnpairedIds !== undefined;
   if (deferUnpaired) out.unpairedIds = [];
   const knownUnpaired = new Set(ctx?.knownUnpairedIds ?? []);
+  const emittedUnpaired = new Set(ctx?.emittedUnpairedIds ?? []);
   if (!Array.isArray(markers) || markers.length === 0) return out;
   // Snap once, here, so every marker in this payload is dated off the same
   // slot-aligned grid — see quantiseAnchor() for why the raw anchor is unusable.
@@ -1517,17 +1550,44 @@ export function mapMarkers(
       // A paired 0 g meal is a bolus with no carbs; writing `carbs: 0` would
       // assert a carb entry that does not exist.
       //
-      // NOTE `emit()`'s eventType does NOT reach the id: a MEAL hashes the same
-      // whether it is published as `Meal Bolus` here or as `Carb Correction`
-      // below, which is what lets a later poll's paired payload replace the
-      // earlier bare row instead of adding a second one (#301).
-      const t = emit(identityMarker, 'Meal Bolus',
-        carbs === undefined || carbs === 0 ? undefined : round(carbs),
-        insulin === undefined ? undefined : round(insulin));
-      if (t) {
-        applyBolusShape(t, bolus);
-        const note = bolusNote(bolus);
-        if (note && note !== 'carelink-marker') t.notes = note;
+      // If the standalone Carb Correction was already emitted on an earlier
+      // deferred poll (e.g. bolus arrived 2+ polls later while still within the
+      // 90 s pairing tolerance), the carbs are already in Nightscout under the
+      // MEAL id. Emit only the insulin under the bolus anchor as a Correction
+      // Bolus so carbs are counted once and the bolus still cannot double at
+      // the 24 h window edge.
+      const mealCreated = meal.at;
+      const mealId =
+        mealCreated !== null && Number.isFinite(mealCreated)
+          ? idForMarker(mealMarker, mealCreated)
+          : null;
+      const carbsAlreadyPublished = mealId !== null && emittedUnpaired.has(mealId);
+      if (carbsAlreadyPublished) {
+        const t = emit(
+          identityMarker,
+          'Correction Bolus',
+          undefined,
+          insulin === undefined ? undefined : round(insulin),
+        );
+        if (t) {
+          applyBolusShape(t, bolus);
+          const note = bolusNote(bolus);
+          if (note && note !== 'carelink-marker') t.notes = note;
+        }
+      } else {
+        // NOTE `emit()`'s eventType does NOT reach the id: a MEAL hashes the
+        // same whether it is published as `Meal Bolus` here or as
+        // `Carb Correction` below, which is what lets a later poll's paired
+        // payload replace the earlier bare row instead of adding a second one
+        // (#301).
+        const t = emit(identityMarker, 'Meal Bolus',
+          carbs === undefined || carbs === 0 ? undefined : round(carbs),
+          insulin === undefined ? undefined : round(insulin));
+        if (t) {
+          applyBolusShape(t, bolus);
+          const note = bolusNote(bolus);
+          if (note && note !== 'carelink-marker') t.notes = note;
+        }
       }
     } else if (carbs !== undefined && carbs > 0) {
       // A meal with no bolus still happened; record the carbs.
@@ -1535,14 +1595,22 @@ export function mapMarkers(
       // next payload the paired Meal Bolus is emitted once under the bolus
       // anchor and no Carb Correction row was ever published. If the meal is
       // still alone next poll, `knownUnpairedIds` lets it emit under its
-      // remembered identifier.
+      // remembered identifier. Old markers (near the rolling-window edge) emit
+      // immediately instead of being held, so a marker that drains before the
+      // next poll is not lost.
       const created = resolveTime(identityMarker);
+      let standaloneId: string | null = null;
       if (deferUnpaired && created !== null) {
-        const standaloneId = idForMarker(identityMarker, created);
+        standaloneId = idForMarker(identityMarker, created);
         out.unpairedIds!.push(standaloneId);
-        if (!knownUnpaired.has(standaloneId)) continue;
+        const recent = Number.isFinite(anchorMs) && anchorMs - created <= MAX_DEFER_AGE_MS;
+        if (!knownUnpaired.has(standaloneId) && recent) continue;
       }
-      emit(identityMarker, 'Carb Correction', round(carbs));
+      const t = emit(identityMarker, 'Carb Correction', round(carbs));
+      if (t && standaloneId !== null) {
+        out.emittedUnpairedIds = out.emittedUnpairedIds ?? [];
+        out.emittedUnpairedIds.push(standaloneId);
+      }
     } else {
       // 0 g of carbs corrects nothing and asserts nothing: an empty event.
       countUnmapped('MEAL(zero amount)');
@@ -1753,5 +1821,6 @@ export function mapMarkers(
   out.suspendLevel = sawSuspendMarker ? suspendLevel : null;
 
   if (out.unpairedIds) out.unpairedIds = [...new Set(out.unpairedIds)];
+  if (out.emittedUnpairedIds) out.emittedUnpairedIds = [...new Set(out.emittedUnpairedIds)];
   return out;
 }

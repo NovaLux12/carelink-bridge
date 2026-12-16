@@ -1101,5 +1101,6 @@ describe('#358 transform propagates knownUnpairedIds and defers standalone rows'
     expect(second.treatments).toHaveLength(1);
     expect(second.treatments[0]['eventType']).toBe('Carb Correction');
     expect(second.treatments[0]['_id']).toBe(first.unpairedIds![0]);
+    expect(second.emittedUnpairedIds).toEqual([first.unpairedIds![0]]);
   });
 });
