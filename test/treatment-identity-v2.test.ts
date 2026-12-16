@@ -355,6 +355,15 @@ describe('#358 one-poll deferral for a meal published before its bolus', () => {
     expect(second.treatments).toHaveLength(2);
   });
 
+  it('dedupes the same marker reference appearing twice (defensive for direct callers, not a wire shape)', () => {
+    // JSON.parse never produces one object referenced twice; pin the Set in
+    // mapMarkers so a direct caller that passes the same reference twice still
+    // gets one held id rather than a duplicate.
+    const out = mapWith([MEAL, MEAL], []);
+    expect(out.treatments).toHaveLength(0);
+    expect(out.unpairedIds).toHaveLength(1);
+  });
+
   it('reads carbs from `value` when a legacy MEAL marker has no `amount`', () => {
     const res = mapMarkers([{ index: 280, type: 'MEAL', value: 45 }], ANCHOR);
     expect(res.treatments).toHaveLength(1);

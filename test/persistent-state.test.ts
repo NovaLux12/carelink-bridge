@@ -254,10 +254,22 @@ describe('persistent-state', () => {
     fs.writeFileSync(file, JSON.stringify({ version: 1, consecutiveFailures: 'three' }));
     expect(loadPersistentState(file)).toEqual(defaultState());
     // Complete, well-shaped files with an out-of-range version must still be
-    // rejected by the version bound (not merely by missing fields).
-    fs.writeFileSync(file, JSON.stringify({ ...defaultState(), version: 999 }));
+    // rejected by the version bound (not merely by missing fields). Use
+    // non-default limits so a bound-less migrate would return them rather than
+    // the defaults, keeping this test able to fail.
+    fs.writeFileSync(file, JSON.stringify({
+      ...defaultState(),
+      version: 999,
+      consecutiveFailures: 7,
+      lastSuccessTimestamp: 12345,
+    }));
     expect(loadPersistentState(file)).toEqual(defaultState());
-    fs.writeFileSync(file, JSON.stringify({ ...defaultState(), version: 0 }));
+    fs.writeFileSync(file, JSON.stringify({
+      ...defaultState(),
+      version: 0,
+      consecutiveFailures: 7,
+      lastSuccessTimestamp: 12345,
+    }));
     expect(loadPersistentState(file)).toEqual(defaultState());
   });
 

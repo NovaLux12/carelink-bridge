@@ -42,9 +42,10 @@ record, not reconstructed.
   fallback test, a real two-object additive MEAL test, the
   `carelink_last_success_timestamp_seconds` metric test, a configured
   `/healthz` threshold test, a 204-with-body test, whitespace-role rejection,
-  complete-file version bounds for persistent state, SHA-1 api-secret header
-  assertions on the doctor write path, and a static guard that `main.ts` feeds
-  devicestatus content changes into the recency filter.
+  non-default complete-file version bounds for persistent state, SHA-1
+  api-secret header assertions on the doctor write path, and a static guard
+  that `main.ts` feeds devicestatus content changes into the recency filter.
+  The defensive same-reference unpairedIds dedupe line retains its own test.
 
 ### Runtime/doctor/config reliability fixes (2026-12-15 audit)
 
