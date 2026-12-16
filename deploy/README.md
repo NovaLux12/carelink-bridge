@@ -335,11 +335,13 @@ npm run login           # host only; writes ~/carelink-bridge/logindata.json
 #     not move on a manual rebuild, but it does move when the next release is cut.
 docker pull ghcr.io/novalux12/carelink-bridge:0.5.9
 docker run -d --name carelink-bridge --env-file .env \
+  --stop-timeout 90 \
   -e CARELINK_LOGINDATA_FILE=/data/logindata.json -v carelink-data:/data \
   ghcr.io/novalux12/carelink-bridge:0.5.9
 #     …or build it locally if you want to run a commit that has no release.
 # docker build -t carelink-bridge .
 # docker run -d --name carelink-bridge --env-file .env \
+#   --stop-timeout 90 \
 #   -e CARELINK_LOGINDATA_FILE=/data/logindata.json -v carelink-data:/data \
 #   carelink-bridge
 #
