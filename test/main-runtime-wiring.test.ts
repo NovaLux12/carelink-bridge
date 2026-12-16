@@ -44,11 +44,18 @@ describe('main.ts runtime wiring (static source assertions)', () => {
       /transform\(data, config\.sgvLimit, \{\s*suspendedPreviously: suspended,\s*(?:\/\/[^\n]*\n\s*)*knownUnpairedIds,\s*(?:\/\/[^\n]*\n\s*)*emittedUnpairedIds: knownEmittedUnpairedIds,\s*\}\)/,
     );
     expect(main).toContain('knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds)');
-    expect(main).toContain('knownEmittedUnpairedIds = mergeKnownUnpairedIds(');
     expect(main).toContain('Array.isArray(persisted.knownUnpairedIds)');
     expect(main).toContain('Array.isArray(persisted.emittedUnpairedIds)');
     expect(main).toContain('let knownUnpairedIds: string[]');
     expect(main).toContain('emittedUnpairedIds: knownEmittedUnpairedIds');
+    // Emitted carb ids are merged only from rows the treatments POST echoed,
+    // and persisted after that merge — never committed before the upload.
+    expect(main).toContain('const acceptedEmittedIds = (transformed.emittedUnpairedIds ?? []).filter((id) =>');
+    expect(main).toMatch(
+      /if \(treatmentsResult\.ok\) \{[\s\S]*?acceptedTreatmentIds[\s\S]*?knownEmittedUnpairedIds = mergeKnownUnpairedIds\([\s\S]*?acceptedEmittedIds,[\s\S]*?persistState\(\);/,
+    );
+    const beforeTreatments = main.split('const treatmentsResult =')[0];
+    expect(beforeTreatments).not.toContain('knownEmittedUnpairedIds = mergeKnownUnpairedIds');
   });
 
   it('wires the future-skew clock into metrics, /healthz and the watchdog (#308)', () => {

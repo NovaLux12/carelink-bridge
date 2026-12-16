@@ -500,13 +500,6 @@ async function requestLoop(): Promise<void> {
         if (transformed.unpairedIds !== undefined) {
           knownUnpairedIds = mergeKnownUnpairedIds(knownUnpairedIds, transformed.unpairedIds);
         }
-        if (transformed.emittedUnpairedIds !== undefined) {
-          knownEmittedUnpairedIds = mergeKnownUnpairedIds(
-            knownEmittedUnpairedIds,
-            transformed.emittedUnpairedIds,
-          );
-        }
-
         lastSuccessTimestamp = Date.now();
         // Do NOT clear the stale flag or gauge here: a successful FETCH is not
         // a recovered FEED. checkStale() owns both and clears only when a new
@@ -586,6 +579,27 @@ async function requestLoop(): Promise<void> {
           treatmentsUrl,
           (row: unknown) => String((row as { _id?: string })._id ?? ''),
         );
+        if (treatmentsResult.ok) {
+          // Only remember standalone carb rows the server actually echoed;
+          // committing before the POST loses the carbs forever when the write
+          // fails, because the next poll's paired row then sees the id as
+          // already published and emits insulin-only.
+          const acceptedTreatmentIds = new Set(
+            treatmentsResult.accepted.map((row: unknown) =>
+              String((row as { _id?: string })._id ?? ''),
+            ),
+          );
+          const acceptedEmittedIds = (transformed.emittedUnpairedIds ?? []).filter((id) =>
+            acceptedTreatmentIds.has(id),
+          );
+          if (acceptedEmittedIds.length > 0) {
+            knownEmittedUnpairedIds = mergeKnownUnpairedIds(
+              knownEmittedUnpairedIds,
+              acceptedEmittedIds,
+            );
+            persistState();
+          }
+        }
         if (transformed.suspendLevel !== null && transformed.suspendLevel !== undefined) {
           suspended = suspendLevelAfterDelivery(
             suspended,
