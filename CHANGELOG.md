@@ -20,7 +20,9 @@ record, not reconstructed.
   tolerance), the paired row is now an insulin-only `Correction Bolus` under the
   bolus anchor; carbs appear once and the bolus anchor still prevents duplicate
   insulin at the 24 h window edge. `emittedUnpairedIds` is returned, merged and
-  persisted (capped at 200 like `knownUnpairedIds`).
+  persisted only for standalone rows the treatments POST echoed (a failed or
+  short-echoed write records nothing, so the next poll re-offers the carbs),
+  and is capped at 200 like `knownUnpairedIds`.
 - **Old standalone meals are emitted immediately instead of being held.**
   A marker more than 60 minutes older than the payload anchor (the first
   sighting after a restart or long outage, near the rolling-window edge) used to
