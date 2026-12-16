@@ -85,10 +85,11 @@ export function payloadAge(data: CareLinkData | undefined | null): PayloadAge {
   const updated = data.lastMedicalDeviceDataUpdateServerTime;
   if (typeof updated === 'number' && Number.isFinite(updated)) {
     // A negative age means the device clock is ahead of the server. That is a
-    // clock problem, not staleness, and it must not be read as "maximally fresh"
-    // by clamping to 0 — report the magnitude and let the threshold decide.
+    // future-skew clock problem, not staleness; the transform's own recency gate
+    // is one-sided (refuse only data OLDER than the threshold) and /healthz
+    // reports future skew as degraded, so do not count the fetch as failed here.
     const ageMinutes = (now - updated) / 60_000;
-    return { ageMinutes, fresh: Math.abs(ageMinutes) <= STALE_PAYLOAD_THRESHOLD_MINUTES };
+    return { ageMinutes, fresh: ageMinutes <= STALE_PAYLOAD_THRESHOLD_MINUTES };
   }
 
   // v13 display/message: no device clock pair, but readings carry their own
@@ -99,7 +100,7 @@ export function payloadAge(data: CareLinkData | undefined | null): PayloadAge {
     const newestReading = newestReadingTimeMs(data);
     if (Number.isFinite(newestReading)) {
       const ageMinutes = (now - newestReading) / 60_000;
-      return { ageMinutes, fresh: Math.abs(ageMinutes) <= STALE_PAYLOAD_THRESHOLD_MINUTES };
+      return { ageMinutes, fresh: ageMinutes <= STALE_PAYLOAD_THRESHOLD_MINUTES };
     }
   }
 

@@ -45,6 +45,13 @@ record, not reconstructed.
   absent; a frozen payload is refused and counted as a failed fetch. The
   fallback is skipped when `sMedicalDeviceTime` is present because that legacy
   reading time needs the pump offset.
+- **Fetch-layer freshness now uses the transform's one-sided rule for future
+  skew.** A negative age (device clock or reading timestamp ahead of
+  `currentServerTime`) is reported raw but is not treated as staleness, so a
+  fast pump clock cannot count failed fetches toward the breaker while the
+  transform publishes the same payload; `/healthz` remains the future-skew
+  signal. Tests pin the one-sided rule and the legacy half-clock shape
+  (`sMedicalDeviceTime` present, no device-update clock) on both layers.
 - **`last_alarm.sg` is converted to mg/dL on the refused-payload path too.**
   The mmol→mg/dL conversion moved into `evaluateLastAlarm()` via a caller
   normaliser, so `alarmOnRefusedPayload()` / `alarmOnlyDeviceStatus()` publish

@@ -820,7 +820,8 @@ describe('checkCumulusData()', () => {
       http, deepDoc, 'eu', { username: 'carer', role: 'CARE_PARTNER_OUS' }, {}, liveLogin(),
     );
     expect(result.status).toBe('fail');
-    expect(result.detail).toMatch(/multiple linked patients|linked patients/i);
+    expect(result.detail).toContain('with 2 linked patients');
+    expect(result.detail).toContain('child-a, child-b');
   });
 });
 
