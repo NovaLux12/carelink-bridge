@@ -304,7 +304,7 @@ describe('transport hardening', () => {
     expect(axiosInstance.post).not.toHaveBeenCalled();
   });
 
-  it('counts a frozen v13 sgs-only payload as a failure, not a success', async () => {
+  it('counts a frozen v13 sgs-only payload as upstream-stale, not a success (#370)', async () => {
     const NOW = Date.parse('2026-12-15T12:00:00Z');
     const staleV13 = {
       currentServerTime: NOW,
@@ -337,7 +337,12 @@ describe('transport hardening', () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
       await client.fetch();
-      expect(client.getConsecutiveFailures()).toBeGreaterThan(0);
+      // #370: the load-bearing half of the original assertion stands — a
+      // frozen payload must never log `Success!` (that false success is what
+      // #338 fixed). The accounting half changes: upstream-stale, not a
+      // breaker failure, so consecutiveFailures stays 0 through a freeze.
+      expect(client.getConsecutiveFailures()).toBe(0);
+      expect(client.isUpstreamStale()).toBe(true);
       const lines = logSpy.mock.calls.map((c) => String(c[c.length - 1]));
       expect(lines.some((l) => /Success!/.test(l))).toBe(false);
     } finally {

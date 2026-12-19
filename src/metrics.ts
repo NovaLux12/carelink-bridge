@@ -17,7 +17,7 @@
  *   console.log(metrics.renderPrometheus());
  */
 
-export type FetchResult = 'success' | 'failure';
+export type FetchResult = 'success' | 'failure' | 'stale';
 export type UploadEndpoint = 'entries' | 'devicestatus' | 'treatments';
 
 /**
@@ -43,6 +43,12 @@ export const UPLOAD_FAILURE_REASONS: readonly UploadFailureReason[] = [
 
 let fetchesSuccess = 0;
 let fetchesFailure = 0;
+/** Frozen-but-reachable polls (#370): neither success nor failure. */
+let fetchesStale = 0;
+/** Completed upstream-freeze episodes this process (#370). */
+let freezeEpisodes = 0;
+/** Worst payload age (minutes) seen in any episode this process (#370). */
+let freezeMaxAgeMinutes = 0;
 let uploadsEntries = 0;
 let uploadsDevicestatus = 0;
 let uploadsTreatments = 0;
@@ -80,7 +86,18 @@ const MAX_DURATIONS = 100;
 
 export function incFetch(result: FetchResult): void {
   if (result === 'success') fetchesSuccess++;
+  else if (result === 'stale') fetchesStale++;
   else fetchesFailure++;
+}
+
+/**
+ * Record upstream-freeze state from the client's tracker (#370). Called by
+ * main.ts after each poll with the tracker's own counters, so the exposition
+ * and the client cannot disagree about episode counts or worst age.
+ */
+export function setFreezeState(state: { episodes: number; maxAgeMinutes: number }): void {
+  freezeEpisodes = state.episodes;
+  freezeMaxAgeMinutes = state.maxAgeMinutes;
 }
 
 export function incUpload(endpoint: UploadEndpoint, count = 1): void {
@@ -189,6 +206,9 @@ export function getSnapshot() {
   return {
     fetchesSuccess,
     fetchesFailure,
+    fetchesStale,
+    freezeEpisodes,
+    freezeMaxAgeMinutes,
     uploadsEntries,
     uploadsDevicestatus,
     uploadsTreatments,
@@ -208,6 +228,9 @@ export function getSnapshot() {
 export function reset(): void {
   fetchesSuccess = 0;
   fetchesFailure = 0;
+  fetchesStale = 0;
+  freezeEpisodes = 0;
+  freezeMaxAgeMinutes = 0;
   uploadsEntries = 0;
   uploadsDevicestatus = 0;
   uploadsTreatments = 0;
@@ -246,6 +269,10 @@ export function renderPrometheus(): string {
   lines.push('# TYPE carelink_fetches_total counter');
   lines.push(`carelink_fetches_total{result="success"} ${fetchesSuccess}`);
   lines.push(`carelink_fetches_total{result="failure"} ${fetchesFailure}`);
+  // #370: a frozen-but-reachable upstream is neither. Counting it as failure
+  // fed the breaker; counting it as success hid the stall. Its own result so
+  // an alert can fire on rate(...{result="stale"}) without touching failure.
+  lines.push(`carelink_fetches_total{result="stale"} ${fetchesStale}`);
   lines.push('');
 
   lines.push('# HELP carelink_uploads_total Total Nightscout uploads');
@@ -306,6 +333,18 @@ export function renderPrometheus(): string {
   lines.push('# HELP carelink_stale Whether the feed is stale: no new READING within the threshold (1), regardless of whether polling still succeeds (0)');
   lines.push('# TYPE carelink_stale gauge');
   lines.push(`carelink_stale ${stale ? 1 : 0}`);
+  lines.push('');
+
+  // #370: freeze-episode accounting. Episodes are maximal runs of consecutive
+  // stale polls (completed ones retained in the counter); max age is the worst
+  // payload age seen in any episode. Both stay 0 on a feed that never froze.
+  lines.push('# HELP carelink_upstream_freeze_episodes_total Completed upstream-freeze episodes (consecutive stale-200 polls ended)');
+  lines.push('# TYPE carelink_upstream_freeze_episodes_total counter');
+  lines.push(`carelink_upstream_freeze_episodes_total ${freezeEpisodes}`);
+  lines.push('');
+  lines.push('# HELP carelink_upstream_freeze_max_age_minutes Worst frozen-payload age (minutes) seen this process');
+  lines.push('# TYPE carelink_upstream_freeze_max_age_minutes gauge');
+  lines.push(`carelink_upstream_freeze_max_age_minutes ${freezeMaxAgeMinutes}`);
   lines.push('');
 
   if (fetchDurationsMs.length > 0) {

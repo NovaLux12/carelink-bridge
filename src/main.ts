@@ -224,10 +224,22 @@ if (config.metricsPort > 0) {
     getStatus: () => {
       const circuitOpen = client.isCircuitOpen();
       metrics.setCircuitOpen(circuitOpen);
+      // #370: a frozen-but-reachable upstream is its own verdict, not
+      // `degraded`. Passing the tracker's state here is what makes
+      // /healthz distinguish "CareLink stopped publishing" (upstream-stale,
+      // breaker closed, polling at full rate) from "the bridge cannot reach
+      // CareLink" (degraded, breaker open). Omitting it restores the
+      // conflation this field exists to end.
+      const freeze = client.getFreezeState();
+      metrics.setFreezeState(freeze);
       return {
         lastSuccessTimestamp,
         consecutiveFailures: client.getConsecutiveFailures(),
         circuitOpen,
+        upstreamStale: client.isUpstreamStale(),
+        freezeConsecutiveStale: freeze.consecutiveStale,
+        freezeEpisodes: freeze.episodes,
+        freezeMaxAgeMinutes: freeze.maxAgeMinutes,
         // The caller's real threshold, so a CARELINK_STALE_THRESHOLD_MINUTES
         // override is honoured here too. Omitting it would silently restore the
         // pre-#134 behaviour where stale data read as healthy.
@@ -443,12 +455,19 @@ async function requestLoop(): Promise<void> {
           // Count it honestly and do NOT advance the success clock: resetting
           // lastSuccessTimestamp / the stale flag here is what made the stale
           // watchdog unable to fire for the case it was built for.
-          metrics.incFetch('failure');
+          //
+          // #370: this is the frozen-but-reachable condition, counted as
+          // `stale`, not `failure`. The client no longer feeds it to the
+          // breaker (see client.ts), so consecutiveFailures stays 0 through a
+          // freeze and /healthz can say upstream-stale instead of degraded.
+          // The refusal and the alarm publication below are unchanged.
+          metrics.incFetch('stale');
           metrics.observeFetchDuration(Date.now() - t0);
           metrics.setCircuitOpen(client.isCircuitOpen());
+          metrics.setFreezeState(client.getFreezeState());
           metrics.setStale(true);
-          // client.fetch() recorded the frozen-payload failure before
-          // returning it (#338); keep state.json in step with the breaker.
+          // Keep state.json in step with the breaker (which a freeze no
+          // longer moves, but an unusable-body poll still does).
           persistState();
           // #321: the stale verdict is about the READINGS, not the pump.
           // `transform()` returns before `deviceStatusEntry()`, which is the
@@ -465,6 +484,9 @@ async function requestLoop(): Promise<void> {
         metrics.incFetch('success');
         metrics.setLastSuccess(Date.now());
         metrics.observeFetchDuration(Date.now() - t0);
+        // #370: sync freeze counters so a completed episode is reflected in
+        // /metrics immediately, not only on the next /healthz scrape.
+        metrics.setFreezeState(client.getFreezeState());
 
         // Advance the suspend level only AFTER delivery (#310) — see the note
         // at the assignment below. A payload with no LGS marker reports `null`

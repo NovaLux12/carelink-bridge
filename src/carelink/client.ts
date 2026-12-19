@@ -7,6 +7,7 @@ import { loadLoginData, writeLoginDataAtomic, isTokenExpired, refreshToken, deco
   reconcilePendingRefresh, writePendingRefresh, clearPendingRefresh } from './token.js';
 import type { LoginData } from '../types/carelink.js';
 import { CircuitBreaker, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_COOLDOWN_MS } from '../circuit-breaker.js';
+import { UpstreamStaleTracker, type FreezeState } from '../upstream-stale.js';
 import { isPermanentRefreshFailure, refreshOutcomeUnknown } from '../refresh-failure.js';
 import { decideRetry } from '../retry-policy.js';
 import { resolveServerName, buildUrls, type CareLinkUrls } from './urls.js';
@@ -52,6 +53,8 @@ export class CareLinkClient {
   private options: CareLinkClientOptions;
   private requestCount = 0;
   private circuitBreaker: CircuitBreaker;
+  /** Frozen-but-reachable upstream accounting (#370) — deliberately NOT the breaker. */
+  private upstreamStale = new UpstreamStaleTracker();
   private lastRefreshAt: number | null = null;
   /**
    * A token set this process obtained by refreshing but could not write to
@@ -147,6 +150,16 @@ export class CareLinkClient {
 
   getCircuitOpenUntil(): number {
     return this.circuitBreaker.getOpenUntil();
+  }
+
+  /** Upstream-freeze accounting (#370): consecutive stale polls, episode count, worst age. */
+  getFreezeState(): FreezeState {
+    return this.upstreamStale.getState();
+  }
+
+  /** True while CareLink is answering 200 with a frozen payload (#370). */
+  isUpstreamStale(): boolean {
+    return this.upstreamStale.isFrozen();
   }
 
   getLastRefreshAt(): number | null {
@@ -652,10 +665,10 @@ export class CareLinkClient {
       // refuse it, which is the correct outcome.
       //
       // Accounting happens in fetch() (the single caller): it checks
-      // payloadAge() on every accepted payload and records a failure when the
-      // payload is frozen, so #338 cannot be undone by fetch()'s unconditional
-      // recordSuccess() on the way out. Recording here as well would
-      // double-count one fetch.
+      // payloadAge() on every accepted payload and records the freeze in the
+      // upstream-stale tracker when the payload is frozen (#370, formerly a
+      // breaker failure under #338), so fetch()'s recordSuccess() cannot
+      // cancel it. Recording here as well would double-count one fetch.
       logger.warn(
         'All carepartner endpoints returned stale payloads — returning the freshest and letting the ' +
           'staleness gate refuse it',
@@ -819,6 +832,10 @@ export class CareLinkClient {
   }
 
   private throwAndRecord(e: unknown): never {
+    // A thrown failure ends any open freeze episode (#370): the host stopped
+    // answering with a frozen payload and started failing, which is the
+    // breaker's condition, not the tracker's.
+    this.upstreamStale.recordFreshOrFailed();
     const justOpened = this.circuitBreaker.recordFailure();
     if (justOpened) {
       const until = new Date(this.circuitBreaker.getOpenUntil()).toISOString();
@@ -889,6 +906,10 @@ export class CareLinkClient {
         // no backoff. "HTTP succeeded" is not "the fetch achieved anything".
         const shape = classifyPayloadShape(data);
         if (shape !== 'ok') {
+          // An unusable body ends any freeze episode: this host is not
+          // answering with a frozen payload, it is answering with nothing
+          // (#370 — a failure is not this condition).
+          this.upstreamStale.recordFreshOrFailed();
           const opened = this.circuitBreaker.recordFailure();
           if (opened) {
             logger.warn('Circuit breaker opened — CareLink is answering 200 with no usable data');
@@ -908,21 +929,49 @@ export class CareLinkClient {
           }
           return data;
         }
-        // A frozen-but-reachable payload is a failed fetch (#338). Every route
+        // A frozen-but-reachable payload (#338, reclassified #370). Every route
         // (carepartner search, BLE patient route, legacy) can receive a 200
         // whose own clock says it stopped moving; accounting here is the one
         // place that sees every route and runs before recordSuccess().
+        //
+        // #338 counted it as a fetch failure so a frozen payload could never
+        // read as success. That was correct against the false-success defect
+        // it fixed — and wrong against a live freeze: the breaker opened
+        // within five polls, throttled real fetches to ~1/min against a host
+        // answering 200 every minute, and /healthz reported a network-style
+        // `degraded` with consecutiveFailures past 130 (measured 2026-12-19,
+        // research #400). The refusal itself is unchanged and still correct —
+        // publishing a hours-old payload as current would be worse; what
+        // changes is only the accounting: a freeze is its own state
+        // (UpstreamStaleTracker), the breaker is not fed, consecutiveFailures
+        // is not incremented, and polling continues at the normal interval so
+        // recovery is caught within one poll, not one cooldown.
         const age = payloadAge(data);
         if (!age.fresh) {
-          const opened = this.circuitBreaker.recordFailure();
-          if (opened) {
-            logger.warn('Circuit breaker opened — CareLink is answering 200 with stale payloads');
+          const started = this.upstreamStale.recordStale(age.ageMinutes);
+          const freeze = this.upstreamStale.getState();
+          if (started) {
+            logger.warn(
+              `CareLink upstream freeze started — answering 200 with a ${Math.round(age.ageMinutes ?? 0)}-min-old payload; ` +
+                'not counted as a fetch failure, polling continues at the normal interval (#370)',
+              { component: 'fetch', ageMinutes: age.ageMinutes },
+            );
+          } else {
+            logger.warn(
+              `CareLink still frozen — ${Math.round(age.ageMinutes ?? 0)}-min-old payload, ` +
+                `${freeze.consecutiveStale} consecutive stale polls this episode`,
+              { component: 'fetch', ageMinutes: age.ageMinutes, consecutiveStale: freeze.consecutiveStale },
+            );
           }
-          logger.warn(
-            `CareLink answered 200 with a ${Math.round(age.ageMinutes ?? 0)}-min-old payload — counted as a failed fetch`,
-            { component: 'fetch', ageMinutes: age.ageMinutes },
-          );
           return data;
+        }
+        if (this.upstreamStale.recordFreshOrFailed()) {
+          const freeze = this.upstreamStale.getState();
+          logger.info(
+            `CareLink upstream freeze ended — fresh payload again (${freeze.episodes} episode(s) this process, ` +
+              `worst age ${Math.round(freeze.maxAgeMinutes)} min)`,
+            { component: 'fetch', episodes: freeze.episodes, maxAgeMinutes: freeze.maxAgeMinutes },
+          );
         }
         const closedCircuit = this.circuitBreaker.recordSuccess();
         if (closedCircuit) {

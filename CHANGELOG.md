@@ -12,7 +12,24 @@ record, not reconstructed.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed — upstream freeze accounting (#370)
+
+- **A frozen-but-reachable CareLink upstream no longer trips the circuit
+  breaker.** When CareLink answers 200 with a complete payload whose clocks
+  say publishing stopped (measured live 2026-12-18/19: 14 episodes, worst
+  payload age 181 min, research #400), each refusal was counted as a fetch
+  failure: `consecutiveFailures` climbed past 130, the breaker throttled
+  real polls to ~1/min, and `/healthz` reported `degraded` — indistinguishable
+  from a network/token outage. Refusals are now their own state
+  (`UpstreamStaleTracker`): polling continues at the normal interval,
+  `consecutiveFailures` stays 0, `/healthz` reports `upstream-stale` with
+  `freezeConsecutiveStale` / `freezeEpisodes` / `freezeMaxAgeMinutes`, and
+  `/metrics` gains `carelink_fetches_total{result="stale"}`,
+  `carelink_upstream_freeze_episodes_total` and
+  `carelink_upstream_freeze_max_age_minutes`. The refusal itself is
+  unchanged — a hours-old payload is still never published as current, and
+  a frozen payload still never logs `Success!`. Unusable-body and thrown
+  failures still feed the breaker exactly as before.
 
 ## [0.5.10] — 2026-12-16
 
