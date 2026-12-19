@@ -44,8 +44,10 @@ a thrown failure each end an open freeze episode.
 
 - A freeze no longer throttles polling or masquerades as an outage: health names
   the condition, metrics count episodes, and recovery is caught within one poll.
-- `consecutiveFailures` now means connectivity/auth failure only. Alert rules
-  keyed on it no longer fire during freezes — they should key on
+- `consecutiveFailures` now means connectivity/auth failures and
+  unusable-body failures; frozen-but-reachable polls no longer move it
+  (they neither increment nor reset it). Alert rules keyed on it therefore
+  stay quiet during freezes for the right reason — they should key on
   `status == "upstream-stale"` or the stale fetch rate instead, which is the
   point: the two conditions have different owners and different actions.
 - The transform refusal is untouched: a frozen payload is still never published,

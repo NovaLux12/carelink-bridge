@@ -474,7 +474,7 @@ describe('evaluateHealth() — the reading-age branch (#250)', () => {
   });
 
   it('degrades on an open circuit even with fresh data', () => {
-    // Precedence: degraded > stale > ok.
+    // Precedence: degraded > upstream-stale > stale > ok (#370 added the second).
     const r = evaluateHealth(
       base({ circuitOpen: true, newestReadingTimestamp: ago(0.3) }),
       NOW,
