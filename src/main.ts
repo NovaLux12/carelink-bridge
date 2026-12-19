@@ -427,6 +427,9 @@ async function requestLoop(): Promise<void> {
       if (shape !== 'ok') {
         metrics.incFetch('failure');
         metrics.observeFetchDuration(Date.now() - t0);
+        // #370: the client ended any freeze episode on this path; sync the
+        // counters now so /metrics does not lag until the next poll/scrape.
+        metrics.setFreezeState(client.getFreezeState());
         if (shape === 'wrapped-envelope') {
           logger.warn(
             'Unrecognised payload envelope from CareLink — top-level {metadata, patientData} was not unwrapped on this route',
@@ -649,6 +652,9 @@ async function requestLoop(): Promise<void> {
       persistState();
     }
     metrics.setCircuitOpen(client.isCircuitOpen());
+    // #370: a thrown failure ends any freeze episode in the client; sync the
+    // counters here so every poll outcome leaves /metrics current.
+    metrics.setFreezeState(client.getFreezeState());
 
     checkStale();
 

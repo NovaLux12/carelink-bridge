@@ -12,8 +12,10 @@
  * headless.
  *
  * /healthz  → 200 when healthy, 503 otherwise. JSON body:
- *             { status: 'ok'|'stale'|'degraded', liveness: 'up',
+ *             { status: 'ok'|'stale'|'degraded'|'upstream-stale', liveness: 'up',
  *               lastSuccessTimestamp, consecutiveFailures, circuitOpen,
+ *               upstreamStale, freezeConsecutiveStale, freezeEpisodes,
+ *               freezeMaxAgeMinutes,
  *               lastSuccessAgeSeconds, staleForSeconds, staleThresholdSeconds }
  * /metrics  → 200 text/plain Prometheus exposition via metrics.renderPrometheus()
  * anything else → 404
@@ -169,8 +171,9 @@ export function httpStatusForVerdict(verdict: HealthVerdict): number {
 
 /**
  * Pure verdict computation, exported so it is testable without a socket.
- * Precedence: degraded > stale > ok — "not delivering at all" outranks
- * "delivering old data".
+ * Precedence: degraded > upstream-stale > stale > ok — "not delivering at
+ * all" outranks "delivering old data", and a reachable host serving a frozen
+ * payload (#370) outranks plain staleness because it names the cause.
  */
 export function evaluateHealth(status: HealthStatus, nowMs: number): HealthReport {
   const thresholdMs = status.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;

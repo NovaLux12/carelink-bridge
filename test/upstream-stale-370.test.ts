@@ -116,7 +116,7 @@ describe('#370 frozen payloads do not feed the breaker', () => {
     expect(client.isCircuitOpen()).toBe(false);
     expect(client.isUpstreamStale()).toBe(true);
     expect(client.getFreezeState()).toMatchObject({ consecutiveStale: 3, episodes: 0 });
-    // A 6th poll still reaches the network — no short-circuit.
+    // A 4th poll still reaches the network — no short-circuit.
     await client.fetch();
     expect(client.getFreezeState().consecutiveStale).toBe(4);
   });

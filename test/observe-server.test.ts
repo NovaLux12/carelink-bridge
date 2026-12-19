@@ -259,6 +259,8 @@ describe('evaluateHealth (pure verdict logic)', () => {
     expect(httpStatusForVerdict('ok')).toBe(200);
     expect(httpStatusForVerdict('stale')).toBe(503);
     expect(httpStatusForVerdict('degraded')).toBe(503);
+    // #370: a freeze is not healthy either — a monitor keyed on res.ok must go red.
+    expect(httpStatusForVerdict('upstream-stale')).toBe(503);
   });
 
   // #308, the half the data-age fix left behind: a reading dated in the FUTURE

@@ -20,7 +20,7 @@
 export interface FreezeState {
   /** Consecutive stale polls in the current episode; 0 when not frozen. */
   consecutiveStale: number;
-  /** Episode count this process has completed (ended) starts at 1. */
+  /** Completed-episode count this process; starts at 0, reads 1 after the first episode ends. */
   episodes: number;
   /** Worst payload age (minutes) across all episodes, current included. */
   maxAgeMinutes: number;
