@@ -259,6 +259,8 @@ describe('evaluateHealth (pure verdict logic)', () => {
     expect(httpStatusForVerdict('ok')).toBe(200);
     expect(httpStatusForVerdict('stale')).toBe(503);
     expect(httpStatusForVerdict('degraded')).toBe(503);
+    // #370: a freeze is not healthy either — a monitor keyed on res.ok must go red.
+    expect(httpStatusForVerdict('upstream-stale')).toBe(503);
   });
 
   // #308, the half the data-age fix left behind: a reading dated in the FUTURE
@@ -472,7 +474,7 @@ describe('evaluateHealth() — the reading-age branch (#250)', () => {
   });
 
   it('degrades on an open circuit even with fresh data', () => {
-    // Precedence: degraded > stale > ok.
+    // Precedence: degraded > upstream-stale > stale > ok (#370 added the second).
     const r = evaluateHealth(
       base({ circuitOpen: true, newestReadingTimestamp: ago(0.3) }),
       NOW,

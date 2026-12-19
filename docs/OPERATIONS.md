@@ -75,11 +75,13 @@ me", not "arrived this instant".
 
 `status` is decided by the **older of two ages**: how long since the last
 successful fetch, and how long since the newest reading was **accepted by
-Nightscout**. Precedence is `degraded > stale > ok`.
+Nightscout**. Precedence is `degraded > upstream-stale > stale > ok` (#370:
+a reachable host serving a frozen payload outranks plain staleness).
 
 | Verdict | Means | Look at |
 |---|---|---|
 | `ok` | Both the fetch and the data are recent | Nothing |
+| `upstream-stale` (#370) | CareLink answers 200 but its payload is frozen — the host is reachable (breaker closed, polling at full rate) and publishing stopped | `freezeConsecutiveStale` / `freezeMaxAgeMinutes`; nothing to restart — it backfills on recovery |
 | `stale` | A fetch succeeded, but either the fetch or the data is older than the threshold | `dataAgeSeconds` — if it is far larger than `lastSuccessAgeSeconds`, upstream has stopped publishing |
 | `degraded` | **No age is available** (no successful fetch yet, or no reading accepted yet) **or the circuit breaker is open** | Credentials, network, circuit state |
 

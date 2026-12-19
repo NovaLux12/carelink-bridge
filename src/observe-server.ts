@@ -12,8 +12,10 @@
  * headless.
  *
  * /healthz  → 200 when healthy, 503 otherwise. JSON body:
- *             { status: 'ok'|'stale'|'degraded', liveness: 'up',
+ *             { status: 'ok'|'stale'|'degraded'|'upstream-stale', liveness: 'up',
  *               lastSuccessTimestamp, consecutiveFailures, circuitOpen,
+ *               upstreamStale, freezeConsecutiveStale, freezeEpisodes,
+ *               freezeMaxAgeMinutes,
  *               lastSuccessAgeSeconds, staleForSeconds, staleThresholdSeconds }
  * /metrics  → 200 text/plain Prometheus exposition via metrics.renderPrometheus()
  * anything else → 404
@@ -37,6 +39,21 @@ export interface HealthStatus {
   lastSuccessTimestamp: number | null;
   consecutiveFailures: number;
   circuitOpen: boolean;
+  /**
+   * True while CareLink is answering 200 with a frozen payload (#370).
+   * Required in effect: omitting it restores the pre-#370 verdict where a
+   * freeze read as `degraded` + circuit open — indistinguishable from a
+   * network/token outage. main.ts passes it unconditionally.
+   */
+  upstreamStale?: boolean;
+  /**
+   * Freeze accounting for the report body (#370): consecutive stale polls,
+   * completed episodes, worst age. Optional so existing callers keep
+   * compiling; main.ts passes all three.
+   */
+  freezeConsecutiveStale?: number;
+  freezeEpisodes?: number;
+  freezeMaxAgeMinutes?: number;
   /**
    * Age past which the data counts as stale. Optional so existing callers keep
    * compiling; when omitted, DEFAULT_STALE_THRESHOLD_MS applies. Callers should
@@ -78,8 +95,12 @@ export const DEFAULT_STALE_THRESHOLD_MS = 15 * 60 * 1000;
  *  - `stale`    a fetch succeeded once, but not within staleThresholdMs
  *  - `degraded` the bridge is not delivering data at all: circuit open, or no
  *               successful fetch since the process started
+ *  - `upstream-stale` (#370) CareLink answers 200 but its payload is frozen:
+ *               the host is reachable (breaker closed, polling at full rate)
+ *               and the data stopped publishing. Distinct from `degraded`,
+ *               which names a reachability/auth fault.
  */
-export type HealthVerdict = 'ok' | 'stale' | 'degraded';
+export type HealthVerdict = 'ok' | 'stale' | 'degraded' | 'upstream-stale';
 
 /**
  * `liveness` is deliberately separate from `status`: it only says the HTTP
@@ -117,6 +138,16 @@ export interface HealthReport {
    * actually made on.
    */
   staleForSeconds: number | null;
+  /**
+   * Freeze accounting (#370): true while a stale-200 episode is open, plus
+   * the counters behind it. `upstreamStale` mirrors the verdict's condition;
+   * `freezeEpisodes` counts COMPLETED episodes, so an open episode reads
+   * `upstreamStale: true` with the count still at the previous total.
+   */
+  upstreamStale?: boolean;
+  freezeConsecutiveStale?: number;
+  freezeEpisodes?: number;
+  freezeMaxAgeMinutes?: number;
   /** Threshold actually applied, in seconds (the caller's value or the default). */
   staleThresholdSeconds: number;
 }
@@ -140,8 +171,9 @@ export function httpStatusForVerdict(verdict: HealthVerdict): number {
 
 /**
  * Pure verdict computation, exported so it is testable without a socket.
- * Precedence: degraded > stale > ok — "not delivering at all" outranks
- * "delivering old data".
+ * Precedence: degraded > upstream-stale > stale > ok — "not delivering at
+ * all" outranks "delivering old data", and a reachable host serving a frozen
+ * payload (#370) outranks plain staleness because it names the cause.
  */
 export function evaluateHealth(status: HealthStatus, nowMs: number): HealthReport {
   const thresholdMs = status.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
@@ -192,6 +224,12 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
   let verdict: HealthVerdict;
   if (status.circuitOpen || ageMs === null) verdict = 'degraded';
   else if (futureSkewMs > 0) verdict = 'degraded';
+  // #370: a reachable host serving a frozen payload is its own verdict. It
+  // must outrank `stale` (the data-age figure would also qualify) because
+  // `stale` alone cannot tell "pump stopped publishing" from "bridge cannot
+  // reach CareLink" — and it must never outrank `degraded`: an open breaker
+  // means requests are not being made at all, which is the worse fault.
+  else if (status.upstreamStale === true) verdict = 'upstream-stale';
   else if (ageMs > thresholdMs) verdict = 'stale';
   else verdict = 'ok';
 
@@ -203,6 +241,10 @@ export function evaluateHealth(status: HealthStatus, nowMs: number): HealthRepor
     lastSuccessTimestamp: status.lastSuccessTimestamp,
     consecutiveFailures: status.consecutiveFailures,
     circuitOpen: status.circuitOpen,
+    upstreamStale: status.upstreamStale === true,
+    freezeConsecutiveStale: status.freezeConsecutiveStale ?? 0,
+    freezeEpisodes: status.freezeEpisodes ?? 0,
+    freezeMaxAgeMinutes: status.freezeMaxAgeMinutes ?? 0,
     lastSuccessAgeSeconds: fetchAgeMs === null ? null : Math.floor(fetchAgeMs / 1000),
     dataAgeSeconds: readingAgeMs === null ? null : Math.floor(readingAgeMs / 1000),
     // Surfaced so a `degraded` verdict caused by a fast pump clock is

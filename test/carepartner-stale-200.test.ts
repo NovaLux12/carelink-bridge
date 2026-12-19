@@ -155,9 +155,15 @@ describe('the carepartner search continues past a frozen 200', () => {
     expect(client.getConsecutiveFailures()).toBe(0);
   });
 
-  it('#338 fetch() does not overwrite the stale-payload failure with a success', async () => {
+  it('#338/#370 fetch() does not overwrite a freeze with a success — and does not feed the breaker', async () => {
     // #338's unit test called fetchAsCarepartner() directly and never ran the
     // fetch() recordSuccess() that cancelled it. Drive the public path.
+    // #370 reclassifies the accounting: a frozen-but-reachable payload is its
+    // own state (UpstreamStaleTracker), so consecutiveFailures stays 0 and
+    // the breaker stays closed — the refusal is unchanged, the failure count
+    // is not incremented. The pre-#370 assertions (`> 0`) pinned the defect
+    // measured live 2026-12-19 (consecutiveFailures past 130 against a host
+    // answering 200 every minute).
     axiosInstance.post
       .mockResolvedValueOnce({ status: 200, data: frozen })
       .mockResolvedValueOnce({ status: 200, data: { ...frozen, lastMedicalDeviceDataUpdateServerTime: NOW - 20 * 24 * 3600_000 } });
@@ -168,11 +174,13 @@ describe('the carepartner search continues past a frozen 200', () => {
     } as never);
 
     await client.fetch();
-    expect(client.getConsecutiveFailures()).toBeGreaterThan(0);
+    expect(client.getConsecutiveFailures()).toBe(0);
     expect(client.isCircuitOpen()).toBe(false);
+    expect(client.isUpstreamStale()).toBe(true);
+    expect(client.getFreezeState().consecutiveStale).toBeGreaterThan(0);
   });
 
-  it('fetch() counts a frozen BLE patient payload as a failure, not a success', async () => {
+  it('fetch() counts a frozen BLE patient payload as upstream-stale, not a failure (#370)', async () => {
     axiosInstance.get.mockImplementation(async (url: string) => {
       if (String(url).includes('/users/me')) {
         return { status: 200, data: { role: 'PATIENT' } };
@@ -195,6 +203,8 @@ describe('the carepartner search continues past a frozen 200', () => {
     } as never);
 
     await client.fetch();
-    expect(client.getConsecutiveFailures()).toBeGreaterThan(0);
+    // #370: upstream-stale, not a breaker failure — see the test above.
+    expect(client.getConsecutiveFailures()).toBe(0);
+    expect(client.isUpstreamStale()).toBe(true);
   });
 });
