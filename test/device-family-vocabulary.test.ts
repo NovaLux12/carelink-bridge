@@ -29,6 +29,14 @@ const normaliseForTest = (v: string): string => v.toUpperCase().replace(/[^A-Z0-
  * *mapping*, not in the family set. See research
  * `findings-log/2026-12-10-trials-config-drift/` and bridge issue #347.
  *
+ * **2026-12-24 — the hosts converged and this table is still unchanged.**
+ * A second measurement found EU and `.com` moved onto the trials shape:
+ * all three hosts now carry 75 top-level keys and one family map,
+ * sorted-JSON sha256 prefix `764fba10488b`, so the 2026-12-10 split closed
+ * itself vendor-side. All sixteen family names and `CC880` remain, so the
+ * vocabulary and every `expected` value below are unchanged. See research
+ * `findings-log/2026-12-24-trials-map-convergence/` and bridge issue #374.
+ *
  * This table is deliberately COMPLETE rather than a selection of the families
  * that happen to work today. The point is that a family Medtronic adds is a
  * decision someone has to make, with a stated reason, instead of a silent
