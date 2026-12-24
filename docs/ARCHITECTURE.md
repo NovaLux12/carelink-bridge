@@ -26,7 +26,7 @@ flowchart LR
   CL -- "CareLinkData JSON" --> FETCH
   FETCH --> TRANSFORM
   TRANSFORM --> UPLOAD
-  UPLOAD -- "HTTPS POST<br/>sha1(API_SECRET) header" --> NS
+  UPLOAD -- "HTTPS POST<br/>sha512(API_SECRET) header" --> NS
 ```
 
 The bridge is a **fetch-and-upload daemon**. It owns two long-lived
@@ -75,7 +75,7 @@ src/
 │   └── urls.ts              # EU/US server resolution + URL builders
 │
 ├── nightscout/              # The Nightscout uploader
-│   └── upload.ts            # POST entries / devicestatus / treatments, sha1(API_SECRET) header
+│   └── upload.ts            # POST entries / devicestatus / treatments, sha512(API_SECRET) header
 │
 ├── transform/               # CareLinkData → Nightscout entries + devicestatus + treatments
 │   ├── index.ts             # Main transform: SGVs, devicestatus, mmol/L detection, trend mapping, marker hand-off

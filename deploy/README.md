@@ -63,7 +63,7 @@ The service loads `~/carelink-bridge/.env` (via `EnvironmentFile=`; the unit use
 |---|---|---|---|
 | `CARELINK_USERNAME` | yes | — | CareLink email/username |
 | `CARELINK_PASSWORD` | yes | — | CareLink password |
-| `API_SECRET` | yes | — | Nightscout API secret (SHA-1 hashed by the bridge before sending) |
+| `API_SECRET` | yes | — | Nightscout API secret (SHA-512 hashed by the bridge before sending) |
 | `NS` | yes | — | Nightscout URL, including scheme. e.g. `https://nightscout.example.com` |
 | `MMCONNECT_SERVER` | no | `EU` | `EU` or `US` — selects `carelink.minimed.eu` / `.com` for the metadata host |
 | `MMCONNECT_SERVERNAME` | no | blank | Pins the CareLink hostname explicitly instead of the EU/US default (trimmed and lowercased). Leave blank unless you need it — e.g. a reverse proxy |

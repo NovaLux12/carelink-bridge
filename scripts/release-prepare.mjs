@@ -50,6 +50,10 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import {
+  changelogSectionBodyLines,
+  hasChangelogLinkDefinition,
+} from './changelog-section.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DRY = process.argv.includes('--dry-run');
@@ -102,18 +106,24 @@ if (cmp(target, current) <= 0) die(`--version ${target} is not greater than curr
 // whose body has to be invented at publish time — the exact thing release.yml's
 // "CHANGELOG has a section for this version" step exists to prevent.
 const changelog = read('CHANGELOG.md');
-const headingRe = new RegExp(`^## \\[${target.replace(/\./g, '\\.')}\\]`, 'm');
-if (!headingRe.test(changelog)) {
+const changelogLines = changelog.split('\n');
+
+// ⚠ NO `new RegExp` BUILT FROM THE VERSION ARGUMENT (CodeQL js/regex-injection
+// 1 & 2, js/incomplete-sanitization 8 & 9). `target` arrives from
+// `process.argv`; the old code interpolated it into `new RegExp` and escaped
+// the dots with `target.replace(/\./g, '\\.')` — an escape that did not touch
+// backslashes and a pattern built from input. The version is already validated
+// as `X.Y.Z`, so it needs no pattern at all: the heading and the link
+// definition are literal line prefixes. The lookups live in
+// `scripts/changelog-section.mjs` so their literal-matching property is
+// asserted by a test instead of trusted.
+const bodyLines = changelogSectionBodyLines(changelogLines, target);
+if (bodyLines === undefined) {
   die(
     `CHANGELOG.md has no '## [${target}]' section. Write the entry first — ` +
       `release.yml extracts it verbatim as the release notes.`,
   );
 }
-const sectionStart = changelog.search(headingRe);
-const afterHeading = changelog.slice(sectionStart).split('\n').slice(1).join('\n');
-const nextHeading = afterHeading.search(/^## \[/m);
-const sectionBody = nextHeading === -1 ? afterHeading : afterHeading.slice(0, nextHeading);
-const bodyLines = sectionBody.split('\n').filter((l) => l.trim() !== '').length;
 if (bodyLines < 3) {
   die(`CHANGELOG.md section for ${target} has ${bodyLines} non-empty lines; release.yml requires >= 3`);
 }
@@ -202,7 +212,7 @@ const stage = (rel, next) => planned.push([rel, next]);
 // and the new version must get its own compare link. Both were missing.
 {
   let text = changelog;
-  const hasLinkDef = new RegExp(`^\\[${target.replace(/\./g, '\\.')}\\]:`, 'm').test(text);
+  const hasLinkDef = hasChangelogLinkDefinition(changelogLines, target);
   if (!hasLinkDef) {
     // Insert above the FIRST `[x.y.z]:` definition, keeping newest-first order.
     // This is an index splice rather than a `replace` on purpose: the block has

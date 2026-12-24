@@ -76,7 +76,10 @@ if (!secret) {
   process.exit(2);
 }
 
-const hashedSecret = crypto.createHash('sha1').update(secret).digest('hex');
+// Nightscout's api-secret protocol: SHA-512 hex of API_SECRET. Nightscout
+// accepts either SHA-1 or SHA-512 (lib/server/enclave.js, since 14.2.0);
+// SHA-512 is the supported form that does not use a broken hash.
+const hashedSecret = crypto.createHash('sha512').update(secret).digest('hex');
 
 const since = new Date(Date.now() - days * 24 * 3600_000).toISOString();
 const url = `${nsBase.replace(/\/$/, '')}/api/v1/treatments.json?count=50000&find[created_at][$gte]=${encodeURIComponent(since)}`;

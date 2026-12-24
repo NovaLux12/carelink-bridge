@@ -65,6 +65,7 @@ example.
 | [0015](./0015-intrinsic-route-blind-treatment-identity.md) | Treatment identity is intrinsic to the event, not to the route | Accepted |
 | [0016](./0016-login-is-not-headless.md) | Login is not headless: two non-interactive paths, and exit 78 when neither applies | Accepted |
 | [0017](./0017-upstream-stale-is-its-own-state.md) | A frozen-but-reachable upstream is its own failure state, not a fetch failure | Accepted |
+| [0018](./0018-api-secret-digest-is-sha512.md) | The Nightscout `api-secret` header carries a SHA-512 digest | Accepted |
 
 ## How to add a new ADR
 

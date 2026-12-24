@@ -3,6 +3,34 @@ import axios from 'axios';
 import * as logger from '../logger.js';
 
 /**
+ * The `api-secret` header value Nightscout expects: a hex digest of API_SECRET.
+ *
+ * ⚠ SHA-512, NOT SHA-1 (CodeQL js/weak-cryptographic-algorithm alerts 4–7).
+ *
+ * Nightscout hashed API_SECRET with SHA-1 only until **14.2.0** (2021-02-16),
+ * whose release notes say "Clients can now send the api_secret using SHA512".
+ * `lib/server/enclave.js` in 14.2.0 and 15.0.9 holds both digests and
+ * `isApiKey()` accepts `sha1(key)` or `sha512(key)` — so SHA-512 is a supported
+ * credential form on every Nightscout that has shipped in five years, and it is
+ * the one that does not use a broken hash on a real secret.
+ *
+ * Measured against the live Nightscout 15.0.9 on 2026-12-24: SHA-512 hex in
+ * `api-secret` returned HTTP 200 on `/api/v1/status.json`, `/api/v1/verifyauth`,
+ * `/api/v1/entries.json`, `/api/v1/treatments.json` and
+ * `/api/v1/devicestatus.json`; uppercase hex was rejected (401), and
+ * `.digest('hex')` is lowercase. SHA-1 is still accepted upstream, so this
+ * value stays a valid credential for any other client still sending it.
+ *
+ * The digest is an ordinary hex digest: no salt, no iteration count, because
+ * the server recomputes exactly `sha512(API_SECRET)` and compares it. This is
+ * Nightscout's protocol, not password storage — do not "upgrade" it to bcrypt
+ * or scrypt, the server would reject the result.
+ */
+export function apiSecretDigest(secret: string): string {
+  return crypto.createHash('sha512').update(secret).digest('hex');
+}
+
+/**
  * Upload entries and return HOW MANY Nightscout actually stored.
  *
  * Nightscout answers HTTP 200 even when it discards the payload. From
@@ -44,7 +72,7 @@ export async function uploadWithEcho(
   // info/warn/error or it lands in every operator's journal.
   logger.log('POST ' + endpoint + ' ' + JSON.stringify(entries));
 
-  const hashedSecret = crypto.createHash('sha1').update(secret).digest('hex');
+  const hashedSecret = apiSecretDigest(secret);
 
   const response = await axios.post(endpoint, entries, {
     headers: { 'api-secret': hashedSecret },

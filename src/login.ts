@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { exec, execSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -100,11 +100,88 @@ function prompt(question: string): Promise<string> {
   });
 }
 
+/**
+ * The argv for opening `url` in the operator's default browser.
+ *
+ * ⚠ AN ARGV ARRAY AND NO SHELL — CodeQL alert 11, `js/command-line-injection`.
+ *
+ * The old form was one shell string through `exec`: `` exec(`${cmd} "${url}"`) ``.
+ * The URL is rebuilt from the vendor's Auth0 SSO response (`ssoConfig.server.*`,
+ * plus the PKCE query), so a poisoned discovery document could put `" ; …` into
+ * a command line. The hostname allowlist keeps that hard to reach, not
+ * impossible to shape — and a shell is not needed to open a URL at all.
+ *
+ * `execFile(file, args)` passes argv straight to the process: no shell runs, so
+ * metacharacters in `url` cannot change the meaning of the command.
+ *
+ * WINDOWS IS NOT `cmd start`. `start` is a cmd.exe builtin, so cmd.exe would
+ * re-parse the URL — and cmd.exe splits on `&` (every OAuth authorize URL has
+ * `?a=1&b=2`) and expands `%VAR%` inside quotes. `rundll32 url.dll,FileProtocolHandler`
+ * hands the URL to ShellExecute as one opaque argument: no shell, no expansion.
+ *
+ * The URL is normalised through the WHATWG parser first and passed as its
+ * canonical `href`, which percent-encodes quotes and whitespace; any URL whose
+ * scheme is not http(s) is refused rather than opened.
+ *
+ * Exported so a test can assert the argv shape instead of trusting it.
+ */
+export interface BrowserOpenCommand {
+  /** Executable to run. */
+  file: string;
+  /** Arguments, one array element per argument — never a joined command line. */
+  args: string[];
+}
+
+/** Characters that could split or escape a single argv element on any platform. */
+const UNSAFE_IN_ONE_ARG = /[\s"'`\\\u0000-\u001f\u007f]/;
+
+export function browserOpenCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): BrowserOpenCommand | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  const href = parsed.href;
+  // WHATWG-normalised http(s) URLs percent-encode quotes and whitespace, so
+  // this asserts a property rather than guessing — but assert it anyway: one
+  // argv element that splits in two is the failure this function prevents.
+  if (UNSAFE_IN_ONE_ARG.test(href)) return undefined;
+
+  if (platform === 'win32') {
+    const root = env['SystemRoot'] ?? env['windir'];
+    return {
+      file: root ? path.win32.join(root, 'System32', 'rundll32.exe') : 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', href],
+    };
+  }
+  return {
+    file: platform === 'darwin' ? 'open' : 'xdg-open',
+    args: [href],
+  };
+}
+
 function openBrowser(url: string): void {
-  const cmd = process.platform === 'win32' ? 'start ""'
-    : process.platform === 'darwin' ? 'open'
-    : 'xdg-open';
-  exec(`${cmd} "${url}"`);
+  const cmd = browserOpenCommand(url);
+  if (!cmd) {
+    logger.warn('Refusing to open a browser for a URL that is not http(s)', { component: 'login' });
+    return;
+  }
+  execFile(cmd.file, cmd.args, (err) => {
+    if (err) {
+      // Opening a window is a courtesy; failing it must never abort a login —
+      // the URL is already printed to the terminal.
+      logger.warn('Could not open a browser window — open the URL printed above by hand', {
+        component: 'login',
+        error: err.message,
+      });
+    }
+  });
 }
 
 /**
@@ -154,7 +231,10 @@ export interface BrowserDiscoveryOptions {
 /** `which`, without throwing. Only ever a fallback now — see LINUX_BROWSER_PATHS. */
 function whichSync(name: string): string | undefined {
   try {
-    const result = execSync(`which ${name}`, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    // `which` itself, not a shell string: the name comes from the fixed
+    // LINUX_PATH_BROWSERS list, but argv form removes the shell from the path
+    // regardless (CodeQL js/command-line-injection, same class as openBrowser).
+    const result = execFileSync('which', [name], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
     return result === '' ? undefined : result;
   } catch {
     return undefined;
