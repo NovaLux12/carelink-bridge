@@ -12,6 +12,40 @@ record, not reconstructed.
 
 ## [Unreleased]
 
+### Security — CodeQL code-scanning alert backlog (2026-12-24)
+
+Ten open CodeQL alerts on `main`: nine fixed here, one dismissed with a reason.
+
+- **No shell in the browser opener (`src/login.ts`, alert 11,
+  `js/command-line-injection`, critical).** `openBrowser()` ran a shell command
+  string of the form ``exec(`${cmd} "${url}"`)`` on the OAuth authorize URL,
+  which is assembled from the vendor's Auth0 SSO response. It now builds an argv
+  array for `execFile`
+  (`browserOpenCommand()`, exported and tested) — no shell interprets the URL.
+  Windows opens through `rundll32 url.dll,FileProtocolHandler` with the
+  normalised URL as a single argv element, NOT `cmd /c start`, which re-parses
+  `&` (present in every authorize query) and `%VAR%`. `which` lookup likewise
+  moved to `execFileSync('which', [name])`.
+- **The release-prepare script no longer builds a regex from `--version`
+  (`scripts/release-prepare.mjs`, alerts 1/2 `js/regex-injection`, 8/9
+  `js/incomplete-sanitization`).** The version is matched as a literal line
+  prefix (`scripts/changelog-section.mjs`), so no pattern is constructed from
+  the argument and no hand-rolled escaping is needed.
+- **The Nightscout `api-secret` digest is SHA-512, not SHA-1 (`upload.ts`,
+  `doctor.ts` ×2, `scripts/find-duplicate-treatments.mjs`, alerts 4–7
+  `js/weak-cryptographic-algorithm`).** Nightscout has accepted SHA-512 since
+  14.2.0 (`lib/server/enclave.js` `isApiKey()` — SHA-1 or SHA-512); verified on
+  the live 15.0.9 on 2026-12-24 across status/verifyauth/entries/treatments/
+  devicestatus. The header still authenticates any other client sending SHA-1.
+  `apiSecretDigest()` is the single helper the uploader and doctor share.
+- **Dismissed, not changed: alert 10, the SHA-1 treatment identifier
+  (`src/transform/treatments.ts`).** The id is
+  `carelink-marker-` + `sha1(...)[:24]` and is Nightscout's dedupe key; changing
+  the hash would re-mint every stored treatment row and re-insert the whole
+  history (ADR 0014/0015). Its input is internal marker data, not a secret.
+  A collision would need ~2^48 chosen markers, none of which is under attacker
+  control.
+
 ### Fixed — upstream freeze accounting (#370)
 
 - **A frozen-but-reachable CareLink upstream no longer trips the circuit

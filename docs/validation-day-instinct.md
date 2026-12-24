@@ -181,19 +181,21 @@ Which of these appears tells you the path:
 - `GET data <url>` with `monitor/data` → the monitor response was used directly
 - `GET data <url>` with `connect/data` → the legacy fallback answered
 
-Then check that glucose actually arrived. Nightscout wants the **SHA-1 hex** of
-your `API_SECRET` in the `api-secret` header, so derive both values from your
-`.env` rather than typing them — run this from the directory holding `.env`:
+Then check that glucose actually arrived. Nightscout wants a **hex digest** of
+your `API_SECRET` in the `api-secret` header — the bridge sends SHA-512 (accepted
+since Nightscout 14.2; SHA-1 is still accepted too), so derive both values from
+your `.env` rather than typing them — run this from the directory holding `.env`:
 
 ```bash
 NS=$(grep -E '^NS=' .env | cut -d= -f2-)
-HASHED=$(printf %s "$(grep -E '^API_SECRET=' .env | cut -d= -f2-)" | sha1sum | cut -d' ' -f1)
+HASHED=$(printf %s "$(grep -E '^API_SECRET=' .env | cut -d= -f2-)" | sha512sum | cut -d' ' -f1)
 curl -s "$NS/api/v1/entries.json?count=5" -H "api-secret: $HASHED" | jq '.[].sgv'
 ```
 
-(`sha1sum` is coreutils, present on any Linux host; on macOS it is
-`shasum -a 1`. The hash must be of the secret with no trailing newline —
-`printf %s`, not `echo`.)
+(`sha512sum` is coreutils, present on any Linux host; on macOS it is
+`shasum -a 512`. The hash must be of the secret with no trailing newline —
+`printf %s`, not `echo`. Either digest authenticates; SHA-512 is what the
+bridge sends.)
 
 **Zero entries with a success log is the failure mode this whole document
 exists to catch.** A 200 with an empty or unusable body is not success.

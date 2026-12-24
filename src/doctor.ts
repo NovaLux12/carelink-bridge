@@ -14,6 +14,7 @@ import { cumulusBaseUrlFrom, cumulusAppVersion, cumulusBodyRole, isCarePartnerRo
 import { resolveServerName, buildUrls, cumulusSiblingGeneration } from './carelink/urls.js';
 import { newestReadingTimeMs, STALE_DATA_THRESHOLD_MINUTES } from './transform/index.js';
 import { resolveLoginDataFile, isBundledBuild } from './data-paths.js';
+import { apiSecretDigest } from './nightscout/upload.js';
 import type { LoginData, CareLinkData } from './types/carelink.js';
 
 /**
@@ -332,7 +333,10 @@ export async function checkNightscout(probe: Probe, baseUrl: string | undefined,
     return [{ name: reachName, status: 'fail', detail: 'No NS URL configured.' }];
   }
   const base = baseUrl.replace(/\/+$/, '');
-  const hashed = secret ? crypto.createHash('sha1').update(secret).digest('hex') : undefined;
+  // SHA-512 hex, from the sender-shared helper (see apiSecretDigest in
+  // src/nightscout/upload.ts for the Nightscout-version evidence). CodeQL
+  // js/weak-cryptographic-algorithm alert 6.
+  const hashed = secret ? apiSecretDigest(secret) : undefined;
 
   // ⚠ `/api/v1/status.json` is NOT public on a default-install Nightscout.
   // With `AUTH_DEFAULT_ROLES` at its standard `denied`, an unauthenticated
@@ -732,7 +736,9 @@ export async function checkNightscoutWrite(
   if (!secret) return { name, status: 'fail', detail: 'No API_SECRET configured, so no write can be attempted.' };
 
   const base = baseUrl.replace(/\/+$/, '');
-  const headers = { 'api-secret': crypto.createHash('sha1').update(secret).digest('hex') };
+  // SHA-512 hex (CodeQL js/weak-cryptographic-algorithm alert 5), same helper
+  // the uploader uses.
+  const headers = { 'api-secret': apiSecretDigest(secret) };
   const id = disposableId(now);
   const doc = {
     _id: id,
@@ -1225,9 +1231,9 @@ export async function runDoctor(deps: DoctorDeps): Promise<CheckResult[]> {
   const nsRaw = configuredEnvRaw(env, 'NS');
   const hostRaw = configuredEnvRaw(env, 'WEBSITE_HOSTNAME');
   const nsUrl = nsRaw || (hostRaw ? 'https://' + hostRaw : undefined);
-  // Kept in the pre-existing spelling form: SHA-1(secret) is required by
-  // Nightscout's api-secret protocol, and routing this through configuredEnvRaw
-  // creates a new CodeQL taint source set for the unchanged hash lines.
+  // Kept in the pre-existing spelling form: Nightscout's api-secret protocol
+  // takes digest(API_SECRET) and the two spellings are read here without
+  // routing through configuredEnvRaw.
   const secret = env['API_SECRET'] || env['api_secret'];
   const now = deps.now ?? Date.now();
   const loginData = deps.loginData !== undefined ? deps.loginData : loadLoginData(loginDataPath);

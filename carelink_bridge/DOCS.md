@@ -216,7 +216,7 @@ Every option maps to the environment variable of the same meaning documented in
 |---|---|---|
 | `carelink_username` | `CARELINK_USERNAME` | CareLink email/username. No default. |
 | `carelink_password` | `CARELINK_PASSWORD` | CareLink password. No default. Shown hidden. |
-| `api_secret` | `API_SECRET` | Nightscout API secret (the bridge SHA-1s it itself). No default. Hidden. |
+| `api_secret` | `API_SECRET` | Nightscout API secret (the bridge SHA-512s it itself). No default. Hidden. |
 | `ns` | `NS` | Nightscout URL **including scheme**, e.g. `https://nightscout.example.com`. No default. |
 
 ### CareLink region

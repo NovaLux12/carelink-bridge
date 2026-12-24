@@ -51,10 +51,10 @@ services:
 
   nightscout:
     # The official Nightscout image. API_SECRET must match what you put
-    # in carelink-bridge's .env as API_SECRET (the bridge SHA-1 hashes
+    # in carelink-bridge's .env as API_SECRET (the bridge SHA-512 hashes
     # it before sending; Nightscout hashes its own env value at startup,
-    # so the two hashed values must match — which means the plaintext
-    # values must match).
+    # so the plaintext values must match — SHA-1 or SHA-512 digests are
+    # both accepted since Nightscout 14.2).
     image: nightscout/cgm-remote-monitor:latest
     container_name: nightscout
     restart: unless-stopped

@@ -160,7 +160,8 @@ describe('checkNightscout()', () => {
     expect((probe as any).mock.calls[0][0]).toBe('https://ns.example.com/api/v1/status.json');
     // secret sent hashed, not in the clear
     const authHeaders = (probe as any).mock.calls[1][1];
-    expect(authHeaders['api-secret']).toMatch(/^[0-9a-f]{40}$/);
+    // SHA-512 hex — Nightscout >= 14.2 accepts it (lib/server/enclave.js).
+    expect(authHeaders['api-secret']).toMatch(/^[0-9a-f]{128}$/);
     expect(authHeaders['api-secret']).not.toBe('sekret');
   });
 
@@ -198,7 +199,7 @@ describe('checkNightscout()', () => {
     const probe: Probe = vi.fn(async () => ({ status: 200, data: {} }));
     await checkNightscout(probe, 'https://ns.example.com', 'sekret');
     const reachHeaders = (probe as any).mock.calls[0][1];
-    expect(reachHeaders?.['api-secret']).toMatch(/^[0-9a-f]{40}$/);
+    expect(reachHeaders?.['api-secret']).toMatch(/^[0-9a-f]{128}$/);
   });
 
   it('reports reachable, not unreachable, when status.json 401s with a secret present', async () => {
@@ -525,8 +526,8 @@ describe('runDoctor()', () => {
     expect(results.find(r => r.name === 'Nightscout API secret')?.status).toBe('ok');
     expect(calls.some(c => c.url === 'https://ns.example.com/api/v1/status.json')).toBe(true);
     const verify = calls.find(c => c.url.includes('verifyauth'));
-    // sha1('s') — proves the lowercase api_secret spelling was passed through.
-    expect(verify?.headers?.['api-secret']).toBe('a0f1490a20d0211c997b44bc357e1972deab8ae3');
+    // sha512('s') — proves the lowercase api_secret spelling was passed through.
+    expect(verify?.headers?.['api-secret']).toBe('2c1ee68372215b1ce064426b5cdbd4ef2581ace0dd3b21fa2be27f364827242e83f68b68be03f5b3e24be5d1b4315f98a0a96d19713fb3a19dc455fb6adc3431');
   });
 });
 
@@ -965,9 +966,9 @@ describe('checkNightscoutWrite()', () => {
     expect(store.size).toBe(0);
     // The measured order: POST then GET then DELETE then GET.
     expect(calls.map(c => c.method)).toEqual(['POST', 'GET', 'DELETE', 'GET']);
-    // Every request on the write-test path uses the SHA-1 api-secret digest.
-    const sha1 = crypto.createHash('sha1').update('sekret').digest('hex');
-    for (const call of calls) expect(call.headers?.['api-secret']).toBe(sha1);
+    // Every request on the write-test path uses the SHA-512 api-secret digest.
+    const sha512 = crypto.createHash('sha512').update('sekret').digest('hex');
+    for (const call of calls) expect(call.headers?.['api-secret']).toBe(sha512);
   });
 
   // Measured 2026-11-29: a human-readable id is refused by Nightscout with
